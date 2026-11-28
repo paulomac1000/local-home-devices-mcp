@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased] — startup-config capability port
+
+### Added
+- **`iot_get_startup_config` (READ, active by default)**: byte-exact OpenBK startup-command read via the `/startup_command` device page; the `/api/info` `startcmd` field is truncated at 255 characters and is deliberately not used. Also reports firmware identification, LittleFS autoexec.bat presence, ping-watchdog settings, and firmware-derived write limits.
+- **Encoded-request-length gate**: the complete encoded HTTP request (`GET /startup_command?startup_cmd=1&data=… HTTP/1.1` plus minimal headers) is checked against the device receive buffer (`INCOMING_BUFFER_SIZE 1024`, http_tcp_server.c:11) before any device I/O; URL-encoding expansion (e.g. 496 spaces → 1603-byte request) is rejected with `ENCODED_REQUEST_TOO_LONG`.
+
+### Changed
+- **`iot_set_startup_command` is now a verified write**: requires the SHA-256 of the currently stored command (optimistic concurrency, `EXPECTED_HASH_MISMATCH` on drift), fails closed without a parseable pre-read, validates firmware limits before I/O (512-byte form buffer, 512-byte tokenizer, 127-byte backlog items, printable ASCII, no double quotes/control characters), sends exactly once (`max_retries=0`, no automatic retry), verifies by byte-exact read-back (length + SHA-256 + byte comparison), and emits an explicit mutation receipt. The device is never restarted. The previous unverified form write (silent truncation, blind overwrite) is gone.
+- **Authorization model**: the capability is declared as a canonical `schema_version: 1` manifest (the deployed fail-closed catalogue would otherwise force every legacy mutation inactive via `legacy_mutation`). It carries the narrow scope `devices:pilot-startup-command:write` and is gated by a new typed pilot authorization (`MCP_PILOT_MUTATIONS_ENABLED`, optional `MCP_PILOT_MUTATION_TARGETS` target allowlist) instead of the global `ENABLE_WRITE_OPERATIONS` flag. Non-pilot capabilities keep the existing global-flag gating unchanged; everything defaults to read-only.
+
 ## [1.7.0] — 2026-08-09
 
 ### Added

@@ -173,3 +173,88 @@ def test_hostname_in_ip_parameter_is_rejected():
     runtime = gate()
     with pytest.raises(TargetError, match="invalid IP address"):
         runtime.authorize("mock_get_state", {"ip_address": "localhost"}, READ)
+
+
+def real_gate(**overrides) -> OperationGate:
+    from tools.constants import TOOL_MANIFESTS
+
+    base = Settings.for_mock()
+    fields = {field: getattr(base, field) for field in base.__dataclass_fields__}
+    fields.update(overrides)
+    settings = Settings(**fields)
+    return OperationGate(settings, TOOL_MANIFESTS, target_resolver=None)
+
+
+PILOT_WRITER = Principal("pilot", frozenset({"devices:pilot-startup-command:write"}), "test")
+
+
+class TestPilotMutationAuthorization:
+    """Narrow typed authorization for pilot mutations, independent of global flags."""
+
+    @pytest.mark.asyncio
+    async def test_pilot_write_rejected_when_pilot_disabled(self):
+        runtime = real_gate(write_enabled=True, pilot_mutations_enabled=False)
+        with pytest.raises(PolicyError, match="pilot mutation is disabled"):
+            runtime.authorize(
+                "iot_set_startup_command",
+                {"identifier": "dev_x", "expected_current_sha256": "a" * 64},
+                PILOT_WRITER,
+            )
+
+    @pytest.mark.asyncio
+    async def test_pilot_write_does_not_require_global_write_enabled(self):
+        runtime = real_gate(write_enabled=False, pilot_mutations_enabled=True)
+        runtime.authorize(
+            "iot_set_startup_command",
+            {"identifier": "dev_x", "expected_current_sha256": "a" * 64},
+            PILOT_WRITER,
+        )
+
+    @pytest.mark.asyncio
+    async def test_pilot_write_requires_pilot_scope(self):
+        runtime = real_gate(pilot_mutations_enabled=True)
+        with pytest.raises(PolicyError, match="devices:pilot-startup-command:write"):
+            runtime.authorize(
+                "iot_set_startup_command",
+                {"identifier": "dev_x", "expected_current_sha256": "a" * 64},
+                GENERIC_WRITER,
+            )
+
+    def test_pilot_target_allowlist_rejects_unlisted_target(self):
+        from local_home_devices_mcp.targeting import BoundTarget
+
+        runtime = real_gate(pilot_mutations_enabled=True, pilot_mutation_targets=("dev_allowed",))
+        target = BoundTarget(
+            target_id="dev_other", address="192.0.2.50", display_name="other", fingerprint="f" * 64
+        )
+        with pytest.raises(PolicyError, match="restricted to explicit targets"):
+            runtime._authorize_pilot_target("iot_set_startup_command", target)
+
+    def test_pilot_target_allowlist_permits_listed_target(self):
+        from local_home_devices_mcp.targeting import BoundTarget
+
+        runtime = real_gate(pilot_mutations_enabled=True, pilot_mutation_targets=("dev_allowed",))
+        target = BoundTarget(
+            target_id="dev_allowed",
+            address="192.0.2.50",
+            display_name="allowed",
+            fingerprint="f" * 64,
+        )
+        runtime._authorize_pilot_target("iot_set_startup_command", target)
+
+    def test_non_pilot_write_still_requires_global_flag(self):
+        runtime = gate(write_enabled=False)
+        with pytest.raises(PolicyError, match="write operations are disabled"):
+            runtime.authorize(
+                "mock_set_power",
+                {"identifier": "dev_mock_light", "power": "ON"},
+                POWER_WRITER,
+            )
+
+    def test_pilot_read_tool_is_active_and_readable_without_pilot_mode(self):
+        from local_home_devices_mcp.manifests import is_runtime_active
+        from tools.constants import TOOL_MANIFESTS
+
+        assert is_runtime_active(TOOL_MANIFESTS["iot_get_startup_config"])
+        runtime = real_gate(pilot_mutations_enabled=False, write_enabled=False)
+        runtime.authorize("iot_get_startup_config", {"identifier": "dev_x"}, READ)

@@ -223,7 +223,17 @@ class OperationGate:
             )
 
         operation = str(manifest["operation_kind"])
-        if operation in {"write", "destructive"} and not self.settings.write_enabled:
+        extensions = manifest.get("extensions")
+        is_pilot_mutation = isinstance(extensions, Mapping) and bool(
+            extensions.get("pilot_mutation")
+        )
+        if is_pilot_mutation:
+            if not self.settings.pilot_mutations_enabled:
+                raise PolicyError(
+                    "pilot mutation is disabled by the operator "
+                    "(set MCP_PILOT_MUTATIONS_ENABLED=1 to authorize this capability)"
+                )
+        elif operation in {"write", "destructive"} and not self.settings.write_enabled:
             raise PolicyError("write operations are disabled by the operator")
         if (
             operation == "destructive" or manifest["risk"] == "critical"
@@ -317,6 +327,24 @@ class OperationGate:
             return
         if principal.target_ids is not None and target.target_id not in principal.target_ids:
             raise PolicyError(f"principal is not authorized for target: {target.target_id}")
+
+    def _authorize_pilot_target(self, capability_name: str, target: BoundTarget | None) -> None:
+        manifest = self.catalog.get(capability_name)
+        if not manifest:
+            return
+        extensions = manifest.get("extensions")
+        if not (isinstance(extensions, Mapping) and extensions.get("pilot_mutation")):
+            return
+        allowed = self.settings.pilot_mutation_targets
+        if not allowed:
+            return
+        target_id = target.target_id if target else None
+        if target_id is None or target_id not in allowed:
+            raise PolicyError(
+                "pilot mutations are restricted to explicit targets "
+                f"(MCP_PILOT_MUTATION_TARGETS); "
+                f"{target_id if target_id else '<no target>'} is not in the allowlist"
+            )
 
     @staticmethod
     def _concurrency_key(
@@ -444,6 +472,7 @@ class OperationGate:
                 self.authorize(capability_name, arguments, principal)
                 target = await self._resolve_target(arguments, principal)
                 self.authorize_target(target, principal)
+                self._authorize_pilot_target(capability_name, target)
                 context.target = target
                 leases = await self._acquire_permits(
                     manifest,

@@ -139,14 +139,19 @@ class TestToolManifest:
             "privacy",
             "reversible",
         }
+        from local_home_devices_mcp.manifests import normalize_manifest
         from tools.constants import TOOL_MANIFESTS
 
         for tool_name, manifest in TOOL_MANIFESTS.items():
+            if manifest.get("schema_version") == 1:
+                normalized = normalize_manifest(tool_name, manifest)
+                assert normalized["id"] == tool_name
+                continue
             missing = required - set(manifest.keys())
             assert not missing, f"Tool '{tool_name}' missing fields: {missing}"
 
     def test_new_config_tool_manifests_have_descriptions(self):
-        """Verify all 8 new v1.6.0 config tool manifests have non-empty descriptions."""
+        """Verify all new config tool manifests have non-empty descriptions."""
         from tools.constants import TOOL_MANIFESTS
 
         new_tools = [
@@ -155,6 +160,7 @@ class TestToolManifest:
             "iot_configure_mqtt",
             "iot_set_gpio",
             "iot_execute_command",
+            "iot_get_startup_config",
             "iot_set_startup_command",
             "iot_start_ha_discovery",
             "iot_get_full_info",
@@ -199,9 +205,15 @@ class TestRiskConsistencyMatrix:
     }
 
     def test_every_manifest_matches_matrix(self):
+        from local_home_devices_mcp.manifests import validate_manifest
         from tools.constants import TOOL_MANIFESTS
 
         for name, m in TOOL_MANIFESTS.items():
+            if m.get("schema_version") == 1:
+                # Canonical manifests are validated by the framework itself;
+                # the legacy risk matrix applies to translated raw manifests.
+                validate_manifest(m)
+                continue
             risk = m["risk"]
             assert risk in self._MATRIX, f"{name}: unexpected risk {risk!r}"
             rule = self._MATRIX[risk]

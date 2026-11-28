@@ -75,6 +75,42 @@ TOOLS_VERSION = "1.6.0"
 DEFAULT_HA_DISCOVERY_PREFIX = "homeassistant"
 
 # =============================================================================
+# OPENBK STARTUP COMMAND FIRMWARE LIMITS (OpenBeken tag 1.17.482, BK7231N class)
+# =============================================================================
+# Derived from the upstream OpenBeken 1.17.482 sources (paths are upstream
+# repository paths relative to src/):
+# - HTTP form buffer: httpserver/http_fns.c:1627 (char tmpA[512]); the
+#   startup-command handler decodes "data" into this buffer, silently
+#   truncating anything longer.
+# - Command tokenizer: cmnds/cmd_tokenizer.c:10 (#define MAX_CMD_LEN 512).
+# - Backlog item buffer: cmnds/cmd_tasmota.c:106 (char copy[128]); bytes past
+#   the 127th are dropped (cmd_tasmota.c:122).
+# - Config storage: new_pins.h:1232 (char initCommandLine[1568] on all
+#   platforms except W600/W800, which use new_pins.h:1228 char[512]).
+OPENBK_STARTUP_HTTP_FORM_MAX_BYTES = 512
+OPENBK_STARTUP_TOKENIZER_MAX_BYTES = 512
+OPENBK_STARTUP_BACKLOG_ITEM_MAX_BYTES = 127
+OPENBK_STARTUP_CONFIG_STORAGE_MAX_BYTES = 1568
+# The smallest firmware buffer a startup command must fit end-to-end is the
+# HTTP form buffer (512): tokenizer and storage are both larger.
+OPENBK_STARTUP_COMMAND_MAX_BYTES = OPENBK_STARTUP_HTTP_FORM_MAX_BYTES
+
+# The device TCP server receives the whole request (request line + headers)
+# into one fixed buffer: httpserver/http_tcp_server.c:11
+# (#define INCOMING_BUFFER_SIZE 1024); the buffer is malloc'd at
+# http_tcp_server.c:80 and bound via request.receivedLenmax at :89. The
+# complete encoded request ("GET <path> HTTP/1.1\r\n" plus minimal headers)
+# must fit inside it or the request is silently truncated/rejected by the
+# device. The overhead budget covers the request line ("GET " + " HTTP/1.1\r\n")
+# and a minimal header block (Host, Connection, terminating CRLF).
+OPENBK_HTTP_INCOMING_BUFFER_MAX_BYTES = 1024
+OPENBK_HTTP_MIN_REQUEST_OVERHEAD_BYTES = 64
+# Maximum complete encoded request length accepted before any device I/O.
+OPENBK_STARTUP_ENCODED_REQUEST_MAX_BYTES = (
+    OPENBK_HTTP_INCOMING_BUFFER_MAX_BYTES - OPENBK_HTTP_MIN_REQUEST_OVERHEAD_BYTES
+)
+
+# =============================================================================
 # TOOL INVOCATION COUNTERS
 # =============================================================================
 
@@ -704,9 +740,79 @@ TOOL_MANIFESTS: dict[str, dict[str, Any]] = {
         privacy="metadata",
     ),
     "iot_set_power": _make_write_manifest("iot_set_power", timeout_ms=10000),
+    "iot_get_startup_config": {
+        "schema_version": 1,
+        "id": "iot_get_startup_config",
+        "name": "iot_get_startup_config",
+        "description": (
+            "Read OpenBK startup configuration: firmware identification, "
+            "byte-exact startup command with length and SHA-256 read back "
+            "from the /startup_command page (the /api/info startcmd field "
+            "is truncated and is not used), LittleFS autoexec.bat presence, "
+            "ping watchdog settings, and firmware write limits"
+        ),
+        "operation_kind": "read",
+        "risk": "low",
+        "determinism": "environment-dependent",
+        "latency": "interactive",
+        "impact": "none",
+        "active_state": "active",
+        "retryable": False,
+        "idempotent": False,
+        "reversible": False,
+        "requires_confirmation": False,
+        "idempotency_key_required": False,
+        "authorization_scopes": ["devices:read"],
+        "concurrency": {"scope": "target", "limit": 1},
+        "max_response_bytes": 262144,
+        "extensions": {
+            "confidentiality": "metadata",
+            "availability": "available",
+            "availability_reason": "read-only-byte-exact-startup-readback",
+            "timeout_ms": 15000,
+            "target_binding": {
+                "selector": "exact-device-id-or-authorized-address",
+                "revalidate_before_io": True,
+                "silent_fallback": False,
+            },
+        },
+    },
     "iot_set_startup_command": {
-        **_make_write_manifest("iot_set_startup_command", timeout_ms=10000),
-        "description": "Set device startup command / autoexec on OpenBK via /startup_command",
+        "schema_version": 1,
+        "id": "iot_set_startup_command",
+        "name": "iot_set_startup_command",
+        "description": (
+            "Set the OpenBK startup command with optimistic concurrency "
+            "(expected current SHA-256 from iot_get_startup_config) and "
+            "byte-exact read-back verification; no restart, no automatic "
+            "retry; gated by the narrow pilot-mutation authorization"
+        ),
+        "operation_kind": "write",
+        "risk": "medium",
+        "determinism": "environment-dependent",
+        "latency": "interactive",
+        "impact": "local",
+        "active_state": "active",
+        "retryable": False,
+        "idempotent": False,
+        "reversible": True,
+        "requires_confirmation": False,
+        "idempotency_key_required": False,
+        "authorization_scopes": ["devices:pilot-startup-command:write"],
+        "concurrency": {"scope": "target", "limit": 1},
+        "max_response_bytes": 65536,
+        "extensions": {
+            "confidentiality": "internal",
+            "availability": "available",
+            "availability_reason": "pilot-mutation-authorization-gated",
+            "pilot_mutation": True,
+            "timeout_ms": 15000,
+            "target_binding": {
+                "selector": "exact-device-id-or-authorized-address",
+                "revalidate_before_io": True,
+                "silent_fallback": False,
+            },
+        },
     },
     "iot_set_brightness": _make_write_manifest("iot_set_brightness", timeout_ms=10000),
     "iot_restart_device": _make_destructive_manifest(

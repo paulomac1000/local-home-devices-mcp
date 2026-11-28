@@ -5,9 +5,17 @@ Device configuration tools for OpenBK and Tasmota devices.
 Uses the _DeviceHttpSession from http_session.py for HTTP communication.
 """
 
+import hashlib
+import re
+from datetime import UTC, datetime
 from typing import Any
 
 from tools.constants import (
+    OPENBK_STARTUP_BACKLOG_ITEM_MAX_BYTES,
+    OPENBK_STARTUP_COMMAND_MAX_BYTES,
+    OPENBK_STARTUP_CONFIG_STORAGE_MAX_BYTES,
+    OPENBK_STARTUP_HTTP_FORM_MAX_BYTES,
+    OPENBK_STARTUP_TOKENIZER_MAX_BYTES,
     _error_response_extended,
     _success_response,
     check_write_enabled,
@@ -18,18 +26,21 @@ from tools.constants import (
 from tools.http_session import DeviceConnectionError, _build_url, _DeviceHttpSession
 from tools.validators import (
     ValidationError,
+    validate_ascii_command_payload,
     validate_channel_range,
     validate_flags_value,
     validate_mqtt_port,
     validate_name_pattern,
     validate_pin_range,
     validate_required_string,
+    validate_sha256_hex,
 )
 
 __all__ = [
     "_configure_mqtt",
     "_execute_command",
     "_get_full_info",
+    "_get_startup_config",
     "_set_flags",
     "_set_friendly_name",
     "_set_gpio",
@@ -64,6 +75,108 @@ def _build_unresolved_response(identifier: str) -> str:
 
 # Command blocklist for execute_command
 _BLOCKED_COMMANDS = {"Format", "reset", "restart", "OtaUrl", "flash", "backlog"}
+
+_STARTUP_FIELD_RE = re.compile(r'name="data" value="(.*?)">')
+_PING_HOST_RE = re.compile(r'name="host" value="([^"]*)"')
+_PING_DISCONNECT_RE = re.compile(r'name="disconnectTime" value="(-?\d+)"')
+
+
+def _sha256_hex(payload: str) -> str:
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _parse_int_or_none(value: Any) -> int | None:
+    try:
+        return int(str(value))
+    except (TypeError, ValueError):  # fmt: skip
+        return None
+
+
+def _parse_startup_command_page(html: str) -> str | None:
+    """Extract the stored startup command from the /startup_command page HTML.
+
+    The device renders the value unescaped inside a double-quoted attribute
+    (http_fns.c:172-173 uses poststr, not poststr_escaped). A stored value
+    containing a double quote therefore cannot be recovered byte-exactly at
+    this firmware; returns None for both unparseable pages and such values.
+    """
+    match = _STARTUP_FIELD_RE.search(html)
+    if match is None:
+        return None
+    value = match.group(1)
+    return None if '"' in value else value
+
+
+def _fetch_startup_command_page(session: _DeviceHttpSession) -> str | None:
+    """Read the stored startup command byte-exactly via the device page.
+
+    Raises:
+        DeviceConnectionError: On transport failure.
+    """
+    url_path, _ = _build_url("openbk", "startup_command_page")
+    html = session.get_form(url_path)
+    return _parse_startup_command_page(html)
+
+
+def _firmware_limits_receipt() -> dict[str, Any]:
+    """Return the firmware-derived startup-command limits with upstream sources."""
+    return {
+        "http_form_bytes": {
+            "max": OPENBK_STARTUP_HTTP_FORM_MAX_BYTES,
+            "source": "src/httpserver/http_fns.c:1627 (char tmpA[512])",
+        },
+        "command_tokenizer_bytes": {
+            "max": OPENBK_STARTUP_TOKENIZER_MAX_BYTES,
+            "source": "src/cmnds/cmd_tokenizer.c:10 (MAX_CMD_LEN 512)",
+        },
+        "backlog_item_bytes": {
+            "max": OPENBK_STARTUP_BACKLOG_ITEM_MAX_BYTES,
+            "source": "src/cmnds/cmd_tasmota.c:106,122 (char copy[128]; bytes past 127 dropped)",
+        },
+        "config_storage_bytes": {
+            "max": OPENBK_STARTUP_CONFIG_STORAGE_MAX_BYTES,
+            "source": "src/new_pins.h:1232 (char initCommandLine[1568], BK7231N class)",
+        },
+        "effective_max_bytes": {
+            "max": OPENBK_STARTUP_COMMAND_MAX_BYTES,
+            "source": "smallest firmware buffer a payload must fit end-to-end",
+        },
+    }
+
+
+def _validate_startup_command_payload(command: str) -> None:
+    """Validate a startup-command payload against all firmware-derived limits.
+
+    Checks, in order: printable ASCII without double quotes and control
+    characters, total length <= 512 bytes (HTTP form buffer, which is the
+    smallest end-to-end buffer), and each backlog item <= 127 bytes because
+    cmnd_backlog silently drops bytes past the 127th of every ';'-separated
+    item once a segment begins with the "backlog" command word.
+
+    Raises:
+        ValidationError: On the first violated rule.
+    """
+    validate_ascii_command_payload(command, "command", OPENBK_STARTUP_COMMAND_MAX_BYTES)
+    in_backlog = False
+    item_index = 0
+    for segment in command.split(";"):
+        item: str
+        if in_backlog:
+            item = segment
+        else:
+            first_word = segment.lstrip().split(" ", 1)[0] if segment.strip() else ""
+            if first_word.lower() == "backlog":
+                in_backlog = True
+                item = segment.lstrip()[len("backlog") :].lstrip()
+            else:
+                continue
+        item_index += 1
+        if len(item) > OPENBK_STARTUP_BACKLOG_ITEM_MAX_BYTES:
+            raise ValidationError(
+                f"backlog item {item_index} is {len(item)} bytes; the firmware limit is "
+                f"{OPENBK_STARTUP_BACKLOG_ITEM_MAX_BYTES} bytes per item "
+                "(cmnd_backlog silently drops bytes beyond the limit)"
+            )
 
 
 # --------------------------------------------------------------------------- #
@@ -542,25 +655,41 @@ def _start_ha_discovery(
         return _error_response_extended(code="DEVICE_ERROR", message=msg)
 
 
-def _set_startup_command(identifier: str, command: str, timeout_seconds: int = 10) -> str:
-    """Set the startup command (autoexec) on an OpenBK device.
+def _set_startup_command(
+    identifier: str,
+    command: str,
+    expected_current_sha256: str,
+    timeout_seconds: int = 10,
+) -> str:
+    """Set the startup command on an OpenBK device with verified delivery.
 
-    The startup command persists across reboots and is the only HTTP-based
-    way to persist GPIO configuration on OpenBK devices.
+    The write requires the SHA-256 of the currently stored command
+    (optimistic concurrency, no blind overwrite), is validated against
+    firmware-derived limits before any I/O, is sent exactly once (no
+    automatic retry, max_retries=0), and is verified by a byte-exact
+    read-back through the /startup_command page. The device is never
+    restarted. When read-back is impossible the receipt reports
+    verification_status "unverified" instead of claiming verified success.
 
     Args:
         identifier: IP address or device name.
-        command: Startup command string (e.g. "SetPinRole 6 1; SetPinChannel 6 1").
+        command: New startup command. ASCII only, no double quotes or control
+            characters, max 512 bytes total, each backlog item max 127 bytes.
+        expected_current_sha256: SHA-256 of the currently stored startup
+            command as reported by iot_get_startup_config.
         timeout_seconds: Request timeout in seconds.
 
     Returns:
-        JSON string with result.
+        JSON string. On success a mutation receipt with before/after length
+        and SHA-256, firmware limits applied, verification status, and a UTC
+        timestamp. On refusal a structured error (no write performed).
     """
     from tools.iot_discovery import _detect_device_type
 
     try:
         identifier = validate_required_string(identifier, "identifier")
-        command = validate_required_string(command, "command")
+        validate_sha256_hex(expected_current_sha256, "expected_current_sha256")
+        _validate_startup_command_payload(command)
     except ValidationError as exc:
         return _error_response_extended(code="INVALID_PARAM", message=str(exc))
 
@@ -575,23 +704,308 @@ def _set_startup_command(identifier: str, command: str, timeout_seconds: int = 1
             message=f"No IoT device found at {ip_address}",
         )
 
+    if device_type != "openbk":
+        return _error_response_extended(
+            code="UNSUPPORTED_TYPE",
+            message=(
+                "Verified startup-command writes are only supported on OpenBK devices; "
+                f"device resolved as {device_type}"
+            ),
+            suggestion=(
+                "Tasmota startup behavior uses Rule1/System#Boot, which has no byte-exact "
+                "HTTP read-back; use the Tasmota WebUI or console instead."
+            ),
+        )
+
     try:
         url_path, dev_type = _build_url(device_type, "set_startup_command", command=command)
-        session = _DeviceHttpSession(f"http://{ip_address}", default_timeout=timeout_seconds)
-        session.get_form(url_path)
+    except DeviceConnectionError as exc:
+        msg = str(exc)
+        if msg.startswith("[UNSUPPORTED_TYPE]"):
+            return _error_response_extended(code="UNSUPPORTED_TYPE", message=msg)
+        if msg.startswith("[ENCODED_REQUEST_TOO_LONG]"):
+            return _error_response_extended(
+                code="ENCODED_REQUEST_TOO_LONG",
+                message=msg,
+                retryable=False,
+                suggestion=(
+                    "Shorten the command: URL encoding can expand the payload beyond "
+                    "the device's 1024-byte receive buffer."
+                ),
+            )
+        return _error_response_extended(code="DEVICE_ERROR", message=msg)
+
+    timestamp = datetime.now(UTC).isoformat()
+    payload_len = len(command.encode("utf-8"))
+    payload_sha = _sha256_hex(command)
+    limits = _firmware_limits_receipt()
+
+    # max_retries=0: a write must never be retried automatically.
+    session = _DeviceHttpSession(
+        f"http://{ip_address}", default_timeout=timeout_seconds, max_retries=0
+    )
+
+    try:
+        current = _fetch_startup_command_page(session)
+    except DeviceConnectionError as exc:
+        return _error_response_extended(
+            code="PRE_READ_UNAVAILABLE",
+            message=f"Cannot read the current startup command: {exc}",
+            retryable=False,
+            suggestion=(
+                "Refusing to write without a verified pre-read (no blind overwrite). "
+                "Retry once the device is reachable."
+            ),
+        )
+    if current is None:
+        return _error_response_extended(
+            code="PRE_READ_UNPARSEABLE",
+            message="Could not parse the startup command field on the /startup_command page",
+            suggestion="Refusing to write without a verified pre-read (no blind overwrite).",
+        )
+
+    before = {
+        "length_bytes": len(current.encode("utf-8")),
+        "sha256": _sha256_hex(current),
+    }
+
+    if before["sha256"] != expected_current_sha256:
+        return _error_response_extended(
+            code="EXPECTED_HASH_MISMATCH",
+            message=(
+                f"Current startup command SHA-256 {before['sha256']} does not match the "
+                f"expected {expected_current_sha256}; refusing to overwrite"
+            ),
+            retryable=False,
+            suggestion="Re-read with iot_get_startup_config and retry with the fresh hash.",
+            current_length_bytes=before["length_bytes"],
+        )
+
+    def _receipt(
+        *,
+        changed: bool,
+        write_performed: bool,
+        verified: bool,
+        verification_status: str,
+        verification_note: str,
+        after: dict[str, Any] | None,
+    ) -> str:
         return _success_response(
             {
                 "device_type": dev_type,
-                "command": command,
                 "ip": ip_address,
-                "message": "Startup command set. Device will execute on next boot.",
+                "changed": changed,
+                "write_performed": write_performed,
+                "verified": verified,
+                "verification_status": verification_status,
+                "verification_note": verification_note,
+                "payload": {"length_bytes": payload_len, "sha256": payload_sha},
+                "before": before,
+                "after": after,
+                "firmware_limits_applied": limits,
+                "timestamp": timestamp,
             }
         )
+
+    if current == command:
+        return _receipt(
+            changed=False,
+            write_performed=False,
+            verified=True,
+            verification_status="verified",
+            verification_note=(
+                "Stored startup command already matches the payload; write skipped."
+            ),
+            after=before,
+        )
+
+    try:
+        session.get_form(url_path)
+    except DeviceConnectionError as exc:
+        return _error_response_extended(
+            code="WRITE_FAILED",
+            message=f"Startup command write failed: {exc}",
+            retryable=False,
+            suggestion=(
+                "The device may or may not have applied the change; re-read with "
+                "iot_get_startup_config before retrying."
+            ),
+        )
+
+    try:
+        readback = _fetch_startup_command_page(session)
+    except DeviceConnectionError as exc:
+        return _receipt(
+            changed=True,
+            write_performed=True,
+            verified=False,
+            verification_status="unverified",
+            verification_note=f"Read-back failed after the write: {exc}",
+            after=None,
+        )
+
+    if readback is None:
+        return _receipt(
+            changed=True,
+            write_performed=True,
+            verified=False,
+            verification_status="unverified",
+            verification_note=("Read-back page could not be parsed; byte verification impossible."),
+            after=None,
+        )
+
+    after = {
+        "length_bytes": len(readback.encode("utf-8")),
+        "sha256": _sha256_hex(readback),
+    }
+    byte_identical = (
+        readback == command
+        and after["length_bytes"] == payload_len
+        and after["sha256"] == payload_sha
+    )
+    if byte_identical:
+        return _receipt(
+            changed=True,
+            write_performed=True,
+            verified=True,
+            verification_status="verified",
+            verification_note="Read-back is byte-identical to the payload.",
+            after=after,
+        )
+    return _receipt(
+        changed=True,
+        write_performed=True,
+        verified=False,
+        verification_status="unverified",
+        verification_note=(
+            f"Read-back mismatch: expected {payload_len} bytes / {payload_sha}, "
+            f"observed {after['length_bytes']} bytes / {after['sha256']}"
+        ),
+        after=after,
+    )
+
+
+def _get_startup_config(identifier: str, timeout_seconds: int = 10) -> str:
+    """Read OpenBK startup configuration with a byte-exact startup command.
+
+    Reads are active by default. Firmware identification comes from
+    /api/info (build string, chipset, generic flags bitfield) and Status 0
+    (version, build date). The startup command is read from the
+    /startup_command device page, whose value is rendered with poststr and
+    therefore byte-exact; the /api/info startcmd field is truncated at 255
+    characters by hprintf255 and is deliberately not used. Also reports
+    LittleFS autoexec.bat presence (via /api/lfs/autoexec.bat), ping watchdog
+    settings (from /cfg_ping), and the firmware-derived write limits.
+
+    Args:
+        identifier: IP address or device name.
+        timeout_seconds: Request timeout in seconds.
+
+    Returns:
+        JSON string with firmware info, startup command (value, byte length,
+        SHA-256), autoexec.bat presence, ping watchdog settings, and limits.
+    """
+    from tools.iot_discovery import _detect_device_type
+
+    try:
+        identifier = validate_required_string(identifier, "identifier")
+    except ValidationError as exc:
+        return _error_response_extended(code="INVALID_PARAM", message=str(exc))
+
+    ip_address = _resolve_or_fail(identifier)
+    if not ip_address:
+        return _build_unresolved_response(identifier)
+
+    device_type = _detect_device_type(ip_address, timeout_seconds)
+    if not device_type:
+        return _error_response_extended(
+            code="DEVICE_NOT_FOUND",
+            message=f"No IoT device found at {ip_address} (resolved from '{identifier}')",
+        )
+
+    try:
+        api_url, _ = _build_url(device_type, "api_info")
+        status_url, dev_type = _build_url(device_type, "get_full_info")
+    except DeviceConnectionError as exc:
+        return _error_response_extended(
+            code="UNSUPPORTED_TYPE",
+            message=str(exc),
+            suggestion="iot_get_startup_config is only supported on OpenBK devices.",
+        )
+
+    session = _DeviceHttpSession(f"http://{ip_address}", default_timeout=timeout_seconds)
+
+    try:
+        api_info = session.get_json(api_url)
+        status0 = session.get_json(status_url)
+        stored_command = _fetch_startup_command_page(session)
     except DeviceConnectionError as exc:
         msg = str(exc)
         if msg.startswith("[UNSUPPORTED_TYPE]"):
             return _error_response_extended(code="UNSUPPORTED_TYPE", message=msg)
         return _error_response_extended(code="DEVICE_ERROR", message=msg)
+
+    if stored_command is None:
+        return _error_response_extended(
+            code="READBACK_UNPARSEABLE",
+            message="Could not parse the startup command field from the /startup_command page",
+            suggestion=(
+                "The stored value may contain a double quote, which this firmware cannot "
+                "render back byte-exactly; inspect the device web app directly."
+            ),
+        )
+
+    autoexec_status, _autoexec_body = session.get_text(_build_url("openbk", "autoexec_bat")[0])
+    ping_status, ping_html = session.get_text(_build_url("openbk", "ping_watchdog_page")[0])
+
+    ping_watchdog: dict[str, Any] = {
+        "enabled": False,
+        "host": "",
+        "action_after_seconds_no_reply": None,
+        "interval_seconds": None,
+        "source_page_http_status": ping_status,
+    }
+    ping_host_match = _PING_HOST_RE.search(ping_html)
+    ping_disconnect_match = _PING_DISCONNECT_RE.search(ping_html)
+    if ping_host_match is not None:
+        ping_watchdog["host"] = ping_host_match.group(1)
+        ping_watchdog["enabled"] = bool(ping_host_match.group(1))
+    if ping_disconnect_match is not None:
+        ping_watchdog["action_after_seconds_no_reply"] = int(ping_disconnect_match.group(1))
+    ping_watchdog["interval_seconds_note"] = (
+        "ping interval is not exposed over HTTP at OpenBeken 1.17.482 "
+        "(http_fns.c:1167-1171); only host and disconnectTime are reachable via /cfg_ping"
+    )
+
+    status_fwr = status0.get("StatusFWR", {}) if isinstance(status0, dict) else {}
+    firmware = {
+        "version": status_fwr.get("Version", api_info.get("build", "Unknown")),
+        "build_date": status_fwr.get("BuildDateTime", ""),
+        "chipset": api_info.get("chipset", ""),
+        "generic_flags": _parse_int_or_none(api_info.get("flags")),
+        "build_string": api_info.get("build", ""),
+    }
+
+    return _success_response(
+        {
+            "device_type": dev_type,
+            "ip": ip_address,
+            "firmware": firmware,
+            "startup_command": {
+                "value": stored_command,
+                "length_bytes": len(stored_command.encode("utf-8")),
+                "sha256": _sha256_hex(stored_command),
+                "readback_source": "/startup_command page (byte-exact; rendered via poststr)",
+                "api_info_startcmd_is_truncated": True,
+            },
+            "autoexec_bat": {
+                "present": autoexec_status == 200,
+                "http_status": autoexec_status,
+            },
+            "ping_watchdog": ping_watchdog,
+            "write_limits": _firmware_limits_receipt(),
+        }
+    )
 
 
 def _set_friendly_name(identifier: str, friendly_name: str, timeout_seconds: int = 10) -> str:
@@ -1049,34 +1463,67 @@ def register_iot_config_tools(mcp: Any) -> None:
 
     @mcp.tool()
     @inject_tool_risk_prefix
-    def iot_set_startup_command(identifier: str, command: str, timeout_seconds: int = 10) -> str:
-        """Set device startup command (autoexec) on an OpenBK device.
+    def iot_get_startup_config(identifier: str, timeout_seconds: int = 10) -> str:
+        """Read OpenBK startup configuration, including the byte-exact startup command.
 
-        The startup command is the only HTTP-based way to persist GPIO
-        pin configuration across reboots on OpenBK devices. Critical for
-        device automation without Web App access.
+        Returns firmware identification (version, build date, chipset, generic
+        flags bitfield), the current startup command with exact byte length and
+        SHA-256, LittleFS autoexec.bat presence, ping watchdog settings, and
+        the firmware-derived write limits. The startup command is read from
+        the /startup_command device page, which renders the full value; the
+        /api/info startcmd field is truncated at 255 characters and is not used.
 
         Args:
             identifier: IP address or device name.
-            command: Startup command string (e.g. "SetPinRole 6 1; SetPinChannel 6 1").
             timeout_seconds: Request timeout in seconds (default 10).
 
         Returns:
-            JSON with result.
-
-        @since v1.6.0
+            JSON with startup configuration and firmware write limits.
         """
         try:
             start_tool_context()
-            check_write_enabled()
+            increment_tool_count("iot_get_startup_config")
+            return _get_startup_config(identifier, timeout_seconds)
+        except Exception as exc:
+            return _error_response_extended(code="INTERNAL_ERROR", message=str(exc))
+
+    @mcp.tool()
+    @inject_tool_risk_prefix
+    def iot_set_startup_command(
+        identifier: str,
+        command: str,
+        expected_current_sha256: str,
+        timeout_seconds: int = 10,
+    ) -> str:
+        """Set the OpenBK startup command with optimistic concurrency and byte-exact verification.
+
+        Requires the SHA-256 of the currently stored command (from
+        iot_get_startup_config) and refuses to overwrite when the device no
+        longer matches it. The payload is validated against firmware limits
+        (512-byte HTTP form buffer, 512-byte tokenizer, 127-byte backlog
+        items, printable ASCII without double quotes or control characters)
+        before any I/O, is written exactly once without automatic retry, and
+        is then verified by a byte-exact read-back (length, SHA-256, and byte
+        comparison). The device is never restarted. Authorization is owned by
+        the policy gate (pilot-mutation mode), not the global write flag.
+
+        Args:
+            identifier: IP address or device name.
+            command: New startup command (ASCII, max 512 bytes).
+            expected_current_sha256: SHA-256 of the currently stored startup
+                command as reported by iot_get_startup_config.
+            timeout_seconds: Request timeout in seconds (default 10).
+
+        Returns:
+            JSON mutation receipt with before/after length and SHA-256,
+            verification status, and firmware limits applied; or a
+            structured error (no write performed).
+        """
+        try:
+            start_tool_context()
             increment_tool_count("iot_set_startup_command")
-            return _set_startup_command(identifier, command, timeout_seconds)
-        except ValidationError as exc:
-            return _error_response_extended(
-                code="WRITE_DISABLED",
-                message=str(exc),
-                retryable=False,
-                suggestion="Ask the server operator to set ENABLE_WRITE_OPERATIONS=1.",
+            return _set_startup_command(
+                identifier, command, expected_current_sha256, timeout_seconds
             )
         except Exception as exc:
             return _error_response_extended(code="INTERNAL_ERROR", message=str(exc))

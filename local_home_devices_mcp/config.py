@@ -85,6 +85,8 @@ class Settings:
     http_max_header_bytes: int = 32 * 1024
     http_max_connections: int = 64
     http_queue_limit: int = 32
+    pilot_mutations_enabled: bool = False
+    pilot_mutation_targets: tuple[str, ...] = ()
 
     @property
     def is_loopback(self) -> bool:
@@ -386,6 +388,8 @@ def load_settings() -> Settings:
             minimum=0,
             maximum=4096,
         ),
+        pilot_mutations_enabled=_bool("MCP_PILOT_MUTATIONS_ENABLED", False),
+        pilot_mutation_targets=_csv("MCP_PILOT_MUTATION_TARGETS"),
     )
     settings.validate()
     return settings
