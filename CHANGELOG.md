@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.7.0] — 2026-11-28
+
+### Added
+- `iot_get_startup_config` [READ] — OpenBK startup configuration read: firmware identification (version, build date, chipset, generic flags), the current startup command with exact byte length and SHA-256 read byte-exactly from the /startup_command device page, LittleFS autoexec.bat presence (via /api/lfs/autoexec.bat), ping watchdog settings (from /cfg_ping), and the firmware-derived write limits with upstream source references
+- Verified startup-command write path with optimistic concurrency (`expected_current_sha256`), firmware-aware payload validation, single-shot write (no automatic retry), byte-exact read-back verification, and an explicit mutation receipt (before/after hashes, lengths, limits applied, UTC timestamp)
+
+### Changed
+- `iot_set_startup_command` is now OpenBK-only and requires `expected_current_sha256`; it validates payload limits (512-byte HTTP form buffer, 512-byte tokenizer, 127-byte backlog items, printable ASCII without double quotes or control characters), refuses to overwrite on hash mismatch (`EXPECTED_HASH_MISMATCH`), refuses to write without a verified pre-read (`PRE_READ_UNAVAILABLE` / `PRE_READ_UNPARSEABLE`), and reports `verification_status: "unverified"` instead of a verified success when read-back fails. The previous unverified form write (which silently truncated at 512 bytes, wrapped Tasmota payloads in an unverifiable Rule1 backlog, and trusted the device's unconditional "Command changed!" reply) is removed
+- `iot_get_full_info` flags for OpenBK: `generic_flags` now reports the real OpenBeken generic flags bitfield from /api/info; the Tasmota-compatible `StatusLOG.SetOption[0]`/`[1]` values are reported separately as `tasmota_compat_setoption0`/`tasmota_compat_setoption1` (the old code reported SetOption[0] as `generic_flags`, conflating the two values)
+- `_DeviceHttpSession` accepts `max_retries` (default 1, unchanged) and adds `get_text()` returning `(status_code, body)` for presence probing; the startup-command write path constructs its session with `max_retries=0`
+- `TOOLS_VERSION` bumped from 1.6.0 to 1.7.0; registered tool count increased from 67 to 68
+
+### Documentation
+- README tool table updated with `iot_get_startup_config` and the verified `iot_set_startup_command`; AGENTS.md file inventory lists `iot_config.py` (8 tools) and `http_session.py`
+
 ## [1.6.0] — 2026-06-07
 
 ### Added

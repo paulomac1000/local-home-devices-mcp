@@ -43,14 +43,14 @@ class _DeviceHttpSession:
         default_timeout: Default per-request timeout in seconds.
     """
 
-    def __init__(self, base_url: str, default_timeout: int = 10) -> None:
+    def __init__(self, base_url: str, default_timeout: int = 10, max_retries: int = 1) -> None:
         # ---- Public attributes ------------------------------------------------
         self._base_url: str = base_url.rstrip("/")
         self._default_timeout: int = default_timeout
 
         # ---- Session setup ----------------------------------------------------
         self._session = requests.Session()
-        adapter = HTTPAdapter(max_retries=1)
+        adapter = HTTPAdapter(max_retries=max_retries)
         self._session.mount("http://", adapter)
         self._session.mount("https://", adapter)
 
@@ -154,6 +154,43 @@ class _DeviceHttpSession:
         except requests.exceptions.RequestException as exc:
             raise DeviceConnectionError(f"Request error: {exc}") from exc
 
+    def get_text(
+        self,
+        path: str,
+        params: dict[str, Any] | None = None,
+        timeout: int | None = None,
+    ) -> tuple[int, str]:
+        """GET request returning the HTTP status code and raw body text.
+
+        Unlike :meth:`get_form`, HTTP error statuses are returned to the
+        caller instead of raised, so callers can distinguish a missing
+        resource (404) from a transport failure. Transport-level failures
+        (timeout, connection error) still raise DeviceConnectionError.
+
+        Args:
+            path: URL path relative to base_url.
+            params: Optional query parameters as a dict.
+            timeout: Per-request timeout in seconds (uses ``default_timeout``
+                when ``None``).
+
+        Returns:
+            Tuple of ``(status_code, response_text)``.
+
+        Raises:
+            DeviceConnectionError: On timeout or connection failure.
+        """
+        url = f"{self._base_url}{path}"
+        t = self._resolve_timeout(timeout)
+        try:
+            resp = self._session.get(url, params=params, timeout=t)
+        except requests.exceptions.Timeout as exc:
+            raise DeviceConnectionError("Connection timed out") from exc
+        except requests.exceptions.ConnectionError as exc:
+            raise DeviceConnectionError(f"Connection failed: {exc}") from exc
+        except requests.exceptions.RequestException as exc:
+            raise DeviceConnectionError(f"Request error: {exc}") from exc
+        return resp.status_code, resp.text
+
 
 # =============================================================================
 # URL dispatch
@@ -211,6 +248,21 @@ def _build_url(device_type: str, endpoint_name: str, **params: Any) -> tuple[str
         raise DeviceConnectionError(
             "[UNSUPPORTED_TYPE] set_startup_command is only supported on OpenBK and Tasmota"
         )
+
+    # --- OpenBK-only fixed-path endpoints -----------------------------------
+
+    if endpoint_name in ("api_info", "startup_command_page", "autoexec_bat", "ping_watchdog_page"):
+        if device_type != "openbk":
+            raise DeviceConnectionError(
+                f"[UNSUPPORTED_TYPE] {endpoint_name} is only supported on OpenBK devices"
+            )
+        paths = {
+            "api_info": "/api/info",
+            "startup_command_page": "/startup_command",
+            "autoexec_bat": "/api/lfs/autoexec.bat",
+            "ping_watchdog_page": "/cfg_ping",
+        }
+        return (paths[endpoint_name], "openbk")
 
     # --- Dispatch by device type ---
 

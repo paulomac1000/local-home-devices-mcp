@@ -70,9 +70,30 @@ ENABLE_WRITE_OPERATIONS = os.getenv("ENABLE_WRITE_OPERATIONS", "0") == "1"
 _DEFAULT_OCTETS = START_IP.rsplit(".", 1)[0]
 DEFAULT_NETWORK_RANGE = NETWORK_RANGE or f"{_DEFAULT_OCTETS}.0/24"
 
-TOOLS_VERSION = "1.6.0"
+TOOLS_VERSION = "1.7.0"
 
 DEFAULT_HA_DISCOVERY_PREFIX = "homeassistant"
+
+# =============================================================================
+# OPENBK STARTUP COMMAND FIRMWARE LIMITS (OpenBeken tag 1.17.482, BK7231N class)
+# =============================================================================
+# Derived from the upstream OpenBeken 1.17.482 sources (paths are upstream
+# repository paths relative to src/):
+# - HTTP form buffer: httpserver/http_fns.c:1627 (char tmpA[512]); the
+#   startup-command handler decodes "data" into this buffer, silently
+#   truncating anything longer.
+# - Command tokenizer: cmnds/cmd_tokenizer.c:10 (#define MAX_CMD_LEN 512).
+# - Backlog item buffer: cmnds/cmd_tasmota.c:106 (char copy[128]); bytes past
+#   the 127th are dropped (cmd_tasmota.c:122).
+# - Config storage: new_pins.h:1232 (char initCommandLine[1568] on all
+#   platforms except W600/W800, which use new_pins.h:1228 char[512]).
+OPENBK_STARTUP_HTTP_FORM_MAX_BYTES = 512
+OPENBK_STARTUP_TOKENIZER_MAX_BYTES = 512
+OPENBK_STARTUP_BACKLOG_ITEM_MAX_BYTES = 127
+OPENBK_STARTUP_CONFIG_STORAGE_MAX_BYTES = 1568
+# The smallest firmware buffer a startup command must fit end-to-end is the
+# HTTP form buffer (512): tokenizer and storage are both larger.
+OPENBK_STARTUP_COMMAND_MAX_BYTES = OPENBK_STARTUP_HTTP_FORM_MAX_BYTES
 
 # =============================================================================
 # TOOL INVOCATION COUNTERS
@@ -703,9 +724,26 @@ TOOL_MANIFESTS: dict[str, dict[str, Any]] = {
         privacy="metadata",
     ),
     "iot_set_power": _make_write_manifest("iot_set_power", timeout_ms=10000),
+    "iot_get_startup_config": {
+        **_make_manifest(
+            "iot_get_startup_config",
+            timeout_ms=15000,
+            latency="moderate",
+            privacy="metadata",
+        ),
+        "description": (
+            "Read OpenBK startup configuration: firmware identification, "
+            "byte-exact startup command with length and SHA-256, LittleFS "
+            "autoexec.bat presence, ping watchdog settings, and firmware write limits"
+        ),
+    },
     "iot_set_startup_command": {
-        **_make_write_manifest("iot_set_startup_command", timeout_ms=10000),
-        "description": "Set device startup command / autoexec on OpenBK via /startup_command",
+        **_make_write_manifest("iot_set_startup_command", timeout_ms=15000),
+        "description": (
+            "Set the OpenBK startup command with optimistic-concurrency "
+            "(expected current SHA-256) and byte-exact read-back verification; "
+            "no restart, no automatic retry"
+        ),
     },
     "iot_set_brightness": _make_write_manifest("iot_set_brightness", timeout_ms=10000),
     "iot_restart_device": _make_destructive_manifest(

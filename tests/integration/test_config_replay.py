@@ -33,9 +33,15 @@ class TestOpenBKReplay:
 
     @staticmethod
     def _mock_openbk(mock_session_cls):
-        """Set up mock session with recorded OpenBK Status 0 response."""
+        """Set up mock session with recorded OpenBK responses dispatched by URL."""
         mock_session = MagicMock()
-        mock_session.get_json.return_value = openbk_status0_response()
+
+        def get_json_dispatch(url: str):
+            if "api/info" in url:
+                return {"build": "OpenBK 1.17.306", "chipset": "BK7231N", "flags": "138413060"}
+            return openbk_status0_response()
+
+        mock_session.get_json.side_effect = get_json_dispatch
         mock_session_cls.return_value = mock_session
         return mock_session
 
@@ -80,7 +86,7 @@ class TestOpenBKReplay:
             assert isinstance(data["data"]["wifi_signal"], int)
 
     def test_full_info_parses_flags(self, mcp_client):
-        """Verify generic_flags parsed from SetOption[0] hex is an integer."""
+        """generic_flags comes from /api/info; the SetOption view is reported separately."""
         with (
             patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
             patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
@@ -89,7 +95,11 @@ class TestOpenBKReplay:
 
             data = _get_result(mcp_client, "iot_get_full_info", identifier="192.0.2.101")
             assert data["success"] is True
-            assert isinstance(data["data"]["flags"]["generic_flags"], int)
+            flags = data["data"]["flags"]
+            assert isinstance(flags["generic_flags"], int)
+            assert flags["generic_flags"] == 138413060
+            assert flags["generic_flags_source"] == "/api/info flags"
+            assert isinstance(flags["tasmota_compat_setoption0"], int)
 
     def test_set_name_creates_correct_url(self, mcp_client):
         """Verify iot_set_name builds URL containing shortName param."""
@@ -322,7 +332,7 @@ class TestTasmotaReplay:
             assert "SetOption19" in url_path
 
     def test_tasmota_startup_command(self, mcp_client):
-        """Set startup command on Tasmota -- builds Rule1 with the command."""
+        """Verified startup writes are OpenBK-only -- Tasmota is rejected before I/O."""
         with (
             patch("tools.iot_discovery._detect_device_type", return_value="tasmota"),
             patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
@@ -335,11 +345,11 @@ class TestTasmotaReplay:
                 "iot_set_startup_command",
                 identifier="192.0.2.100",
                 command="Power1 ON",
+                expected_current_sha256="a" * 64,
             )
-            assert data["success"] is True
-            mock_session.get_form.assert_called_once()
-            url_path = mock_session.get_form.call_args[0][0]
-            assert "Rule1" in url_path
+            assert data["success"] is False
+            assert data["error"]["code"] == "UNSUPPORTED_TYPE"
+            mock_session.get_form.assert_not_called()
 
 
 # ============================================================================

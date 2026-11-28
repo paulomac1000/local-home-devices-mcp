@@ -267,7 +267,17 @@ class TestConfigToolsMocked:
             patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
         ):
             mock_session = MagicMock()
-            mock_session.get_json.return_value = mock_openbk_status
+
+            def get_json_dispatch(url: str):
+                if "api/info" in url:
+                    return {
+                        "build": "OpenBK 1.17.306",
+                        "chipset": "BK7231N",
+                        "flags": "138413060",
+                    }
+                return mock_openbk_status
+
+            mock_session.get_json.side_effect = get_json_dispatch
             mock_session_cls.return_value = mock_session
 
             data = _get_result(mcp_client, "iot_get_full_info", identifier="192.0.2.101")
@@ -282,9 +292,13 @@ class TestConfigToolsMocked:
             assert data["data"]["wifi_signal"] == -69
             assert data["data"]["uptime"] == "0T02:35:00"
             assert data["data"]["source"] == "Status 0"
-            # OpenBK-specific: flags parsed as generic_flags
-            assert "generic_flags" in data["data"]["flags"]
-            assert "generic_flags_2" in data["data"]["flags"]
+            # OpenBK flags: generic_flags from /api/info, SetOption view kept separate
+            assert data["data"]["flags"]["generic_flags"] == 138413060
+            assert data["data"]["flags"]["generic_flags_source"] == "/api/info flags"
+            assert data["data"]["flags"]["tasmota_compat_setoption0"] == int("000A8009", 16)
+            assert data["data"]["flags"]["tasmota_compat_setoption1"] == int(
+                "2805C80001000600003C5A0A000000000000"[-8:], 16
+            )
 
     # ------------------------------------------------------------------
     # _get_full_info — Tasmota Status 0 response parsing (mocked)

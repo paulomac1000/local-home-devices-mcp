@@ -134,6 +134,8 @@ All read-only operations - no device state is modified.
 | `iot_execute_command` | [DESTRUCTIVE] | Execute raw /cm?cmnd= command with blocked-command safety |
 | `iot_start_ha_discovery` | [WRITE] | Trigger Home Assistant MQTT discovery (OpenBK via /ha_discovery) |
 | `iot_get_full_info` | [READ] | Enhanced device info: MAC, version, flags, MQTT, WiFi (both OpenBK and Tasmota) |
+| `iot_get_startup_config` | [READ] | OpenBK startup config: firmware, byte-exact startup command (length + SHA-256), autoexec.bat presence, ping watchdog, firmware write limits |
+| `iot_set_startup_command` | [WRITE] | Set OpenBK startup command with optimistic-concurrency SHA-256 and byte-exact read-back verification; never restarts or retries |
 
 ### Introspection
 

@@ -10,7 +10,7 @@ health_port: 9100
 rest_port: 9102
 use_docker: true
 is_mcp: true
-expected_tools: 67  # v1.6.0 — 51 base + 16 new config tools
+expected_tools: 68  # v1.7.0 — 51 base + 16 config tools + iot_get_startup_config
 use_codecov: true
 use_semgrep: true
 use_dependabot: true

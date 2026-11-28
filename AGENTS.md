@@ -174,6 +174,8 @@ local-home-devices-mcp/
 │   ├── iot_tuya.py              # Tuya cloud + local control (10 tools)
 │   ├── iot_openhasp.py          # OpenHASP panel tools (20 tools)
 │   ├── iot_hikvision.py         # Hikvision doorbell tools (7 tools)
+│   ├── iot_config.py            # Device configuration tools (8 tools)
+│   ├── http_session.py          # Device HTTP session + URL dispatch
 │   ├── openhasp/                # OpenHASP sub-package (HTTP, Telnet, diagnostics)
 │   └── hikvision/               # Hikvision sub-package (ISAPI, Docker)
 ├── tests/

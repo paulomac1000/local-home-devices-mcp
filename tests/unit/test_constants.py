@@ -28,7 +28,7 @@ class TestResponseHelpers:
         assert data["data"] == {"key": "value"}
         assert "_meta" in data
         assert "request_id" in data["_meta"]
-        assert data["_meta"]["tool_version"] == "1.6.0"
+        assert data["_meta"]["tool_version"] == "1.7.0"
 
     def test_success_response_with_list(self):
         result = _success_response([1, 2, 3])
@@ -79,7 +79,7 @@ class TestResponseHelpers:
         # correlates with the log lines for the same invocation.
         assert meta["request_id"] == rid
         assert len(meta["request_id"]) == 36  # UUID length
-        assert meta["tool_version"] == "1.6.0"
+        assert meta["tool_version"] == "1.7.0"
 
     def test_build_meta_with_extra(self):
         meta = _build_meta(cached=True, duration_ms=42)
@@ -145,7 +145,7 @@ class TestToolManifest:
             assert not missing, f"Tool '{tool_name}' missing fields: {missing}"
 
     def test_new_config_tool_manifests_have_descriptions(self):
-        """Verify all 8 new v1.6.0 config tool manifests have non-empty descriptions."""
+        """Verify v1.6.0 and v1.7.0 config tool manifests have non-empty descriptions."""
         from tools.constants import TOOL_MANIFESTS
 
         new_tools = [
@@ -157,6 +157,7 @@ class TestToolManifest:
             "iot_set_startup_command",
             "iot_start_ha_discovery",
             "iot_get_full_info",
+            "iot_get_startup_config",
         ]
 
         for tool_name in new_tools:

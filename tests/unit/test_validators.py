@@ -4,6 +4,7 @@ import pytest
 
 from tools.validators import (
     ValidationError,
+    validate_ascii_command_payload,
     validate_brightness,
     validate_channel,
     validate_http_url,
@@ -12,6 +13,7 @@ from tools.validators import (
     validate_openhasp_telnet_command,
     validate_power_state,
     validate_required_string,
+    validate_sha256_hex,
 )
 
 pytestmark = pytest.mark.unit
@@ -132,3 +134,74 @@ class TestStructuredStringValidators:
     def test_validate_http_url_rejects_invalid_values(self, value):
         with pytest.raises(ValidationError):
             validate_http_url(value, "firmware_url")
+
+
+class TestValidateSha256Hex:
+    """Tests for validate_sha256_hex."""
+
+    def test_accepts_lowercase_digest(self):
+        digest = "a" * 64
+        assert validate_sha256_hex(digest, "hash") == digest
+
+    def test_normalizes_uppercase_to_lowercase(self):
+        assert validate_sha256_hex("A" * 64, "hash") == "a" * 64
+
+    def test_rejects_wrong_length(self):
+        with pytest.raises(ValidationError, match="64-character"):
+            validate_sha256_hex("a" * 63, "hash")
+
+    def test_rejects_non_hex_characters(self):
+        with pytest.raises(ValidationError, match="64-character"):
+            validate_sha256_hex("g" * 64, "hash")
+
+    def test_rejects_none(self):
+        with pytest.raises(ValidationError, match="required"):
+            validate_sha256_hex(None, "hash")
+
+
+class TestValidateAsciiCommandPayload:
+    """Tests for validate_ascii_command_payload."""
+
+    def test_returns_payload_unchanged(self):
+        payload = "  SetPinRole 6 1  "
+        assert validate_ascii_command_payload(payload, "command", 512) == payload
+
+    def test_accepts_max_length(self):
+        payload = "a" * 512
+        assert validate_ascii_command_payload(payload, "command", 512) == payload
+
+    def test_rejects_over_max_length(self):
+        with pytest.raises(ValidationError, match="firmware limit is 512"):
+            validate_ascii_command_payload("a" * 513, "command", 512)
+
+    def test_rejects_empty(self):
+        with pytest.raises(ValidationError, match="required"):
+            validate_ascii_command_payload("", "command", 512)
+
+    def test_rejects_none(self):
+        with pytest.raises(ValidationError, match="required"):
+            validate_ascii_command_payload(None, "command", 512)
+
+    def test_rejects_whitespace_only(self):
+        with pytest.raises(ValidationError, match="whitespace-only"):
+            validate_ascii_command_payload(" \t ", "command", 512)
+
+    def test_rejects_non_ascii(self):
+        with pytest.raises(ValidationError, match="pure ASCII"):
+            validate_ascii_command_payload("cmd \u0105", "command", 512)
+
+    def test_rejects_control_characters(self):
+        with pytest.raises(ValidationError, match="control character"):
+            validate_ascii_command_payload("cmd\nnext", "command", 512)
+
+    def test_rejects_delete_character(self):
+        with pytest.raises(ValidationError, match="control character"):
+            validate_ascii_command_payload("cmd\x7f", "command", 512)
+
+    def test_rejects_double_quotes(self):
+        with pytest.raises(ValidationError, match="double quotes"):
+            validate_ascii_command_payload('echo "hi"', "command", 512)
+
+    def test_accepts_printable_ascii_punctuation(self):
+        payload = "backlog led_baseColor #FF0000; led_enableAll 1 <&>?'!"
+        assert validate_ascii_command_payload(payload, "command", 512) == payload
