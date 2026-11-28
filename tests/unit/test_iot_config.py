@@ -7,6 +7,7 @@ command execution with blocklist, HA discovery triggering, and full info retriev
 
 import hashlib
 import json
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -3085,23 +3086,41 @@ class TestTasmotaConfigTools:
             assert data["error"]["code"] == "DEVICE_ERROR"
 
 
-class TestObservationArtifactBoundary:
-    """MCP-01: the exact 504-byte observation artifact class must survive end-to-end.
+OBSERVATION_ARTIFACT_PATH = (
+    Path(__file__).resolve().parents[1] / "fixtures" / "bedroom-ir-startup-command-observation.txt"
+)
+OBSERVATION_ARTIFACT_SHA256 = "6fe1323c9ae6e3c10c5570d9884ad2beca2f0e512d6c1937e93811a6946405bb"
 
-    The operator's artifact is 504 bytes with SHA-256
-    6fe1323c9ae6e3c10c5570d9884ad2beca2f0e512d6c1937e93811a6946405bb; the digest
-    is not reversible, so this suite pins an equally sized deterministic artifact
-    and asserts the full boundary chain: 504/510/511 accepted, 512 rejected,
-    encoded-expansion rejected.
+
+def _load_observation_artifact() -> str:
+    """Load the exact approved Bedroom IR observation payload.
+
+    Provenance: docs/incidents/openbk-bedroom-ir-pilot/
+    bedroom-ir-startup-command-observation.txt in the stack-hassio
+    issue-264-bedroom-ir worktree. The source file carries exactly one
+    trailing LF over the 504 approved ASCII bytes; the fixture is the
+    byte-exact stripped payload (tests/fixtures/... is marked -text in
+    .gitattributes so git cannot normalize the bytes).
+    """
+    raw = OBSERVATION_ARTIFACT_PATH.read_bytes()
+    assert raw.endswith(b"\n") is False
+    assert len(raw) == 504
+    return raw.decode("ascii")
+
+
+class TestObservationArtifactBoundary:
+    """MCP-01 against the exact approved 504-byte observation payload.
+
+    Fixture: tests/fixtures/bedroom-ir-startup-command-observation.txt
+    (provenance above), SHA-256
+    6fe1323c9ae6e3c10c5570d9884ad2beca2f0e512d6c1937e93811a6946405bb.
     """
 
-    OBSERVATION_ARTIFACT = ("SetPinRole 6 1; SetPinChannel 6 1; startDriver NTP; " * 12)[:504]
+    OBSERVATION_ARTIFACT = _load_observation_artifact()
 
     def test_observation_artifact_is_exactly_504_bytes(self):
         assert len(self.OBSERVATION_ARTIFACT.encode("utf-8")) == 504
-        assert _sha(self.OBSERVATION_ARTIFACT) == (
-            "7f18bf8aa63ef7b62f8b6951fc4fbb4516e90f533f4b64cc314dead1d37cde79"
-        )
+        assert _sha(self.OBSERVATION_ARTIFACT) == OBSERVATION_ARTIFACT_SHA256
 
     def test_observation_artifact_passes_payload_validation(self):
         _validate_startup_command_payload(self.OBSERVATION_ARTIFACT)
@@ -3125,6 +3144,112 @@ class TestObservationArtifactBoundary:
 
         with pytest.raises(DeviceConnectionError, match="ENCODED_REQUEST_TOO_LONG"):
             _build_url("openbk", "set_startup_command", command=" " * 504)
+
+    def _artifact_write_session(self, mock_session_cls, stored: str, readback: str):
+        mock_session = MagicMock()
+        mock_session_cls.return_value = mock_session
+        mock_session.get_form.side_effect = [
+            _startup_page(stored),
+            "OK",
+            _startup_page(readback),
+        ]
+        return mock_session
+
+    def test_observation_artifact_verified_write_and_readback(self):
+        artifact = self.OBSERVATION_ARTIFACT
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            self._artifact_write_session(mock_session_cls, "startDriver NTP", artifact)
+
+            result = _set_startup_command(
+                "192.168.1.101", artifact, expected_current_sha256=_sha("startDriver NTP")
+            )
+            data = json.loads(result)
+
+            assert data["success"] is True
+            receipt = data["data"]
+            assert receipt["outcome"] == "APPLIED_VERIFIED"
+            assert receipt["verified"] is True
+            assert receipt["payload"]["length_bytes"] == 504
+            assert receipt["payload"]["sha256"] == OBSERVATION_ARTIFACT_SHA256
+            assert receipt["before"]["sha256"] == _sha("startDriver NTP")
+            assert receipt["after"]["sha256"] == OBSERVATION_ARTIFACT_SHA256
+            write_url = mock_session_cls.return_value.get_form.call_args_list[1][0][0]
+            assert write_url.startswith("/startup_command?startup_cmd=1&data=")
+            assert (
+                mock_session_cls.return_value.get_form.call_args_list[1].kwargs.get(
+                    "allow_redirects"
+                )
+                is False
+            )
+
+    def test_observation_artifact_identical_payload_reports_no_change_verified(self):
+        artifact = self.OBSERVATION_ARTIFACT
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            mock_session = self._artifact_write_session(mock_session_cls, artifact, artifact)
+
+            result = _set_startup_command(
+                "192.168.1.101", artifact, expected_current_sha256=OBSERVATION_ARTIFACT_SHA256
+            )
+            data = json.loads(result)
+
+            assert data["success"] is True
+            receipt = data["data"]
+            assert receipt["outcome"] == "NO_CHANGE_VERIFIED"
+            assert receipt["write_performed"] is False
+            assert mock_session.get_form.call_count == 1
+
+    def test_observation_artifact_expected_before_drift_refused(self):
+        artifact = self.OBSERVATION_ARTIFACT
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            mock_session = self._artifact_write_session(
+                mock_session_cls, "drifted state on device", artifact
+            )
+
+            result = _set_startup_command(
+                "192.168.1.101", artifact, expected_current_sha256=OBSERVATION_ARTIFACT_SHA256
+            )
+            data = json.loads(result)
+
+            assert data["success"] is False
+            assert data["error"]["code"] == "EXPECTED_HASH_MISMATCH"
+            assert data["error"]["outcome"] == "REFUSED_NO_MUTATION"
+            assert mock_session.get_form.call_count == 1
+
+    def test_observation_artifact_authorized_empty_rollback(self):
+        artifact = self.OBSERVATION_ARTIFACT
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            self._artifact_write_session(mock_session_cls, artifact, "")
+
+            result = _set_startup_command(
+                "192.168.1.101",
+                "",
+                expected_current_sha256=OBSERVATION_ARTIFACT_SHA256,
+                allow_empty_clear=True,
+            )
+            data = json.loads(result)
+
+            assert data["success"] is True
+            receipt = data["data"]
+            assert receipt["outcome"] == "APPLIED_VERIFIED"
+            assert receipt["restored_empty"] is True
+            assert receipt["before"]["sha256"] == OBSERVATION_ARTIFACT_SHA256
+            assert receipt["after"]["sha256"] == _sha("")
 
     def test_flashvars_bounds_match_firmware_capacity(self):
         from tools.constants import (
