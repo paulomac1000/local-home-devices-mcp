@@ -88,6 +88,7 @@ class _DeviceHttpSession:
         path: str,
         params: dict[str, Any] | None = None,
         timeout: int | None = None,
+        allow_redirects: bool = True,
     ) -> Any:
         """GET request expecting a JSON response.
 
@@ -96,18 +97,26 @@ class _DeviceHttpSession:
             params: Optional query parameters as a dict.
             timeout: Per-request timeout in seconds (uses ``default_timeout``
                 when ``None``).
+            allow_redirects: Follow 3xx redirects when True. Mutating calls
+                MUST pass False so a redirect can never turn one request
+                into a repeated or cross-target write.
 
         Returns:
             Parsed JSON response (dict, list, or scalar).
 
         Raises:
-            DeviceConnectionError: On timeout, connection failure, or
-                HTTP 4xx/5xx response.
+            DeviceConnectionError: On timeout, connection failure,
+                HTTP 3xx when redirects are disabled, or HTTP 4xx/5xx.
         """
         url = f"{self._base_url}{path}"
         t = self._resolve_timeout(timeout)
         try:
-            resp = self._session.get(url, params=params, timeout=t)
+            resp = self._session.get(url, params=params, timeout=t, allow_redirects=allow_redirects)
+            if not allow_redirects and 300 <= resp.status_code < 400:
+                raise DeviceConnectionError(
+                    f"REDIRECT_REFUSED: device answered HTTP {resp.status_code} with a "
+                    "redirect; mutating requests never follow redirects"
+                )
             resp.raise_for_status()
             return resp.json()
         except (ValueError, json.JSONDecodeError) as exc:
@@ -126,6 +135,7 @@ class _DeviceHttpSession:
         path: str,
         params: dict[str, Any] | None = None,
         timeout: int | None = None,
+        allow_redirects: bool = True,
     ) -> str:
         """GET request expecting an HTML / text response.
 
@@ -136,18 +146,26 @@ class _DeviceHttpSession:
             params: Optional query parameters as a dict.
             timeout: Per-request timeout in seconds (uses ``default_timeout``
                 when ``None``).
+            allow_redirects: Follow 3xx redirects when True. Mutating calls
+                MUST pass False so a redirect can never turn one request
+                into a repeated or cross-target write.
 
         Returns:
             Raw response text.
 
         Raises:
-            DeviceConnectionError: On timeout, connection failure, or
-                HTTP 4xx/5xx response.
+            DeviceConnectionError: On timeout, connection failure, HTTP 3xx
+                when redirects are disabled, or HTTP 4xx/5xx response.
         """
         url = f"{self._base_url}{path}"
         t = self._resolve_timeout(timeout)
         try:
-            resp = self._session.get(url, params=params, timeout=t)
+            resp = self._session.get(url, params=params, timeout=t, allow_redirects=allow_redirects)
+            if not allow_redirects and 300 <= resp.status_code < 400:
+                raise DeviceConnectionError(
+                    f"REDIRECT_REFUSED: device answered HTTP {resp.status_code} with a "
+                    "redirect; mutating requests never follow redirects"
+                )
             resp.raise_for_status()
             return resp.text
         except requests.exceptions.Timeout as exc:
@@ -267,7 +285,12 @@ def _build_url(device_type: str, endpoint_name: str, **params: Any) -> tuple[str
 
     # --- OpenBK-only fixed-path endpoints -----------------------------------
 
-    if endpoint_name in ("api_info", "startup_command_page", "autoexec_bat", "ping_watchdog_page"):
+    if endpoint_name in (
+        "api_info",
+        "startup_command_page",
+        "autoexec_bat",
+        "ping_watchdog_page",
+    ):
         if device_type != "openbk":
             raise DeviceConnectionError(
                 f"[UNSUPPORTED_TYPE] {endpoint_name} is only supported on OpenBK devices"
@@ -279,6 +302,29 @@ def _build_url(device_type: str, endpoint_name: str, **params: Any) -> tuple[str
             "ping_watchdog_page": "/cfg_ping",
         }
         return (paths[endpoint_name], "openbk")
+
+    if endpoint_name in ("get_flashvars_channel", "set_flashvars_channel", "pilot_restart"):
+        if device_type != "openbk":
+            raise DeviceConnectionError(
+                f"[UNSUPPORTED_TYPE] {endpoint_name} is only supported on OpenBK devices"
+            )
+        if endpoint_name == "get_flashvars_channel":
+            channel: int = params.get("channel", 0)
+            return (f"/cm?cmnd=GetChannel%20{channel}", "openbk")
+        if endpoint_name == "set_flashvars_channel":
+            channel = params.get("channel", 0)
+            value: int = params.get("value", 0)
+            url_path = f"/cm?cmnd=SetChannel%20{channel}%20{value}"
+            request_line_bytes = len(f"GET {url_path} HTTP/1.1\r\n".encode("ascii"))
+            if request_line_bytes > OPENBK_STARTUP_ENCODED_REQUEST_MAX_BYTES:
+                raise DeviceConnectionError(
+                    f"[ENCODED_REQUEST_TOO_LONG] Complete encoded HTTP request would be "
+                    f"{request_line_bytes + OPENBK_HTTP_MIN_REQUEST_OVERHEAD_BYTES} bytes; "
+                    f"the device receive buffer is {OPENBK_HTTP_INCOMING_BUFFER_MAX_BYTES} "
+                    f"bytes (httpserver/http_tcp_server.c:11 INCOMING_BUFFER_SIZE)."
+                )
+            return (url_path, "openbk")
+        return ("/cm?cmnd=restart%203", "openbk")
 
     # --- Dispatch by device type ---
 

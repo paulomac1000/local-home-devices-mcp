@@ -15,9 +15,12 @@ from tools.http_session import DeviceConnectionError
 from tools.iot_config import (
     _configure_mqtt,
     _execute_command,
+    _get_flashvars_channel,
     _get_full_info,
     _get_startup_config,
+    _pilot_restart,
     _set_flags,
+    _set_flashvars_channel,
     _set_friendly_name,
     _set_gpio,
     _set_name,
@@ -1055,11 +1058,11 @@ class TestStartupPayloadValidation:
         _validate_startup_command_payload("SetPinRole 6 1; SetPinChannel 6 1")
 
     def test_max_length_accepted(self):
-        _validate_startup_command_payload("a" * 512)
+        _validate_startup_command_payload("a" * 511)
 
     def test_over_max_length_rejected(self):
-        with pytest.raises(ValidationError, match="512 bytes"):
-            _validate_startup_command_payload("a" * 513)
+        with pytest.raises(ValidationError, match="511 bytes"):
+            _validate_startup_command_payload("a" * 512)
 
     def test_non_ascii_rejected(self):
         with pytest.raises(ValidationError, match="ASCII"):
@@ -1183,7 +1186,7 @@ class TestSetStartupCommand:
                 "sha256": _sha(self.OLD_CMD),
             }
             assert receipt["after"] == receipt["payload"]
-            assert receipt["firmware_limits_applied"]["effective_max_bytes"]["max"] == 512
+            assert receipt["firmware_limits_applied"]["effective_max_bytes"]["max"] == 511
             assert receipt["timestamp"]
             write_url = mock_session_cls.return_value.get_form.call_args_list[1][0][0]
             assert write_url.startswith("/startup_command?startup_cmd=1&data=")
@@ -1251,11 +1254,12 @@ class TestSetStartupCommand:
             )
             data = json.loads(result)
 
-            assert data["success"] is True
-            assert data["data"]["verified"] is False
-            assert data["data"]["verification_status"] == "unverified"
-            assert "mismatch" in data["data"]["verification_note"]
-            assert data["data"]["after"]["sha256"] == _sha("SOMETHING ELSE")
+            assert data["success"] is False
+            assert data["error"]["code"] == "READBACK_MISMATCH"
+            assert data["error"]["outcome"] == "READBACK_MISMATCH"
+            assert data["error"]["write_performed"] is True
+            assert data["error"]["verified"] is False
+            assert data["error"]["after"]["sha256"] == _sha("SOMETHING ELSE")
 
     def test_set_startup_command_readback_unparseable_reports_unverified(self):
         with (
@@ -1276,9 +1280,10 @@ class TestSetStartupCommand:
             )
             data = json.loads(result)
 
-            assert data["success"] is True
-            assert data["data"]["verification_status"] == "unverified"
-            assert data["data"]["after"] is None
+            assert data["success"] is False
+            assert data["error"]["outcome"] == "APPLIED_UNVERIFIED"
+            assert data["error"]["write_performed"] is True
+            assert data["error"]["after"] is None
 
     def test_set_startup_command_readback_transport_error_reports_unverified(self):
         with (
@@ -1295,9 +1300,10 @@ class TestSetStartupCommand:
             )
             data = json.loads(result)
 
-            assert data["success"] is True
-            assert data["data"]["verification_status"] == "unverified"
-            assert data["data"]["after"] is None
+            assert data["success"] is False
+            assert data["error"]["outcome"] == "APPLIED_UNVERIFIED"
+            assert data["error"]["write_performed"] is True
+            assert data["error"]["after"] is None
 
     def test_set_startup_command_pre_read_unavailable_fails_closed(self):
         with (
@@ -1373,8 +1379,10 @@ class TestSetStartupCommand:
             data = json.loads(result)
 
             assert data["success"] is False
-            assert data["error"]["code"] == "WRITE_FAILED"
-            assert "may or may not have applied" in data["error"]["suggestion"]
+            assert data["error"]["code"] == "MUTATION_OUTCOME_UNKNOWN"
+            assert data["error"]["outcome"] == "MUTATION_OUTCOME_UNKNOWN"
+            assert data["error"]["write_performed"] is True
+            assert "may or may not have applied" in data["error"]["verification_note"]
             assert mock_session.get_form.call_count == 2
 
     def test_set_startup_command_truncated_stored_config_reports_unverified(self):
@@ -1392,8 +1400,10 @@ class TestSetStartupCommand:
             )
             data = json.loads(result)
 
-            receipt = data["data"]
-            assert receipt["verified"] is False
+            receipt = data["error"]
+            assert data["success"] is False
+            assert receipt["outcome"] == "READBACK_MISMATCH"
+            assert receipt["write_performed"] is True
             assert receipt["after"]["length_bytes"] == len(truncated.encode())
             assert receipt["after"]["length_bytes"] != receipt["payload"]["length_bytes"]
             assert receipt["after"]["sha256"] != receipt["payload"]["sha256"]
@@ -1412,9 +1422,10 @@ class TestSetStartupCommand:
             )
             data = json.loads(result)
 
-            receipt = data["data"]
-            assert receipt["verified"] is False
-            assert receipt["verification_status"] == "unverified"
+            receipt = data["error"]
+            assert data["success"] is False
+            assert receipt["outcome"] == "READBACK_MISMATCH"
+            assert receipt["write_performed"] is True
             assert receipt["after"]["sha256"] == _sha(partial)
 
     def test_set_startup_command_receipt_does_not_embed_command_text(self):
@@ -1587,11 +1598,11 @@ class TestGetStartupConfig:
             assert ping["host"] == "192.168.1.100"
             assert ping["action_after_seconds_no_reply"] == 600
             limits = payload["write_limits"]
-            assert limits["http_form_bytes"]["max"] == 512
-            assert limits["command_tokenizer_bytes"]["max"] == 512
+            assert limits["http_form_bytes"]["max"] == 511
+            assert limits["command_tokenizer_bytes"]["max"] == 511
             assert limits["backlog_item_bytes"]["max"] == 127
-            assert limits["config_storage_bytes"]["max"] == 1568
-            assert limits["effective_max_bytes"]["max"] == 512
+            assert limits["config_storage_bytes"]["max"] == 1567
+            assert limits["effective_max_bytes"]["max"] == 511
 
     def test_get_startup_config_empty_command_hashed(self):
         with (
@@ -1975,8 +1986,8 @@ class TestGetFullInfo:
 class TestRegistrationWrappers:
     """Tests for MCP tool registration and wrapper exception handlers."""
 
-    def test_registration_creates_ten_tools(self, mock_mcp):
-        """register_iot_config_tools registers exactly 10 tools."""
+    def test_registration_creates_thirteen_tools(self, mock_mcp):
+        """register_iot_config_tools registers exactly 13 tools."""
         register_iot_config_tools(mock_mcp)
         assert "iot_set_flags" in mock_mcp._tools
         assert "iot_set_name" in mock_mcp._tools
@@ -1986,9 +1997,12 @@ class TestRegistrationWrappers:
         assert "iot_start_ha_discovery" in mock_mcp._tools
         assert "iot_get_startup_config" in mock_mcp._tools
         assert "iot_set_startup_command" in mock_mcp._tools
+        assert "iot_get_flashvars_channel" in mock_mcp._tools
+        assert "iot_set_flashvars_channel" in mock_mcp._tools
+        assert "iot_pilot_restart" in mock_mcp._tools
         assert "iot_set_friendly_name" in mock_mcp._tools
         assert "iot_get_full_info" in mock_mcp._tools
-        assert len(mock_mcp._tools) == 10
+        assert len(mock_mcp._tools) == 13
 
     def test_iot_set_flags_wrapper(self, mock_mcp):
         """iot_set_flags wrapper delegates to _set_flags and succeeds."""
@@ -3069,3 +3083,562 @@ class TestTasmotaConfigTools:
             data = json.loads(result)
             assert data["success"] is False
             assert data["error"]["code"] == "DEVICE_ERROR"
+
+
+class TestObservationArtifactBoundary:
+    """MCP-01: the exact 504-byte observation artifact class must survive end-to-end.
+
+    The operator's artifact is 504 bytes with SHA-256
+    6fe1323c9ae6e3c10c5570d9884ad2beca2f0e512d6c1937e93811a6946405bb; the digest
+    is not reversible, so this suite pins an equally sized deterministic artifact
+    and asserts the full boundary chain: 504/510/511 accepted, 512 rejected,
+    encoded-expansion rejected.
+    """
+
+    OBSERVATION_ARTIFACT = ("SetPinRole 6 1; SetPinChannel 6 1; startDriver NTP; " * 12)[:504]
+
+    def test_observation_artifact_is_exactly_504_bytes(self):
+        assert len(self.OBSERVATION_ARTIFACT.encode("utf-8")) == 504
+        assert _sha(self.OBSERVATION_ARTIFACT) == (
+            "7f18bf8aa63ef7b62f8b6951fc4fbb4516e90f533f4b64cc314dead1d37cde79"
+        )
+
+    def test_observation_artifact_passes_payload_validation(self):
+        _validate_startup_command_payload(self.OBSERVATION_ARTIFACT)
+
+    def test_observation_artifact_fits_encoded_request(self):
+        from tools.constants import OPENBK_STARTUP_ENCODED_REQUEST_MAX_BYTES
+        from tools.http_session import _build_url
+
+        url_path, _ = _build_url("openbk", "set_startup_command", command=self.OBSERVATION_ARTIFACT)
+        request_line = f"GET {url_path} HTTP/1.1\r\n"
+        assert len(request_line) <= OPENBK_STARTUP_ENCODED_REQUEST_MAX_BYTES
+
+    def test_boundary_510_accepted_and_512_rejected(self):
+        _validate_startup_command_payload("a" * 510)
+        _validate_startup_command_payload("a" * 511)
+        with pytest.raises(ValidationError, match="511 bytes"):
+            _validate_startup_command_payload("a" * 512)
+
+    def test_504_byte_payload_with_expanding_chars_rejected_by_encoded_gate(self):
+        from tools.http_session import _build_url
+
+        with pytest.raises(DeviceConnectionError, match="ENCODED_REQUEST_TOO_LONG"):
+            _build_url("openbk", "set_startup_command", command=" " * 504)
+
+    def test_flashvars_bounds_match_firmware_capacity(self):
+        from tools.constants import (
+            OPENBK_FLASHVARS_CHANNEL_FIRST,
+            OPENBK_FLASHVARS_CHANNEL_LAST_USER,
+            OPENBK_FLASHVARS_MAX_RETAIN_CHANNELS,
+        )
+
+        assert OPENBK_FLASHVARS_CHANNEL_FIRST == 200
+        assert OPENBK_FLASHVARS_CHANNEL_LAST_USER == 207
+        assert OPENBK_FLASHVARS_MAX_RETAIN_CHANNELS == 12
+
+
+class TestStartupClearRollback:
+    """MCP-02: explicit authorized clear/restore of the original empty command."""
+
+    OLD_CMD = "startDriver NTP"
+
+    def _session(self, mock_session_cls, stored, readback):
+        mock_session = MagicMock()
+        mock_session_cls.return_value = mock_session
+        mock_session.get_form.side_effect = [
+            _startup_page(stored),
+            "OK",
+            _startup_page(readback),
+        ]
+        return mock_session
+
+    def test_empty_command_refused_without_explicit_authorization(self):
+        result = _set_startup_command("192.168.1.101", "", expected_current_sha256=_sha("x"))
+        data = json.loads(result)
+        assert data["success"] is False
+        assert data["error"]["code"] == "INVALID_PARAM"
+        assert data["error"]["outcome"] == "REFUSED_NO_MUTATION"
+        assert "allow_empty_clear" in data["error"]["message"]
+
+    def test_clear_restores_empty_command_with_verified_receipt(self):
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            self._session(mock_session_cls, self.OLD_CMD, "")
+
+            result = _set_startup_command(
+                "192.168.1.101",
+                "",
+                expected_current_sha256=_sha(self.OLD_CMD),
+                allow_empty_clear=True,
+            )
+            data = json.loads(result)
+
+            assert data["success"] is True
+            receipt = data["data"]
+            assert receipt["outcome"] == "APPLIED_VERIFIED"
+            assert receipt["restored_empty"] is True
+            assert receipt["verified"] is True
+            assert receipt["before"]["sha256"] == _sha(self.OLD_CMD)
+            assert receipt["after"]["sha256"] == _sha("")
+            # rollback usability: the receipt carries the previous hash+length
+            # to write back with a fresh expected-before hash.
+            assert receipt["before"]["length_bytes"] == len(self.OLD_CMD.encode())
+
+    def test_clear_to_already_empty_state_reports_no_change_verified(self):
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            mock_session = MagicMock()
+            mock_session_cls.return_value = mock_session
+            mock_session.get_form.side_effect = [_startup_page("")]
+
+            result = _set_startup_command(
+                "192.168.1.101",
+                "",
+                expected_current_sha256=_sha(""),
+                allow_empty_clear=True,
+            )
+            data = json.loads(result)
+
+            assert data["success"] is True
+            receipt = data["data"]
+            assert receipt["outcome"] == "NO_CHANGE_VERIFIED"
+            assert receipt["write_performed"] is False
+
+    def test_rollback_write_restores_previous_command(self):
+        """After a clear, the receipt's before-hash enables restoring the old value."""
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            mock_session = MagicMock()
+            mock_session_cls.return_value = mock_session
+            mock_session.get_form.side_effect = [
+                _startup_page(""),  # pre-read: now empty
+                "OK",
+                _startup_page(self.OLD_CMD),  # readback: restored
+            ]
+
+            result = _set_startup_command(
+                "192.168.1.101",
+                self.OLD_CMD,
+                expected_current_sha256=_sha(""),
+            )
+            data = json.loads(result)
+
+            assert data["success"] is True
+            receipt = data["data"]
+            assert receipt["outcome"] == "APPLIED_VERIFIED"
+            assert receipt["after"]["sha256"] == _sha(self.OLD_CMD)
+
+
+class TestOutcomeContract:
+    """MCP-03: no success:true with verified:false anywhere in the flow."""
+
+    def test_verified_success_carries_applied_verified(self):
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            mock_session = MagicMock()
+            mock_session_cls.return_value = mock_session
+            mock_session.get_form.side_effect = [
+                _startup_page("old"),
+                "OK",
+                _startup_page("new"),
+            ]
+            data = json.loads(
+                _set_startup_command("192.168.1.101", "new", expected_current_sha256=_sha("old"))
+            )
+            assert data["success"] is True
+            assert data["data"]["outcome"] == "APPLIED_VERIFIED"
+
+    def test_hash_mismatch_is_refused_no_mutation(self):
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            mock_session = MagicMock()
+            mock_session_cls.return_value = mock_session
+            mock_session.get_form.side_effect = [_startup_page("old")]
+            data = json.loads(
+                _set_startup_command("192.168.1.101", "new", expected_current_sha256=_sha("z"))
+            )
+            assert data["success"] is False
+            assert data["error"]["outcome"] == "REFUSED_NO_MUTATION"
+
+    def test_write_timeout_is_mutation_outcome_unknown(self):
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            mock_session = MagicMock()
+            mock_session_cls.return_value = mock_session
+            mock_session.get_form.side_effect = [
+                _startup_page("old"),
+                DeviceConnectionError("Connection timed out"),
+            ]
+            data = json.loads(
+                _set_startup_command("192.168.1.101", "new", expected_current_sha256=_sha("old"))
+            )
+            assert data["success"] is False
+            assert data["error"]["outcome"] == "MUTATION_OUTCOME_UNKNOWN"
+            assert data["error"]["write_performed"] is True
+
+    def test_write_request_disables_redirects(self):
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            mock_session = MagicMock()
+            mock_session_cls.return_value = mock_session
+            mock_session.get_form.side_effect = [
+                _startup_page("old"),
+                "OK",
+                _startup_page("new"),
+            ]
+            _set_startup_command("192.168.1.101", "new", expected_current_sha256=_sha("old"))
+            write_kwargs = mock_session.get_form.call_args_list[1].kwargs
+            assert write_kwargs.get("allow_redirects") is False
+
+
+class TestFlashvarsChannel:
+    """CH200..CH207 (FlashVars slots 0..7) read/write via the command console."""
+
+    def test_get_flashvars_channel_success(self):
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            mock_session = MagicMock()
+            mock_session_cls.return_value = mock_session
+            mock_session.get_json.return_value = 42
+
+            result = _get_flashvars_channel("192.168.1.101", 207)
+            data = json.loads(result)
+
+            assert data["success"] is True
+            assert data["data"]["channel"] == 207
+            assert data["data"]["flashvars_slot"] == 7
+            assert data["data"]["value"] == 42
+            url = mock_session.get_json.call_args[0][0]
+            assert url == "/cm?cmnd=GetChannel%20207"
+            limits = data["data"]["flashvars_limits"]
+            assert limits["capacity"]["max_retain_channels"] == 12
+
+    def test_get_flashvars_channel_rejects_reserved_slot(self):
+        result = _get_flashvars_channel("192.168.1.101", 208)
+        data = json.loads(result)
+        assert data["success"] is False
+        assert data["error"]["code"] == "INVALID_PARAM"
+
+    def test_get_flashvars_channel_non_integer_reply(self):
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            mock_session = MagicMock()
+            mock_session_cls.return_value = mock_session
+            mock_session.get_json.return_value = {"unexpected": "object"}
+            result = _get_flashvars_channel("192.168.1.101", 207)
+            data = json.loads(result)
+            assert data["success"] is False
+            assert data["error"]["code"] == "READBACK_UNPARSEABLE"
+
+    def test_set_flashvars_channel_verified_success(self):
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            mock_session = MagicMock()
+            mock_session_cls.return_value = mock_session
+            mock_session.get_json.side_effect = [7, 42]  # pre-read 7, write reply 42
+
+            result = _set_flashvars_channel("192.168.1.101", 207, 42, expected_current_value=7)
+            data = json.loads(result)
+
+            assert data["success"] is True
+            receipt = data["data"]
+            assert receipt["outcome"] == "APPLIED_VERIFIED"
+            assert receipt["verified"] is True
+            assert receipt["before"] == 7
+            assert receipt["after"] == 42
+            write_kwargs = mock_session.get_json.call_args_list[1].kwargs
+            assert write_kwargs.get("allow_redirects") is False
+
+    def test_set_flashvars_channel_value_mismatch_refuses(self):
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            mock_session = MagicMock()
+            mock_session_cls.return_value = mock_session
+            mock_session.get_json.side_effect = [9]  # pre-read 9
+
+            result = _set_flashvars_channel("192.168.1.101", 207, 42, expected_current_value=7)
+            data = json.loads(result)
+            assert data["success"] is False
+            assert data["error"]["code"] == "EXPECTED_VALUE_MISMATCH"
+            assert data["error"]["outcome"] == "REFUSED_NO_MUTATION"
+
+    def test_set_flashvars_channel_identical_value_skips_write(self):
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            mock_session = MagicMock()
+            mock_session_cls.return_value = mock_session
+            mock_session.get_json.side_effect = [42]  # pre-read 42 == payload
+
+            result = _set_flashvars_channel("192.168.1.101", 207, 42, expected_current_value=42)
+            data = json.loads(result)
+            assert data["success"] is True
+            assert data["data"]["outcome"] == "NO_CHANGE_VERIFIED"
+            assert mock_session.get_json.call_count == 1
+
+    def test_set_flashvars_channel_lost_ack_is_outcome_unknown(self):
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            mock_session = MagicMock()
+            mock_session_cls.return_value = mock_session
+            mock_session.get_json.side_effect = [7, DeviceConnectionError("Connection timed out")]
+
+            result = _set_flashvars_channel("192.168.1.101", 207, 42, expected_current_value=7)
+            data = json.loads(result)
+            assert data["success"] is False
+            assert data["error"]["outcome"] == "MUTATION_OUTCOME_UNKNOWN"
+            assert data["error"]["write_performed"] is True
+
+    def test_set_flashvars_channel_rollback_restores_previous_value(self):
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            mock_session = MagicMock()
+            mock_session_cls.return_value = mock_session
+            mock_session.get_json.side_effect = [42, 7]  # pre-read 42, write reply 7
+
+            result = _set_flashvars_channel("192.168.1.101", 207, 7, expected_current_value=42)
+            data = json.loads(result)
+            assert data["success"] is True
+            assert data["data"]["outcome"] == "APPLIED_VERIFIED"
+            assert data["data"]["after"] == 7
+
+
+class TestPilotRestart:
+    """Bounded authorized restart: hash-bound, receipted, never auto-triggered."""
+
+    def test_restart_ack_scheduled_receipt(self):
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            mock_session = mock_session_cls.return_value
+            mock_session.get_json.return_value = {}
+            mock_session.get_form.side_effect = [_startup_page("startDriver NTP")]
+
+            result = _pilot_restart(
+                "192.168.1.101", expected_current_sha256=_sha("startDriver NTP")
+            )
+            data = json.loads(result)
+
+            assert data["success"] is False
+            receipt = data["error"]
+            assert receipt["outcome"] == "ACK_SCHEDULED"
+            assert receipt["verified"] is False
+            assert receipt["write_performed"] is True
+            url = mock_session.get_json.call_args[0][0]
+            assert url == "/cm?cmnd=restart%203"
+            kwargs = mock_session.get_json.call_args.kwargs
+            assert kwargs.get("allow_redirects") is False
+
+    def test_restart_refused_on_hash_mismatch(self):
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            mock_session = MagicMock()
+            mock_session_cls.return_value = mock_session
+            mock_session.get_form.side_effect = [_startup_page("startDriver NTP")]
+
+            result = _pilot_restart("192.168.1.101", expected_current_sha256=_sha("OTHER"))
+            data = json.loads(result)
+
+            assert data["success"] is False
+            assert data["error"]["code"] == "EXPECTED_HASH_MISMATCH"
+            assert data["error"]["outcome"] == "REFUSED_NO_MUTATION"
+            mock_session.get_json.assert_not_called()
+
+    def test_restart_refused_when_state_unreadable(self):
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            mock_session_cls.return_value.get_form.side_effect = DeviceConnectionError("Timeout")
+
+            result = _pilot_restart("192.168.1.101", expected_current_sha256=_sha("x"))
+            data = json.loads(result)
+
+            assert data["success"] is False
+            assert data["error"]["code"] == "PRE_READ_UNAVAILABLE"
+            assert data["error"]["outcome"] == "REFUSED_NO_MUTATION"
+
+
+class TestPilotIdentityBinding:
+    """MCP-04 tool-side identity binds: MAC and firmware must match the grant."""
+
+    GRANT_TOKEN = "g" * 32
+
+    @pytest.fixture(autouse=True)
+    def _reset_grant(self):
+        from local_home_devices_mcp.pilot_grant import set_active_grant
+
+        set_active_grant(None)
+        yield
+        set_active_grant(None)
+
+    def _activate_grant(self, mac="aa:bb:cc:dd:ee:ff", firmware_build="1.17.482"):
+        import json
+        from datetime import UTC, datetime, timedelta
+
+        from local_home_devices_mcp.pilot_grant import parse_grant, set_active_grant
+
+        grant = parse_grant(
+            json.dumps(
+                {
+                    "token": self.GRANT_TOKEN,
+                    "target_id": "dev_pilot",
+                    "mac": mac,
+                    "firmware_build": firmware_build,
+                    "operation": "iot_set_startup_command",
+                    "max_operations": 5,
+                    "issued_at": datetime.now(UTC).isoformat(),
+                    "expires_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+                }
+            ),
+            "TEST",
+        )
+        set_active_grant(grant)
+
+    @staticmethod
+    def _session_with_identity(mock_session_cls, mac, build, stored="old", readback="new"):
+        mock_session = MagicMock()
+        mock_session_cls.return_value = mock_session
+
+        def get_json_dispatch(url, **kwargs):
+            if "api/info" in url:
+                return {"mac": mac, "build": build}
+            raise AssertionError(f"unexpected get_json url {url}")
+
+        mock_session.get_json.side_effect = get_json_dispatch
+        mock_session.get_form.side_effect = [
+            _startup_page(stored),
+            "OK",
+            _startup_page(readback),
+        ]
+        return mock_session
+
+    def test_mac_mismatch_refuses_before_any_write(self):
+        self._activate_grant(mac="aa:bb:cc:dd:ee:ff")
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            mock_session = self._session_with_identity(
+                mock_session_cls, mac="11:22:33:44:55:66", build="1.17.482"
+            )
+
+            result = _set_startup_command(
+                "192.168.1.101", "new", expected_current_sha256=_sha("old")
+            )
+            data = json.loads(result)
+
+            assert data["success"] is False
+            assert data["error"]["code"] == "IDENTITY_MISMATCH"
+            assert data["error"]["outcome"] == "REFUSED_NO_MUTATION"
+            assert mock_session.get_form.call_count == 0  # no write I/O after refusal
+
+    def test_firmware_mismatch_refuses(self):
+        self._activate_grant(firmware_build="1.17.482")
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            mock_session = self._session_with_identity(
+                mock_session_cls, mac="aa:bb:cc:dd:ee:ff", build="1.16.306"
+            )
+
+            result = _set_startup_command(
+                "192.168.1.101", "new", expected_current_sha256=_sha("old")
+            )
+            data = json.loads(result)
+
+            assert data["success"] is False
+            assert data["error"]["code"] == "IDENTITY_MISMATCH"
+            assert mock_session.get_form.call_count == 0
+
+    def test_matching_identity_allows_verified_write(self):
+        self._activate_grant()
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            mock_session = self._session_with_identity(
+                mock_session_cls, mac="aa:bb:cc:dd:ee:ff", build="OpenBK 1.17.482"
+            )
+
+            result = _set_startup_command(
+                "192.168.1.101", "new", expected_current_sha256=_sha("old")
+            )
+            data = json.loads(result)
+
+            assert data["success"] is True
+            assert data["data"]["outcome"] == "APPLIED_VERIFIED"
+            assert data["data"]["identity"]["build"] == "OpenBK 1.17.482"
+            assert mock_session.get_form.call_args_list[1].kwargs.get("allow_redirects") is False
+
+    def test_without_grant_no_identity_fetch_is_made(self):
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            mock_session = MagicMock()
+            mock_session_cls.return_value = mock_session
+            mock_session.get_form.side_effect = [
+                _startup_page("old"),
+                "OK",
+                _startup_page("new"),
+            ]
+            result = _set_startup_command(
+                "192.168.1.101", "new", expected_current_sha256=_sha("old")
+            )
+            data = json.loads(result)
+            assert data["success"] is True
+            mock_session.get_json.assert_not_called()

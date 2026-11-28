@@ -124,7 +124,7 @@ class TestGetJson:
 
         assert result == {"key": "value"}
         mock_session.get.assert_called_once_with(
-            "http://192.168.1.100/test", params=None, timeout=10
+            "http://192.168.1.100/test", params=None, timeout=10, allow_redirects=True
         )
 
     @patch("tools.http_session.requests.Session")
@@ -143,7 +143,7 @@ class TestGetJson:
 
         assert result == [1, 2, 3]
         mock_session.get.assert_called_once_with(
-            "http://192.168.1.100/test", params={"a": "b"}, timeout=5
+            "http://192.168.1.100/test", params={"a": "b"}, timeout=5, allow_redirects=True
         )
 
     @patch("tools.http_session.requests.Session")
@@ -225,7 +225,7 @@ class TestGetForm:
 
         assert result == "<html><body>Form</body></html>"
         mock_session.get.assert_called_once_with(
-            "http://192.168.1.100/cfg_name", params=None, timeout=10
+            "http://192.168.1.100/cfg_name", params=None, timeout=10, allow_redirects=True
         )
 
     @patch("tools.http_session.requests.Session")
@@ -651,3 +651,33 @@ class TestBuildUrlTasmotaV2:
         """tasmota set_gpio raises UNSUPPORTED_TYPE."""
         with pytest.raises(DeviceConnectionError, match="UNSUPPORTED_TYPE"):
             _build_url("tasmota", "set_gpio", pin=6, role="Relay")
+
+
+class TestRedirectRefusal:
+    """MCP-05: mutating requests never follow redirects."""
+
+    @patch("tools.http_session.requests.Session")
+    def test_get_json_refuses_3xx_when_redirects_disabled(self, mock_session_cls):
+        mock_session = MagicMock()
+        mock_session_cls.return_value = mock_session
+        mock_resp = MagicMock()
+        mock_resp.status_code = 302
+        mock_session.get.return_value = mock_resp
+
+        session = _DeviceHttpSession("http://192.168.1.100")
+        with pytest.raises(DeviceConnectionError, match="REDIRECT_REFUSED"):
+            session.get_json("/cm?cmnd=SetChannel%20207%2042", allow_redirects=False)
+        kwargs = mock_session.get.call_args.kwargs
+        assert kwargs.get("allow_redirects") is False
+
+    @patch("tools.http_session.requests.Session")
+    def test_get_form_refuses_3xx_when_redirects_disabled(self, mock_session_cls):
+        mock_session = MagicMock()
+        mock_session_cls.return_value = mock_session
+        mock_resp = MagicMock()
+        mock_resp.status_code = 301
+        mock_session.get.return_value = mock_resp
+
+        session = _DeviceHttpSession("http://192.168.1.100")
+        with pytest.raises(DeviceConnectionError, match="REDIRECT_REFUSED"):
+            session.get_form("/startup_command?startup_cmd=1&data=x", allow_redirects=False)

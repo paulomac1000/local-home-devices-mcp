@@ -78,21 +78,28 @@ DEFAULT_HA_DISCOVERY_PREFIX = "homeassistant"
 # OPENBK STARTUP COMMAND FIRMWARE LIMITS (OpenBeken tag 1.17.482, BK7231N class)
 # =============================================================================
 # Derived from the upstream OpenBeken 1.17.482 sources (paths are upstream
-# repository paths relative to src/):
+# repository paths relative to src/). All NUL-inclusive C buffers yield a
+# usable payload of size-1 because every copy path uses strcpy_safe() /
+# http_copyCarg(), which stop at tgMaxLen-1 characters to place the NUL
+# (src/new_common.c:204 strcpy_safe; src/httpserver/new_http.c http_copyCarg
+# "if (maxSize > 1)" guard).
 # - HTTP form buffer: httpserver/http_fns.c:1627 (char tmpA[512]); the
-#   startup-command handler decodes "data" into this buffer, silently
-#   truncating anything longer.
-# - Command tokenizer: cmnds/cmd_tokenizer.c:10 (#define MAX_CMD_LEN 512).
+#   startup-command handler decodes "data" via http_getArg -> http_copyCarg,
+#   silently truncating anything longer at 511 characters.
+# - Command tokenizer: cmnds/cmd_tokenizer.c:10 (#define MAX_CMD_LEN 512)
+#   with strcpy_safe into g_buffer (cmnds/cmd_tokenizer.c:311) -> 511
+#   characters usable.
 # - Backlog item buffer: cmnds/cmd_tasmota.c:106 (char copy[128]); bytes past
 #   the 127th are dropped (cmd_tasmota.c:122).
 # - Config storage: new_pins.h:1232 (char initCommandLine[1568] on all
-#   platforms except W600/W800, which use new_pins.h:1228 char[512]).
-OPENBK_STARTUP_HTTP_FORM_MAX_BYTES = 512
-OPENBK_STARTUP_TOKENIZER_MAX_BYTES = 512
+#   platforms except W600/W800, which use new_pins.h:1228 char[512]); via
+#   strcpy_safe_checkForChanges -> 1567 characters usable.
+OPENBK_STARTUP_HTTP_FORM_MAX_BYTES = 511
+OPENBK_STARTUP_TOKENIZER_MAX_BYTES = 511
 OPENBK_STARTUP_BACKLOG_ITEM_MAX_BYTES = 127
-OPENBK_STARTUP_CONFIG_STORAGE_MAX_BYTES = 1568
+OPENBK_STARTUP_CONFIG_STORAGE_MAX_BYTES = 1567
 # The smallest firmware buffer a startup command must fit end-to-end is the
-# HTTP form buffer (512): tokenizer and storage are both larger.
+# 511-character HTTP form / tokenizer boundary; storage is larger.
 OPENBK_STARTUP_COMMAND_MAX_BYTES = OPENBK_STARTUP_HTTP_FORM_MAX_BYTES
 
 # The device TCP server receives the whole request (request line + headers)
@@ -109,6 +116,27 @@ OPENBK_HTTP_MIN_REQUEST_OVERHEAD_BYTES = 64
 OPENBK_STARTUP_ENCODED_REQUEST_MAX_BYTES = (
     OPENBK_HTTP_INCOMING_BUFFER_MAX_BYTES - OPENBK_HTTP_MIN_REQUEST_OVERHEAD_BYTES
 )
+
+# =============================================================================
+# OPENBK FLASHVARS RETAINED CHANNELS (OpenBeken tag 1.17.482, BK7231N class)
+# =============================================================================
+# setChannel <idx> <value> for idx in SPECIAL_CHANNEL_FLASHVARS_FIRST..LAST
+# (src/new_pins.h:963-965: FIRST=200, LAST=264) routes to
+# HAL_FlashVars_SaveChannel(idx - 200, value)
+# (src/new_pins.c:1245 CHANNEL_Set) which persists IMMEDIATELY to flash and
+# re-reads the written sector (src/hal/bk7231/hal_flashVars_bk7231.c:519-537).
+# Reads via CHANNEL_Get (src/new_pins.c:1197) return
+# HAL_FlashVars_GetChannelValue(idx - 200); over HTTP the JSON command reply
+# emitter returns the raw integer for GetChannel/SetChannel/AddChannel
+# (src/httpserver/json_interface.c:985-991).
+# Capacity: MAX_RETAIN_CHANNELS = 12 (src/hal/hal_flashVars.h:8). Slots 0..7
+# are user-reachable as CH200..CH207; slots 8..11 are LED-state reserved
+# (hal_flashVars_bk7231.c:544-547 reads mode/brightness/temperature/enableAll
+# from the last four slots). Slots >= 12 are refused by the HAL bounds check
+# (hal_flashVars_bk7231.c:524). CH207 is FlashVars slot 7.
+OPENBK_FLASHVARS_CHANNEL_FIRST = 200
+OPENBK_FLASHVARS_CHANNEL_LAST_USER = 207
+OPENBK_FLASHVARS_MAX_RETAIN_CHANNELS = 12
 
 # =============================================================================
 # TOOL INVOCATION COUNTERS
@@ -475,6 +503,8 @@ def _error_response_extended(
     duration_ms: int | None = None,
     cached: bool | None = None,
     retry_safe: bool | None = None,
+    outcome: str | None = None,
+    write_performed: bool | None = None,
     **meta_extra: Any,
 ) -> str:
     """Build structured error response with machine-readable fields.
@@ -488,6 +518,8 @@ def _error_response_extended(
         duration_ms: Optional elapsed time in milliseconds.
         cached: Optional whether the response came from cache.
         retry_safe: Optional whether the operation can be safely retried.
+        outcome: Canonical mutation outcome (MCP-03) when the tool mutates.
+        write_performed: Whether device I/O that can mutate was issued.
         meta_extra: Additional _meta fields.
 
     Returns:
@@ -498,6 +530,10 @@ def _error_response_extended(
         err["suggestion"] = suggestion
     if available_names:
         err["available_names"] = available_names[:50]
+    if outcome is not None:
+        err["outcome"] = outcome
+    if write_performed is not None:
+        err["write_performed"] = write_performed
     return json.dumps(
         {
             "success": False,
@@ -785,7 +821,9 @@ TOOL_MANIFESTS: dict[str, dict[str, Any]] = {
             "Set the OpenBK startup command with optimistic concurrency "
             "(expected current SHA-256 from iot_get_startup_config) and "
             "byte-exact read-back verification; no restart, no automatic "
-            "retry; gated by the narrow pilot-mutation authorization"
+            "retry, no redirect following; gated by the narrow bound "
+            "pilot-mutation grant; command='' with allow_empty_clear=true "
+            "restores the original empty startup command (authorized rollback)"
         ),
         "operation_kind": "write",
         "risk": "medium",
@@ -806,6 +844,121 @@ TOOL_MANIFESTS: dict[str, dict[str, Any]] = {
             "availability": "available",
             "availability_reason": "pilot-mutation-authorization-gated",
             "pilot_mutation": True,
+            "pilot_expected_before_argument": "expected_current_sha256",
+            "timeout_ms": 15000,
+            "target_binding": {
+                "selector": "exact-device-id-or-authorized-address",
+                "revalidate_before_io": True,
+                "silent_fallback": False,
+            },
+        },
+    },
+    "iot_get_flashvars_channel": {
+        "schema_version": 1,
+        "id": "iot_get_flashvars_channel",
+        "name": "iot_get_flashvars_channel",
+        "description": (
+            "Read one OpenBK FlashVars retained channel (CH200..CH207; "
+            "CH207 = FlashVars slot 7) with the persisted flash value, "
+            "slot mapping, and firmware persistence evidence"
+        ),
+        "operation_kind": "read",
+        "risk": "low",
+        "determinism": "environment-dependent",
+        "latency": "interactive",
+        "impact": "none",
+        "active_state": "active",
+        "retryable": False,
+        "idempotent": False,
+        "reversible": False,
+        "requires_confirmation": False,
+        "idempotency_key_required": False,
+        "authorization_scopes": ["devices:read"],
+        "concurrency": {"scope": "target", "limit": 1},
+        "max_response_bytes": 16384,
+        "extensions": {
+            "confidentiality": "metadata",
+            "availability": "available",
+            "availability_reason": "read-only-flashvars-value",
+            "timeout_ms": 10000,
+            "target_binding": {
+                "selector": "exact-device-id-or-authorized-address",
+                "revalidate_before_io": True,
+                "silent_fallback": False,
+            },
+        },
+    },
+    "iot_set_flashvars_channel": {
+        "schema_version": 1,
+        "id": "iot_set_flashvars_channel",
+        "name": "iot_set_flashvars_channel",
+        "description": (
+            "Write one OpenBK FlashVars retained channel (CH200..CH207) "
+            "with optimistic concurrency and the firmware's own post-write "
+            "readback in the reply; immediate flash persistence, one "
+            "request, no retry, no redirect following, no restart; gated "
+            "by the narrow bound pilot-mutation grant"
+        ),
+        "operation_kind": "write",
+        "risk": "medium",
+        "determinism": "environment-dependent",
+        "latency": "interactive",
+        "impact": "local",
+        "active_state": "active",
+        "retryable": False,
+        "idempotent": False,
+        "reversible": True,
+        "requires_confirmation": False,
+        "idempotency_key_required": False,
+        "authorization_scopes": ["devices:pilot-flashvars:write"],
+        "concurrency": {"scope": "target", "limit": 1},
+        "max_response_bytes": 16384,
+        "extensions": {
+            "confidentiality": "internal",
+            "availability": "available",
+            "availability_reason": "pilot-mutation-authorization-gated",
+            "pilot_mutation": True,
+            "pilot_expected_before_argument": "expected_current_value",
+            "timeout_ms": 15000,
+            "target_binding": {
+                "selector": "exact-device-id-or-authorized-address",
+                "revalidate_before_io": True,
+                "silent_fallback": False,
+            },
+        },
+    },
+    "iot_pilot_restart": {
+        "schema_version": 1,
+        "id": "iot_pilot_restart",
+        "name": "iot_pilot_restart",
+        "description": (
+            "Bounded authorized OpenBK restart (firmware delayed module "
+            "reset, default 3 seconds) for persistence verification; "
+            "refuses on drifted or ambiguous startup-command state, "
+            "receipt outcome ACK_SCHEDULED (asynchronous reboot), clears "
+            "RAM-resident handlers and repeating events; gated by the "
+            "narrow bound pilot-mutation grant"
+        ),
+        "operation_kind": "write",
+        "risk": "high",
+        "determinism": "environment-dependent",
+        "latency": "interactive",
+        "impact": "local",
+        "active_state": "active",
+        "retryable": False,
+        "idempotent": False,
+        "reversible": True,
+        "requires_confirmation": False,
+        "idempotency_key_required": False,
+        "authorization_scopes": ["devices:pilot-restart:write"],
+        "concurrency": {"scope": "target", "limit": 1},
+        "max_response_bytes": 16384,
+        "extensions": {
+            "confidentiality": "internal",
+            "availability": "available",
+            "availability_reason": "pilot-mutation-authorization-gated",
+            "pilot_mutation": True,
+            "pilot_expected_before_argument": "expected_current_sha256",
             "timeout_ms": 15000,
             "target_binding": {
                 "selector": "exact-device-id-or-authorized-address",

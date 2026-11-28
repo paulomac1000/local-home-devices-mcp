@@ -162,6 +162,9 @@ class TestToolManifest:
             "iot_execute_command",
             "iot_get_startup_config",
             "iot_set_startup_command",
+            "iot_get_flashvars_channel",
+            "iot_set_flashvars_channel",
+            "iot_pilot_restart",
             "iot_start_ha_discovery",
             "iot_get_full_info",
         ]

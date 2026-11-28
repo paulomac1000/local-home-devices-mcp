@@ -87,6 +87,7 @@ class Settings:
     http_queue_limit: int = 32
     pilot_mutations_enabled: bool = False
     pilot_mutation_targets: tuple[str, ...] = ()
+    pilot_mutation_grant_json: str | None = None
 
     @property
     def is_loopback(self) -> bool:
@@ -390,6 +391,10 @@ def load_settings() -> Settings:
         ),
         pilot_mutations_enabled=_bool("MCP_PILOT_MUTATIONS_ENABLED", False),
         pilot_mutation_targets=_csv("MCP_PILOT_MUTATION_TARGETS"),
+        pilot_mutation_grant_json=os.getenv("MCP_PILOT_MUTATION_GRANT") or None,
     )
     settings.validate()
+    from local_home_devices_mcp.pilot_grant import parse_grant, set_active_grant
+
+    set_active_grant(parse_grant(settings.pilot_mutation_grant_json, "MCP_PILOT_MUTATION_GRANT"))
     return settings

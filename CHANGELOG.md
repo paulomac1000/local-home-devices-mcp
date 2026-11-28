@@ -1,6 +1,23 @@
 # Changelog
 
+## [Unreleased] — pilot operation-set audit (MCP-01..05)
+
+### Added
+- **`iot_get_flashvars_channel` (READ, active)**: persisted FlashVars value read for CH200..CH207 (CH207 = FlashVars slot 7) via `GET /cm?cmnd=GetChannel <ch>`; bounds follow the firmware's `MAX_RETAIN_CHANNELS 12` with LED-reserved slots 8..11 excluded (new_pins.h:963-965, hal_flashVars.h:8, hal_flashVars_bk7231.c:524,544-547, json_interface.c:985-991).
+- **`iot_set_flashvars_channel` (WRITE, pilot-gated)**: persistence-testing write with pre-read optimistic concurrency (`EXPECTED_VALUE_MISMATCH`), the firmware's own post-write readback carried in the SetChannel reply, single request, no retry, no redirects, no restart; rollback is a second verified write.
+- **`iot_pilot_restart` (WRITE, pilot-gated)**: bounded authorized restart (firmware delayed module reset, default 3 s, cmd_main.c:211-226); refuses on drifted/unreadable startup-command state so an ambiguous write can never authorize a reboot; receipt outcome `ACK_SCHEDULED` (success:false, verified:false); the reboot clears RAM-resident handlers and repeating events (cmd_eventHandlers.c:284, malloc-backed lists).
+- **Typed bound pilot grants (MCP-04)**: `MCP_PILOT_MUTATION_GRANT` JSON binds each mutation to exact target id, device MAC, firmware build, operation, expected-before state, payload digest, expiry and an operation budget; token compared constant-time; stale identity/state/budget refused (`IDENTITY_MISMATCH`, `PolicyError`); explicitly not an atomic CAS. FlashVars binds use the integer expected-before value; startup binds use the SHA-256.
+- **Canonical outcome vocabulary (MCP-03)**: `NO_CHANGE_VERIFIED`, `APPLIED_VERIFIED`, `REFUSED_NO_MUTATION`, `APPLIED_UNVERIFIED`, `MUTATION_OUTCOME_UNKNOWN`, `READBACK_MISMATCH` (+ restart-specific `ACK_SCHEDULED`). `success:true` is only returned for the two verified outcomes; lost-ack writes surface `MUTATION_OUTCOME_UNKNOWN`.
+- **Authorized empty-command clear (MCP-02)**: `iot_set_startup_command(command="", allow_empty_clear=true)` restores the original empty startup command with the full expected-before hash gate, byte-exact readback and receipt (`restored_empty`), keeping rollback usable via the receipt's before-hash.
+- **Encoded-request gate extended to FlashVars writes**; observation-artifact boundary tests pin the exact 504-byte artifact class (payload accepted end-to-end) plus 510/511 accepted and 512 rejected.
+
+### Changed
+- **Firmware boundary constants corrected (MCP-01)**: all copy paths (`strcpy_safe`, `http_copyCarg`) stop at buffer-1 characters, so the effective HTTP-form and tokenizer boundaries are **511 characters** (was 512) and config storage is 1567 (was 1568); each constant now cites the exact upstream source lines.
+- **Redirect refusal (MCP-05)**: `_DeviceHttpSession.get_json/get_form` gained `allow_redirects` (default true); every mutating call passes False and a 3xx answer raises `REDIRECT_REFUSED` instead of silently becoming a repeated or cross-target write.
+- Pilot authorization now requires a configured grant whenever pilot mode is enabled (fail-closed); the earlier coarse `MCP_PILOT_MUTATION_TARGETS` allowlist remains as an additional control.
+
 ## [Unreleased] — startup-config capability port
+
 
 ### Added
 - **`iot_get_startup_config` (READ, active by default)**: byte-exact OpenBK startup-command read via the `/startup_command` device page; the `/api/info` `startcmd` field is truncated at 255 characters and is deliberately not used. Also reports firmware identification, LittleFS autoexec.bat presence, ping-watchdog settings, and firmware-derived write limits.

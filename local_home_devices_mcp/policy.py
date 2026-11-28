@@ -10,8 +10,12 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, TypeVar
 
+from tools.validators import ValidationError as ToolsValidationError
+
+from . import pilot_grant
 from .config import Settings
 from .manifests import (
     ManifestError,
@@ -228,11 +232,7 @@ class OperationGate:
             extensions.get("pilot_mutation")
         )
         if is_pilot_mutation:
-            if not self.settings.pilot_mutations_enabled:
-                raise PolicyError(
-                    "pilot mutation is disabled by the operator "
-                    "(set MCP_PILOT_MUTATIONS_ENABLED=1 to authorize this capability)"
-                )
+            self._authorize_pilot_grant(capability_name, arguments)
         elif operation in {"write", "destructive"} and not self.settings.write_enabled:
             raise PolicyError("write operations are disabled by the operator")
         if (
@@ -335,6 +335,15 @@ class OperationGate:
         extensions = manifest.get("extensions")
         if not (isinstance(extensions, Mapping) and extensions.get("pilot_mutation")):
             return
+        grant = pilot_grant.get_active_grant()
+        if grant is not None:
+            if target is None or target.target_id != grant.target_id:
+                raise PolicyError(
+                    "pilot grant binds a different target identity: "
+                    f"grant={grant.target_id}, resolved="
+                    f"{target.target_id if target else '<no target>'}"
+                )
+            return
         allowed = self.settings.pilot_mutation_targets
         if not allowed:
             return
@@ -345,6 +354,52 @@ class OperationGate:
                 f"(MCP_PILOT_MUTATION_TARGETS); "
                 f"{target_id if target_id else '<no target>'} is not in the allowlist"
             )
+
+    def _authorize_pilot_grant(self, capability_name: str, arguments: Mapping[str, Any]) -> None:
+        from local_home_devices_mcp.pilot_grant import (
+            GrantConsumedError,
+            check_argument_bind,
+            check_not_expired,
+            check_token,
+            consume_operation,
+        )
+
+        if not self.settings.pilot_mutations_enabled:
+            raise PolicyError(
+                "pilot mutation is disabled by the operator "
+                "(set MCP_PILOT_MUTATIONS_ENABLED=1 to authorize this capability)"
+            )
+        grant = pilot_grant.get_active_grant()
+        if grant is None:
+            raise PolicyError(
+                "pilot mutation mode is enabled but no operator grant is configured "
+                "(set MCP_PILOT_MUTATION_GRANT); refusing to mutate without a bound grant"
+            )
+        try:
+            check_token(arguments.get("pilot_grant_token"), grant)
+            check_not_expired(grant, datetime.now(UTC))
+            if grant.operation != capability_name:
+                raise PolicyError(
+                    f"pilot grant binds operation {grant.operation!r}, not {capability_name!r}"
+                )
+            expected_argument = "expected_current_sha256"
+            extensions = self.catalog[capability_name].get("extensions")
+            if (
+                isinstance(extensions, Mapping)
+                and extensions.get("pilot_expected_before_argument") is not None
+            ):
+                expected_argument = str(extensions["pilot_expected_before_argument"])
+            check_argument_bind(
+                grant,
+                dict(arguments),
+                expected_before_argument=expected_argument,
+                payload_argument="command",
+            )
+            consume_operation(grant)
+        except GrantConsumedError as exc:
+            raise PolicyError(str(exc)) from exc
+        except (ValueError, ToolsValidationError) as exc:
+            raise PolicyError(str(exc)) from exc
 
     @staticmethod
     def _concurrency_key(
