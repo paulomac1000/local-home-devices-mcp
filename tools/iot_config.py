@@ -716,17 +716,25 @@ def _verify_pilot_identity(session: _DeviceHttpSession) -> dict[str, Any] | str:
         return "IDENTITY_UNAVAILABLE:api/info did not return an object"
     device_mac = str(api_info.get("mac", ""))
     device_build = str(api_info.get("build", ""))
-    if (
-        device_mac
-        and grant.mac
-        and device_mac.replace(":", "").lower() != grant.mac.replace(":", "").lower()
-    ):
-        return f"IDENTITY_MISMATCH:device MAC {device_mac} does not match grant MAC {grant.mac}"
-    if grant.firmware_build and grant.firmware_build not in device_build:
-        return (
-            f"IDENTITY_MISMATCH:device firmware {device_build!r} does not match "
-            f"grant firmware bind {grant.firmware_build!r}"
-        )
+    if grant.mac:
+        if not device_mac:
+            return (
+                "IDENTITY_MISMATCH:device /api/info did not report a MAC; refusing "
+                "to mutate without verifiable identity"
+            )
+        if device_mac.replace(":", "").lower() != grant.mac.replace(":", "").lower():
+            return f"IDENTITY_MISMATCH:device MAC {device_mac} does not match grant MAC {grant.mac}"
+    if grant.firmware_build:
+        if not device_build:
+            return (
+                "IDENTITY_MISMATCH:device /api/info did not report a build string; "
+                "refusing to mutate without verifiable firmware identity"
+            )
+        if grant.firmware_build not in device_build:
+            return (
+                f"IDENTITY_MISMATCH:device firmware {device_build!r} does not match "
+                f"grant firmware bind {grant.firmware_build!r}"
+            )
     return {"mac": device_mac, "build": device_build}
 
 

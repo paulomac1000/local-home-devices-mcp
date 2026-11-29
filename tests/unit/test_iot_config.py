@@ -3727,6 +3727,50 @@ class TestPilotIdentityBinding:
             assert data["error"]["code"] == "IDENTITY_MISMATCH"
             assert mock_session.get_form.call_count == 0
 
+    def test_absent_mac_metadata_fails_closed_before_write(self):
+        self._activate_grant(mac="aa:bb:cc:dd:ee:ff")
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            mock_session = self._session_with_identity(
+                mock_session_cls, mac="", build="OpenBK 1.17.482"
+            )
+
+            result = _set_startup_command(
+                "192.168.1.101", "new", expected_current_sha256=_sha("old")
+            )
+            data = json.loads(result)
+
+            assert data["success"] is False
+            assert data["error"]["code"] == "IDENTITY_MISMATCH"
+            assert "did not report a MAC" in data["error"]["message"]
+            assert data["error"]["outcome"] == "REFUSED_NO_MUTATION"
+            assert mock_session.get_form.call_count == 0
+
+    def test_absent_build_metadata_fails_closed_before_write(self):
+        self._activate_grant(firmware_build="1.17.482")
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            mock_session = self._session_with_identity(
+                mock_session_cls, mac="aa:bb:cc:dd:ee:ff", build=""
+            )
+
+            result = _set_startup_command(
+                "192.168.1.101", "new", expected_current_sha256=_sha("old")
+            )
+            data = json.loads(result)
+
+            assert data["success"] is False
+            assert data["error"]["code"] == "IDENTITY_MISMATCH"
+            assert "did not report a build" in data["error"]["message"]
+            assert data["error"]["outcome"] == "REFUSED_NO_MUTATION"
+            assert mock_session.get_form.call_count == 0
+
     def test_matching_identity_allows_verified_write(self):
         self._activate_grant()
         with (
