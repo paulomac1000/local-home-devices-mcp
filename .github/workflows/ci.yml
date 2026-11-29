@@ -15,7 +15,7 @@ concurrency:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  AI_SKILLS_REVISION: 690a1dd939f8430af71b83a7ae01b35a694b4bc3
+  AI_SKILLS_REVISION: b54fc6b27ea80b36a70d5de73445970e17f55789
 
 jobs:
   quality:
@@ -65,11 +65,14 @@ jobs:
         run: python .standards/skills/afds-doc-writer/validate.py README.md docs
       - name: Audit and validate AGENTS instructions
         run: |
+          rm -rf /tmp/agents-audit && mkdir -p /tmp/agents-audit
+          tar --exclude='./.standards' --exclude='./.git' --exclude='./.venv' \
+            -cf - . | tar -xf - -C /tmp/agents-audit
           python .standards/skills/agents-md-architect/tools/audit_agents_md.py \
-            --strict --layout single --profile mcp-server --language en .
+            --strict --layout single --profile mcp-server --language en /tmp/agents-audit
           python .standards/skills/agents-md-architect/tools/validate_agents_md.py \
-            --strict --repository-root . --layout single --profile mcp-server \
-            --language en AGENTS.md
+            --strict --repository-root /tmp/agents-audit --layout single --profile mcp-server \
+            --language en /tmp/agents-audit/AGENTS.md
       - name: Validate GitHub Actions policy
         run: python .standards/skills/ci-cd-architect/tools/check_github_actions_policy.py .
 

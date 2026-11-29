@@ -85,6 +85,8 @@ class Settings:
     http_max_header_bytes: int = 32 * 1024
     http_max_connections: int = 64
     http_queue_limit: int = 32
+    http_queue_wait_ms: int = 1000
+    http_ingress_timeout_ms: int = 5000
     pilot_mutations_enabled: bool = False
     pilot_mutation_targets: tuple[str, ...] = ()
     pilot_mutation_grant_json: str | None = None
@@ -388,6 +390,18 @@ def load_settings() -> Settings:
             32,
             minimum=0,
             maximum=4096,
+        ),
+        http_queue_wait_ms=_int(
+            "MCP_HTTP_QUEUE_WAIT_MS",
+            1000,
+            minimum=1,
+            maximum=60_000,
+        ),
+        http_ingress_timeout_ms=_int(
+            "MCP_HTTP_INGRESS_TIMEOUT_MS",
+            5000,
+            minimum=100,
+            maximum=60_000,
         ),
         pilot_mutations_enabled=_bool("MCP_PILOT_MUTATIONS_ENABLED", False),
         pilot_mutation_targets=_csv("MCP_PILOT_MUTATION_TARGETS"),
