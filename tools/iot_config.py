@@ -90,6 +90,12 @@ def _build_unresolved_response(identifier: str) -> str:
 _BLOCKED_COMMANDS = {"Format", "reset", "restart", "OtaUrl", "flash", "backlog"}
 
 _STARTUP_FIELD_RE = re.compile(r'name="data" value="(.*?)">')
+# Strict anchored extractors for /api/info fallback: the body can be
+# truncated mid-"startcmd" after a long startup command (hprintf255 output
+# exceeds the device's response buffer), so only exact quoted key/value
+# pairs are accepted — never substring or unquoted lookalikes.
+_OPENBK_MAC_FIELD_RE = re.compile(r'"mac"\s*:\s*"([^"]+)"')
+_OPENBK_BUILD_FIELD_RE = re.compile(r'"build"\s*:\s*"([^"]+)"')
 _PING_HOST_RE = re.compile(r'name="host" value="([^"]*)"')
 _PING_DISCONNECT_RE = re.compile(r'name="disconnectTime" value="(-?\d+)"')
 
@@ -712,24 +718,68 @@ def _start_ha_discovery(
         return _error_response_extended(code="DEVICE_ERROR", message=msg)
 
 
+def _fetch_openbk_api_info(session: _DeviceHttpSession) -> dict[str, Any] | str:
+    """Read /api/info identity fields, tolerating a truncated response body.
+
+    A long stored startup command makes the device emit /api/info as invalid
+    JSON (the output is cut mid-"startcmd"), while "mac" and "build" appear
+    before the cut. The JSON parse is attempted first; only on a JSON parse
+    failure is the raw body fetched and parsed with strict anchored
+    extractors that require exact quoted key/value pairs. Fields absent from
+    the truncated body come back as empty strings so callers fail closed.
+    Transport failures return an "IDENTITY_UNAVAILABLE:..." error string.
+    """
+    api_url, _ = _build_url("openbk", "api_info")
+    try:
+        data = session.get_json(api_url, allow_redirects=False)
+    except DeviceConnectionError as exc:
+        message = str(exc)
+        if "Invalid JSON" not in message:
+            return f"IDENTITY_UNAVAILABLE:{message}"
+    else:
+        if not isinstance(data, dict):
+            return "IDENTITY_UNAVAILABLE:api/info did not return an object"
+        return {
+            "mac": str(data.get("mac", "")),
+            "build": str(data.get("build", "")),
+            "chipset": str(data.get("chipset", "")),
+            "flags": data.get("flags"),
+        }
+    try:
+        status, body = session.get_text(api_url)
+    except DeviceConnectionError as exc:
+        return f"IDENTITY_UNAVAILABLE:{exc}"
+    if status != 200:
+        return f"IDENTITY_UNAVAILABLE:api/info answered HTTP {status}"
+    mac_match = _OPENBK_MAC_FIELD_RE.search(body)
+    build_match = _OPENBK_BUILD_FIELD_RE.search(body)
+    return {
+        "mac": mac_match.group(1) if mac_match else "",
+        "build": build_match.group(1) if build_match else "",
+        "chipset": "",
+        "flags": None,
+    }
+
+
 def _verify_pilot_identity(session: _DeviceHttpSession) -> dict[str, Any] | str:
     """Verify pilot-grant identity binds (MAC, firmware) against the live device.
 
-    Returns an identity dict on success or an error-code string on refusal.
+    Identity fields are read tolerantly (see _fetch_openbk_api_info): exact
+    quoted mac/build values are accepted even when /api/info JSON is
+    truncated by a long startup command. Absent or mismatched fields fail
+    closed. Returns an identity dict on success or an error-code string on
+    refusal.
     """
     from local_home_devices_mcp.pilot_grant import get_active_grant
 
     grant = get_active_grant()
     if grant is None:
         return {}
-    try:
-        api_info = session.get_json(_build_url("openbk", "api_info")[0], allow_redirects=False)
-    except DeviceConnectionError as exc:
-        return f"IDENTITY_UNAVAILABLE:{exc}"
-    if not isinstance(api_info, dict):
-        return "IDENTITY_UNAVAILABLE:api/info did not return an object"
-    device_mac = str(api_info.get("mac", ""))
-    device_build = str(api_info.get("build", ""))
+    api_info = _fetch_openbk_api_info(session)
+    if isinstance(api_info, str):
+        return api_info
+    device_mac = api_info["mac"]
+    device_build = api_info["build"]
     if grant.mac:
         if not device_mac:
             return (
@@ -1101,8 +1151,14 @@ def _get_startup_config(identifier: str, timeout_seconds: int = 10) -> str:
             message=f"No IoT device found at {ip_address} (resolved from '{identifier}')",
         )
 
+    if device_type != "openbk":
+        return _error_response_extended(
+            code="UNSUPPORTED_TYPE",
+            message="iot_get_startup_config is only supported on OpenBK devices",
+            suggestion="Tasmota startup behavior has no byte-exact HTTP read-back.",
+        )
+
     try:
-        api_url, _ = _build_url(device_type, "api_info")
         status_url, dev_type = _build_url(device_type, "get_full_info")
     except DeviceConnectionError as exc:
         return _error_response_extended(
@@ -1113,8 +1169,11 @@ def _get_startup_config(identifier: str, timeout_seconds: int = 10) -> str:
 
     session = _DeviceHttpSession(f"http://{ip_address}", default_timeout=timeout_seconds)
 
+    # /api/info is fetched tolerantly: after a long startup command its body
+    # is truncated mid-"startcmd" and mac/build are recovered via the strict
+    # raw fallback. Status 0 and the startup page are separate, valid reads.
     try:
-        api_info = session.get_json(api_url)
+        api_info = _fetch_openbk_api_info(session)
         status0 = session.get_json(status_url)
         stored_command = _fetch_startup_command_page(session)
     except DeviceConnectionError as exc:
@@ -1122,6 +1181,14 @@ def _get_startup_config(identifier: str, timeout_seconds: int = 10) -> str:
         if msg.startswith("[UNSUPPORTED_TYPE]"):
             return _error_response_extended(code="UNSUPPORTED_TYPE", message=msg)
         return _error_response_extended(code="DEVICE_ERROR", message=msg)
+
+    if isinstance(api_info, str):
+        return _error_response_extended(
+            code="DEVICE_ERROR",
+            message=str(api_info).split(":", 1)[1]
+            if api_info.startswith("IDENTITY_UNAVAILABLE:")
+            else api_info,
+        )
 
     if stored_command is None:
         return _error_response_extended(

@@ -7,6 +7,7 @@ command execution with blocklist, HA discovery triggering, and full info retriev
 
 import hashlib
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -1550,9 +1551,14 @@ class TestGetStartupConfig:
         mock_session = MagicMock()
         mock_session_cls.return_value = mock_session
 
-        def get_json_dispatch(url: str):
+        def get_json_dispatch(url: str, **_kwargs):
             if "api/info" in url:
-                return {"build": "1.17.482", "chipset": "BK7231N", "flags": "138413060"}
+                return {
+                    "build": "1.17.482",
+                    "chipset": "BK7231N",
+                    "flags": "138413060",
+                    "mac": "aa:bb:cc:dd:ee:ff",
+                }
             return {
                 "Status": {"DeviceName": "OpenBK_Test"},
                 "StatusFWR": {
@@ -2175,9 +2181,11 @@ class TestRegistrationWrappers:
         ):
             mock_session = MagicMock()
             mock_session_cls.return_value = mock_session
-            mock_session.get_json.return_value = {
-                "Status": {"DeviceName": "Test"},
-            }
+            mock_session.get_json.side_effect = lambda url, **_kw: (
+                {"Status": {"DeviceName": "Test"}}
+                if "api/info" not in url
+                else {"build": "1.17.482", "mac": "aa:bb:cc:dd:ee:ff"}
+            )
             mock_session.get_form.return_value = _startup_page("startDriver NTP")
             mock_session.get_text.return_value = (404, "")
             result = fn("192.168.1.101")
@@ -3693,7 +3701,7 @@ class TestPilotIdentityBinding:
 
     def _activate_grant(self, mac="aa:bb:cc:dd:ee:ff", firmware_build="1.17.482"):
         import json
-        from datetime import UTC, datetime, timedelta
+        from datetime import UTC
 
         from local_home_devices_mcp.pilot_grant import parse_grant, set_active_grant
 
@@ -3910,3 +3918,317 @@ class TestFailureReceiptSanitization:
         assert error["before"]["sha256"] == _sha("old")
         assert error["after"]["sha256"] == _sha("other")
         assert error["write_performed"] is True
+
+
+def _truncated_api_info_body(
+    *,
+    mac: str = "50:8b:b9:51:23:23",
+    build: str = "Build on Feb 24 2024 14:55:27 version 1.17.482",
+    include_mac: bool = True,
+    quoted: bool = True,
+    total: int = 611,
+) -> str:
+    """Reproduce the live truncated /api/info body after a long startup command.
+
+    Valid JSON prefix carrying mac/build, then the startcmd value is cut
+    mid-string: the body ends without a closing quote/brace. Optionally
+    drops the mac field or renders it unquoted to exercise fail-closed
+    parsing.
+    """
+    parts: list[str] = ["{"]
+    if include_mac:
+        parts.append(f'"mac": "{mac}",' if quoted else f'"mac": {mac},')
+    parts.append(f'"build": "{build}",')
+    parts.append('"chipset": "BK7231N",')
+    observation = (
+        Path(__file__).resolve().parents[1]
+        / "fixtures"
+        / "bedroom-ir-startup-command-observation.txt"
+    )
+    startcmd = observation.read_bytes().decode("ascii")
+    parts.append(f'"startcmd": "{startcmd}')
+    body = "".join(parts)
+    if len(body) > total:
+        body = body[:total]
+    return body
+
+
+class TestTruncatedApiInfoFallback:
+    """Live WP2 regression: /api/info becomes invalid JSON after a long startup command.
+
+    Live evidence at the time of the failure: /api/info returned 611 bytes,
+    invalid at char 565 (startcmd cut mid-string), mac
+    50:8b:b9:51:23:23 and build "Build on Feb 24 2024 14:55:27 version
+    1.17.482" present before the cut; the /startup_command page stayed valid
+    with the 504-byte observation (SHA-256 6fe1323c...).
+    """
+
+    OBS = _load_observation_artifact()
+
+    def _session(
+        self,
+        mock_session_cls,
+        *,
+        mac="50:8b:b9:51:23:23",
+        build="Build on Feb 24 2024 14:55:27 version 1.17.482",
+        include_mac=True,
+        quoted=True,
+        stored="startDriver NTP",
+        readback=None,
+    ):
+        mock_session = MagicMock()
+        mock_session_cls.return_value = mock_session
+        body = _truncated_api_info_body(
+            mac=mac, build=build, include_mac=include_mac, quoted=quoted
+        )
+
+        def get_json_dispatch(url, **_kwargs):
+            if "api/info" in url:
+                raise DeviceConnectionError(
+                    "Invalid JSON response from device: Expecting value: line 1 column 565"
+                )
+            if "cmnd=restart" in url:
+                return {}
+            if "api/lfs/autoexec.bat" in url:
+                raise AssertionError("autoexec uses get_text, not get_json")
+            return {
+                "Status": {"DeviceName": "X"},
+                "StatusFWR": {"Version": "1.17.482", "BuildDateTime": "2024-06-01"},
+            }
+
+        def get_text_dispatch(url, **_kwargs):
+            if "api/info" in url:
+                return (200, body)
+            if "autoexec.bat" in url:
+                return (404, "")
+            if "cfg_ping" in url:
+                return (
+                    200,
+                    '<input type="text" id="host" name="host" value="">'
+                    '<input type="number" id="disconnectTime" name="disconnectTime" value="0">',
+                )
+            raise AssertionError(f"unexpected get_text url {url}")
+
+        mock_session.get_json.side_effect = get_json_dispatch
+        mock_session.get_text.side_effect = get_text_dispatch
+        if readback is None:
+            mock_session.get_form.return_value = _startup_page(stored)
+        else:
+            mock_session.get_form.side_effect = [
+                _startup_page(stored),
+                "OK",
+                _startup_page(readback),
+            ]
+        return mock_session
+
+    def test_raw_fallback_parses_exact_quoted_fields(self):
+        from tools.iot_config import _fetch_openbk_api_info
+
+        with patch("tools.iot_config._DeviceHttpSession") as mock_session_cls:
+            session = self._session(mock_session_cls)
+            identity = _fetch_openbk_api_info(session)
+        assert isinstance(identity, dict)
+        assert identity["mac"] == "50:8b:b9:51:23:23"
+        assert identity["build"] == "Build on Feb 24 2024 14:55:27 version 1.17.482"
+
+    def test_raw_fallback_rejects_unquoted_mac(self):
+        from tools.iot_config import _fetch_openbk_api_info
+
+        with patch("tools.iot_config._DeviceHttpSession") as mock_session_cls:
+            session = self._session(mock_session_cls, include_mac=True, quoted=False)
+            identity = _fetch_openbk_api_info(session)
+        assert isinstance(identity, dict)
+        assert identity["mac"] == ""
+
+    def test_raw_fallback_ignores_lookalike_keys(self):
+        body = '{"xmac": "aa:bb:cc:dd:ee:ff", "build": "1.17.482", "startcmd": "'
+        from tools.iot_config import _fetch_openbk_api_info
+
+        session = MagicMock()
+        session.get_json.side_effect = DeviceConnectionError("Invalid JSON response")
+        session.get_text.return_value = (200, body)
+        identity = _fetch_openbk_api_info(session)
+        assert identity["mac"] == ""
+
+    def test_verify_identity_passes_on_truncated_body(self, tmp_path):
+        import json as _json
+
+        from local_home_devices_mcp.pilot_grant import parse_grant, set_active_grant
+
+        grant = parse_grant(
+            _json.dumps(
+                {
+                    "token": "t" * 32,
+                    "target_id": "dev_pilot",
+                    "mac": "50:8b:b9:51:23:23",
+                    "firmware_build": "1.17.482",
+                    "operation": "iot_set_startup_command",
+                    "expected_before_sha256": "a" * 64,
+                    "max_operations": 1,
+                    "issued_at": datetime.now(UTC).isoformat(),
+                    "expires_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+                }
+            ),
+            "TEST",
+        )
+        set_active_grant(grant)
+        try:
+            with (
+                patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+                patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+                patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+            ):
+                self._session(mock_session_cls, stored="startDriver NTP", readback="new command")
+
+                result = _set_startup_command(
+                    "192.168.1.101",
+                    "new command",
+                    expected_current_sha256=_sha("startDriver NTP"),
+                    allow_empty_clear=False,
+                )
+                data = json.loads(result)
+
+                assert data["success"] is True
+                receipt = data["data"]
+                assert receipt["outcome"] == "APPLIED_VERIFIED"
+                assert receipt["identity"]["mac"] == "50:8b:b9:51:23:23"
+                assert "1.17.482" in receipt["identity"]["build"]
+        finally:
+            set_active_grant(None)
+
+    def test_identity_mismatch_on_truncated_body_refuses_before_write(self, tmp_path):
+        import json as _json
+
+        from local_home_devices_mcp.pilot_grant import parse_grant, set_active_grant
+
+        grant = parse_grant(
+            _json.dumps(
+                {
+                    "token": "t" * 32,
+                    "target_id": "dev_pilot",
+                    "mac": "aa:bb:cc:dd:ee:ff",
+                    "firmware_build": "1.17.482",
+                    "operation": "iot_set_startup_command",
+                    "expected_before_sha256": "a" * 64,
+                    "max_operations": 1,
+                    "issued_at": datetime.now(UTC).isoformat(),
+                    "expires_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+                }
+            ),
+            "TEST",
+        )
+        set_active_grant(grant)
+        try:
+            with (
+                patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+                patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+                patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+            ):
+                mock_session = self._session(mock_session_cls, mac="50:8b:b9:51:23:23")
+
+                result = _set_startup_command(
+                    "192.168.1.101", "new command", expected_current_sha256=_sha("startDriver NTP")
+                )
+                data = json.loads(result)
+
+                assert data["success"] is False
+                assert data["error"]["code"] == "IDENTITY_MISMATCH"
+                assert data["error"]["outcome"] == "REFUSED_NO_MUTATION"
+                assert mock_session.get_form.call_count == 0
+        finally:
+            set_active_grant(None)
+
+    def test_absent_mac_on_truncated_body_fails_closed(self, tmp_path):
+        import json as _json
+
+        from local_home_devices_mcp.pilot_grant import parse_grant, set_active_grant
+
+        grant = parse_grant(
+            _json.dumps(
+                {
+                    "token": "t" * 32,
+                    "target_id": "dev_pilot",
+                    "mac": "50:8b:b9:51:23:23",
+                    "firmware_build": "1.17.482",
+                    "operation": "iot_set_startup_command",
+                    "expected_before_sha256": "a" * 64,
+                    "max_operations": 1,
+                    "issued_at": datetime.now(UTC).isoformat(),
+                    "expires_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+                }
+            ),
+            "TEST",
+        )
+        set_active_grant(grant)
+        try:
+            with (
+                patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+                patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+                patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+            ):
+                mock_session = self._session(mock_session_cls, include_mac=False)
+
+                result = _set_startup_command(
+                    "192.168.1.101", "new command", expected_current_sha256=_sha("startDriver NTP")
+                )
+                data = json.loads(result)
+
+                assert data["success"] is False
+                assert data["error"]["code"] == "IDENTITY_MISMATCH"
+                assert "did not report a MAC" in data["error"]["message"]
+                assert mock_session.get_form.call_count == 0
+        finally:
+            set_active_grant(None)
+
+    def test_get_startup_config_reads_mac_build_from_truncated_body(self):
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            self._session(mock_session_cls, stored=self.OBS)
+
+            result = _get_startup_config("192.168.1.101")
+            data = json.loads(result)
+
+            assert data["success"] is True
+            command = data["data"]["startup_command"]
+            assert command["value"] == self.OBS
+            assert command["length_bytes"] == 504
+            assert command["sha256"] == (
+                "6fe1323c9ae6e3c10c5570d9884ad2beca2f0e512d6c1937e93811a6946405bb"
+            )
+
+    def test_pilot_restart_reaches_hash_gate_with_truncated_identity(self):
+        """Identity resolves via the fallback; the restart hash gate is reached."""
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            mock_session = self._session(mock_session_cls, stored=self.OBS)
+
+            result = _pilot_restart("192.168.1.101", expected_current_sha256=_sha(self.OBS))
+            data = json.loads(result)
+            assert mock_session.get_form.call_count == 1  # pre-read only; no write
+
+            receipt = data.get("data") or data.get("error")
+            assert receipt is not None
+            assert receipt["outcome"] in {"ACK_SCHEDULED", "MUTATION_OUTCOME_UNKNOWN"}
+            assert receipt["verified"] is False
+            assert receipt["write_performed"] is True
+
+    def test_pilot_restart_refused_on_drifted_hash_despite_truncated_identity(self):
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            mock_session = self._session(mock_session_cls, stored=self.OBS)
+
+            result = _pilot_restart("192.168.1.101", expected_current_sha256=_sha("drifted"))
+            data = json.loads(result)
+
+            assert data["success"] is False
+            assert data["error"]["code"] == "EXPECTED_HASH_MISMATCH"
+            assert mock_session.get_json.call_count == 0
