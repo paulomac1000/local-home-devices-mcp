@@ -15,6 +15,11 @@ from tools.constants import (
     OPENBK_FLASHVARS_CHANNEL_FIRST,
     OPENBK_FLASHVARS_CHANNEL_LAST_USER,
     OPENBK_FLASHVARS_MAX_RETAIN_CHANNELS,
+    OPENBK_FLASHVARS_VALUE_MAX,
+    OPENBK_FLASHVARS_VALUE_MIN,
+    OPENBK_PILOT_FLASHVARS_CHANNEL,
+    OPENBK_PILOT_FLASHVARS_VALUE_MAX,
+    OPENBK_PILOT_FLASHVARS_VALUE_MIN,
     OPENBK_STARTUP_BACKLOG_ITEM_MAX_BYTES,
     OPENBK_STARTUP_COMMAND_MAX_BYTES,
     OPENBK_STARTUP_CONFIG_STORAGE_MAX_BYTES,
@@ -181,8 +186,16 @@ def _validate_flashvars_channel(channel: int) -> int:
 
 
 def _validate_flashvars_value(value: int, name: str = "value") -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 2147483647:
-        raise ValidationError(f"{name} must be an integer in 0..2147483647")
+    """Bound a FlashVars value to the general signed 16-bit envelope."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not OPENBK_FLASHVARS_VALUE_MIN <= value <= OPENBK_FLASHVARS_VALUE_MAX
+    ):
+        raise ValidationError(
+            f"{name} must be an integer in {OPENBK_FLASHVARS_VALUE_MIN}.."
+            f"{OPENBK_FLASHVARS_VALUE_MAX}"
+        )
     return value
 
 
@@ -1202,14 +1215,18 @@ def _flashvars_limits_receipt() -> dict[str, Any]:
 def _get_flashvars_channel(identifier: str, channel: int, timeout_seconds: int = 10) -> str:
     """Read one OpenBK FlashVars retained channel (CH200..CH207, slot 0..7).
 
+    The returned value is the firmware's currently reported value; it is
+    NOT by itself durable proof — durable persistence is proven only by a
+    read after a verified restart.
+
     Args:
         identifier: IP address or device name.
         channel: Retained channel index 200..207 (FlashVars slot channel-200).
         timeout_seconds: Request timeout in seconds.
 
     Returns:
-        JSON string with the persisted value, slot mapping and firmware
-        evidence.
+        JSON string with the reported value, slot mapping, durability note
+        and firmware evidence.
     """
     from tools.iot_discovery import _detect_device_type
 
@@ -1256,6 +1273,11 @@ def _get_flashvars_channel(identifier: str, channel: int, timeout_seconds: int =
             "flashvars_slot": channel - OPENBK_FLASHVARS_CHANNEL_FIRST,
             "value": value,
             "readback_source": "GET /cm?cmnd=GetChannel <ch> (json_interface.c:985-991)",
+            "durability": (
+                "reported-value-only: this is the value the firmware currently "
+                "reports; durable persistence is proven only by a read after a "
+                "verified restart"
+            ),
             "flashvars_limits": _flashvars_limits_receipt(),
         }
     )
@@ -1281,8 +1303,8 @@ def _set_flashvars_channel(
 
     Args:
         identifier: IP address or device name.
-        channel: Retained channel index 200..207.
-        value: New integer value (0..2147483647).
+        channel: Must be exactly 207 (the pilot channel bind).
+        value: New integer value (0 or 1, the pilot CH207 marker range).
         expected_current_value: Value currently reported by
             iot_get_flashvars_channel.
         timeout_seconds: Request timeout in seconds.
@@ -1303,6 +1325,34 @@ def _set_flashvars_channel(
     except ValidationError as exc:
         return _error_response_extended(
             code="INVALID_PARAM", outcome="REFUSED_NO_MUTATION", message=str(exc)
+        )
+    if channel != OPENBK_PILOT_FLASHVARS_CHANNEL:
+        return _error_response_extended(
+            code="CHANNEL_NOT_PILOT_BOUND",
+            outcome="REFUSED_NO_MUTATION",
+            message=(
+                f"the pilot FlashVars write is bound to exactly CH"
+                f"{OPENBK_PILOT_FLASHVARS_CHANNEL} (FlashVars slot "
+                f"{OPENBK_PILOT_FLASHVARS_CHANNEL - OPENBK_FLASHVARS_CHANNEL_FIRST}); "
+                f"CH{channel} is outside the pilot bind even with a matching "
+                "expected-before value"
+            ),
+            retryable=False,
+            suggestion=(
+                "Reads via iot_get_flashvars_channel cover CH200..CH207; writes are "
+                "restricted to the pilot channel."
+            ),
+        )
+    if not OPENBK_PILOT_FLASHVARS_VALUE_MIN <= value <= OPENBK_PILOT_FLASHVARS_VALUE_MAX:
+        return _error_response_extended(
+            code="INVALID_PARAM",
+            outcome="REFUSED_NO_MUTATION",
+            message=(
+                f"pilot CH{OPENBK_PILOT_FLASHVARS_CHANNEL} values are restricted to "
+                f"{OPENBK_PILOT_FLASHVARS_VALUE_MIN}..{OPENBK_PILOT_FLASHVARS_VALUE_MAX} "
+                f"(binary persistence markers); got {value}"
+            ),
+            retryable=False,
         )
 
     ip_address = _resolve_or_fail(identifier)
@@ -2137,8 +2187,9 @@ def register_iot_config_tools(mcp: Any) -> None:
         Requires the SHA-256 of the currently stored command (from
         iot_get_startup_config) and refuses to overwrite when the device no
         longer matches it. The payload is validated against firmware limits
-        (511-byte HTTP form buffer, 511-byte tokenizer, 127-byte backlog
-        items, printable ASCII without double quotes or control characters)
+        (511-character HTTP form boundary, 510-character tokenizer
+        boundary, 127-byte backlog items, printable ASCII without double
+        quotes or control characters)
         before any I/O, is written exactly once without automatic retry and
         without following redirects, and is then verified by a byte-exact
         read-back (length, SHA-256, and byte comparison). The device is
@@ -2179,11 +2230,12 @@ def register_iot_config_tools(mcp: Any) -> None:
     def iot_get_flashvars_channel(identifier: str, channel: int, timeout_seconds: int = 10) -> str:
         """Read one OpenBK FlashVars retained channel (CH200..CH207; CH207 = slot 7).
 
-        Reads the persisted flash value via GET /cm?cmnd=GetChannel <ch>.
-        The firmware bounds-checked slot range is 0..11 (MAX_RETAIN_CHANNELS
-        12) but slots 8..11 are LED-state reserved, so only CH200..CH207 are
-        exposed. Values persist immediately to flash on write and survive
-        reboots.
+        Reads the firmware's currently reported value via
+        GET /cm?cmnd=GetChannel <ch>. The firmware bounds-checked slot range
+        is 0..11 (MAX_RETAIN_CHANNELS 12) but slots 8..11 are LED-state
+        reserved, so only CH200..CH207 are exposed. This read is the
+        reported/cached value, not durable proof by itself: durable
+        persistence is proven only by a read after a verified restart.
 
         Args:
             identifier: IP address or device name.
@@ -2191,8 +2243,8 @@ def register_iot_config_tools(mcp: Any) -> None:
             timeout_seconds: Request timeout in seconds (default 10).
 
         Returns:
-            JSON with the persisted value, FlashVars slot number, and the
-            firmware persistence evidence.
+            JSON with the reported value, FlashVars slot number, durability
+            note, and the firmware persistence evidence.
         """
         try:
             start_tool_context()
@@ -2210,23 +2262,24 @@ def register_iot_config_tools(mcp: Any) -> None:
         expected_current_value: int,
         timeout_seconds: int = 10,
     ) -> str:
-        """Write one OpenBK FlashVars retained channel (CH200..CH207) with verified delivery.
+        """Pilot write bound to exactly CH207 (FlashVars slot 7) with verified delivery.
 
-        Persistence-testing primitive for CH207 (FlashVars slot 7): the
-        firmware saves to flash immediately and the SetChannel JSON reply
+        The firmware saves to flash immediately and the SetChannel JSON reply
         carries the post-write persisted value, so one request writes and
         reads back. Requires the current value (optimistic concurrency, no
         blind overwrite; not an atomic CAS) and sends exactly once without
         automatic retry or redirect following. Rollback is a second verified
-        write restoring the previous value.
+        write restoring the previous value. Values are restricted to 0/1 and
+        other channels (CH200..CH206, CH208+) are refused even with a
+        matching expected-before value.
 
         Outcomes follow the canonical vocabulary; success is true only for
         NO_CHANGE_VERIFIED and APPLIED_VERIFIED.
 
         Args:
             identifier: IP address or device name.
-            channel: Retained channel index 200..207.
-            value: New integer value (0..2147483647).
+            channel: Must be exactly 207 (the pilot channel bind).
+            value: New integer value, 0 or 1.
             expected_current_value: Value currently reported by
                 iot_get_flashvars_channel.
             timeout_seconds: Request timeout in seconds (default 10).

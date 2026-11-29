@@ -7,6 +7,7 @@ import pytest
 
 from local_home_devices_mcp.pilot_grant import (
     GrantConsumedError,
+    LedgerUnavailableError,
     check_argument_bind,
     check_not_expired,
     check_token,
@@ -28,7 +29,8 @@ def _grant_json(**overrides) -> str:
         "mac": "aa:bb:cc:dd:ee:ff",
         "firmware_build": "1.17.482",
         "operation": "iot_set_startup_command",
-        "max_operations": 2,
+        "expected_before_sha256": "a" * 64,
+        "max_operations": 1,
         "issued_at": "2026-01-01T00:00:00+00:00",
         "expires_at": "2099-01-01T00:00:00+00:00",
     }
@@ -49,7 +51,18 @@ class TestParseGrant:
         assert grant.target_id == "dev_pilot"
         assert grant.mac == "aa:bb:cc:dd:ee:ff"
         assert grant.firmware_build == "1.17.482"
-        assert grant.max_operations == 2
+        assert grant.expected_before_sha256 == "a" * 64
+
+    def test_fingerprint_excludes_token(self):
+        grant = parse_grant(_grant_json(), "TEST")
+        other = parse_grant(_grant_json(token="z" * 32), "TEST")
+        assert grant.fingerprint == other.fingerprint
+        assert len(grant.fingerprint) == 64
+
+    def test_fingerprint_changes_with_binds(self):
+        grant = parse_grant(_grant_json(), "TEST")
+        other = parse_grant(_grant_json(target_id="dev_other"), "TEST")
+        assert grant.fingerprint != other.fingerprint
 
     def test_empty_env_yields_none(self):
         assert parse_grant(None, "TEST") is None
@@ -67,9 +80,19 @@ class TestParseGrant:
         with pytest.raises(ValueError, match="at least 32 characters"):
             parse_grant(_grant_json(token="short"), "TEST")
 
-    def test_bad_operation_budget_rejected(self):
-        with pytest.raises(ValueError, match="max_operations"):
-            parse_grant(_grant_json(max_operations=0), "TEST")
+    def test_budget_larger_than_one_rejected(self):
+        with pytest.raises(ValueError, match="exactly 1"):
+            parse_grant(_grant_json(max_operations=2), "TEST")
+        with pytest.raises(ValueError, match="exactly 1"):
+            parse_grant(_grant_json(max_operations=5), "TEST")
+
+    def test_missing_expected_before_rejected(self):
+        with pytest.raises(ValueError, match="missing binds"):
+            parse_grant(_grant_json(expected_before_sha256=""), "TEST")
+
+    def test_invalid_expected_before_digest_rejected(self):
+        with pytest.raises(ValidationError, match="SHA-256"):
+            parse_grant(_grant_json(expected_before_sha256="not-a-digest"), "TEST")
 
     def test_bad_expiry_rejected(self):
         with pytest.raises(ValueError, match="ISO datetimes"):
@@ -105,6 +128,7 @@ class TestGrantChecks:
 
     def test_expected_before_bind_string(self):
         grant = self._grant(expected_before_sha256=hashlib.sha256(b"old").hexdigest())
+
         check_argument_bind(
             grant,
             {"expected_current_sha256": hashlib.sha256(b"old").hexdigest()},
@@ -139,23 +163,60 @@ class TestGrantChecks:
     def test_payload_bind(self):
         payload_sha = hashlib.sha256(b"new command").hexdigest()
         grant = self._grant(payload_sha256=payload_sha)
+        arguments = {"expected_current_sha256": "a" * 64, "command": "new command"}
         check_argument_bind(
             grant,
-            {"command": "new command"},
+            arguments,
             expected_before_argument="expected_current_sha256",
             payload_argument="command",
         )
         with pytest.raises(ValidationError, match="payload bind"):
             check_argument_bind(
                 grant,
-                {"command": "other"},
+                {**arguments, "command": "other"},
                 expected_before_argument="expected_current_sha256",
                 payload_argument="command",
             )
 
-    def test_operation_budget(self):
-        grant = self._grant(max_operations=2)
-        assert consume_operation(grant) == 1
-        assert consume_operation(grant) == 0
-        with pytest.raises(GrantConsumedError, match="budget exhausted"):
-            consume_operation(grant)
+    def test_operation_budget_persisted(self, tmp_path):
+        import json
+
+        grant = self._grant()
+        ledger_path = tmp_path / "ledger.json"
+        assert consume_operation(grant, ledger_path) == 0
+        with pytest.raises(GrantConsumedError, match="already consumed"):
+            consume_operation(grant, ledger_path)
+        data = json.loads(ledger_path.read_text())
+        entry = data["grants"][grant.fingerprint]
+        assert entry["consumed"] == 1
+        assert grant.token not in ledger_path.read_text()
+
+    def test_consumption_refused_without_ledger(self):
+        grant = self._grant()
+        with pytest.raises(LedgerUnavailableError, match="no pilot grant ledger"):
+            consume_operation(grant, None)
+
+    def test_fail_closed_on_unusable_ledger(self, tmp_path):
+        grant = self._grant()
+        ledger_path = tmp_path / "ledger.json"
+        ledger_path.write_text("{corrupt")
+        ledger_path.chmod(0o644)
+        with pytest.raises(LedgerUnavailableError):
+            consume_operation(grant, ledger_path)
+
+    def test_ledger_restrictive_permissions(self, tmp_path):
+
+        grant = self._grant()
+        ledger_path = tmp_path / "ledger.json"
+        consume_operation(grant, ledger_path)
+        assert oct(ledger_path.stat().st_mode & 0o777) == "0o600"
+        assert oct(ledger_path.with_suffix(".json.lock").stat().st_mode & 0o777) == "0o600"
+
+    def test_distinct_grants_have_distinct_budgets(self, tmp_path):
+        grant_a = self._grant()
+        grant_b = self._grant(target_id="dev_other")
+        ledger_path = tmp_path / "ledger.json"
+        assert consume_operation(grant_a, ledger_path) == 0
+        with pytest.raises(GrantConsumedError):
+            consume_operation(grant_a, ledger_path)
+        assert consume_operation(grant_b, ledger_path) == 0

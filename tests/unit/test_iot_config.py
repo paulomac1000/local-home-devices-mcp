@@ -27,6 +27,7 @@ from tools.iot_config import (
     _set_name,
     _set_startup_command,
     _start_ha_discovery,
+    _validate_flashvars_value,
     _validate_startup_command_payload,
     register_iot_config_tools,
 )
@@ -1059,10 +1060,14 @@ class TestStartupPayloadValidation:
         _validate_startup_command_payload("SetPinRole 6 1; SetPinChannel 6 1")
 
     def test_max_length_accepted(self):
-        _validate_startup_command_payload("a" * 511)
+        _validate_startup_command_payload("a" * 510)
+
+    def test_tokenizer_boundary_511_rejected(self):
+        with pytest.raises(ValidationError, match="510 bytes"):
+            _validate_startup_command_payload("a" * 511)
 
     def test_over_max_length_rejected(self):
-        with pytest.raises(ValidationError, match="511 bytes"):
+        with pytest.raises(ValidationError, match="510 bytes"):
             _validate_startup_command_payload("a" * 512)
 
     def test_non_ascii_rejected(self):
@@ -1187,7 +1192,7 @@ class TestSetStartupCommand:
                 "sha256": _sha(self.OLD_CMD),
             }
             assert receipt["after"] == receipt["payload"]
-            assert receipt["firmware_limits_applied"]["effective_max_bytes"]["max"] == 511
+            assert receipt["firmware_limits_applied"]["effective_max_bytes"]["max"] == 510
             assert receipt["timestamp"]
             write_url = mock_session_cls.return_value.get_form.call_args_list[1][0][0]
             assert write_url.startswith("/startup_command?startup_cmd=1&data=")
@@ -1569,6 +1574,44 @@ class TestGetStartupConfig:
         ]
         return mock_session
 
+    def test_pilot_write_refuses_non_pilot_channel_even_with_matching_expected(self):
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            mock_session = MagicMock()
+            mock_session_cls.return_value = mock_session
+            mock_session.get_json.return_value = 5
+
+            result = _set_flashvars_channel("192.168.1.101", 200, 1, expected_current_value=5)
+            data = json.loads(result)
+
+            assert data["success"] is False
+            assert data["error"]["code"] == "CHANNEL_NOT_PILOT_BOUND"
+            assert data["error"]["outcome"] == "REFUSED_NO_MUTATION"
+            mock_session.get_json.assert_not_called()
+            mock_session_cls.return_value.get_json.assert_not_called()
+
+    def test_pilot_write_refuses_out_of_marker_range(self):
+        result = _set_flashvars_channel("192.168.1.101", 207, 2, expected_current_value=0)
+        data = json.loads(result)
+        assert data["success"] is False
+        assert data["error"]["outcome"] == "REFUSED_NO_MUTATION"
+        assert "0..1" in data["error"]["message"]
+
+        result = _set_flashvars_channel("192.168.1.101", 207, -1, expected_current_value=0)
+        data = json.loads(result)
+        assert data["success"] is False
+
+    def test_general_signed_16_bit_envelope_accepted(self):
+        assert _validate_flashvars_value(-32768) == -32768
+        assert _validate_flashvars_value(32767) == 32767
+        with pytest.raises(ValidationError):
+            _validate_flashvars_value(32768)
+        with pytest.raises(ValidationError):
+            _validate_flashvars_value(-32769)
+
     def test_get_startup_config_success(self):
         with (
             patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
@@ -1600,10 +1643,10 @@ class TestGetStartupConfig:
             assert ping["action_after_seconds_no_reply"] == 600
             limits = payload["write_limits"]
             assert limits["http_form_bytes"]["max"] == 511
-            assert limits["command_tokenizer_bytes"]["max"] == 511
+            assert limits["command_tokenizer_bytes"]["max"] == 510
             assert limits["backlog_item_bytes"]["max"] == 127
             assert limits["config_storage_bytes"]["max"] == 1567
-            assert limits["effective_max_bytes"]["max"] == 511
+            assert limits["effective_max_bytes"]["max"] == 510
 
     def test_get_startup_config_empty_command_hashed(self):
         with (
@@ -3133,10 +3176,11 @@ class TestObservationArtifactBoundary:
         request_line = f"GET {url_path} HTTP/1.1\r\n"
         assert len(request_line) <= OPENBK_STARTUP_ENCODED_REQUEST_MAX_BYTES
 
-    def test_boundary_510_accepted_and_512_rejected(self):
+    def test_boundaries_510_511_512(self):
         _validate_startup_command_payload("a" * 510)
-        _validate_startup_command_payload("a" * 511)
-        with pytest.raises(ValidationError, match="511 bytes"):
+        with pytest.raises(ValidationError, match="510 bytes"):
+            _validate_startup_command_payload("a" * 511)
+        with pytest.raises(ValidationError, match="510 bytes"):
             _validate_startup_command_payload("a" * 512)
 
     def test_504_byte_payload_with_expanding_chars_rejected_by_encoded_gate(self):
@@ -3458,6 +3502,8 @@ class TestFlashvarsChannel:
             assert data["data"]["channel"] == 207
             assert data["data"]["flashvars_slot"] == 7
             assert data["data"]["value"] == 42
+            assert "reported-value-only" in data["data"]["durability"]
+            assert "after a verified restart" in data["data"]["durability"]
             url = mock_session.get_json.call_args[0][0]
             assert url == "/cm?cmnd=GetChannel%20207"
             limits = data["data"]["flashvars_limits"]
@@ -3491,9 +3537,9 @@ class TestFlashvarsChannel:
         ):
             mock_session = MagicMock()
             mock_session_cls.return_value = mock_session
-            mock_session.get_json.side_effect = [7, 42]  # pre-read 7, write reply 42
+            mock_session.get_json.side_effect = [7, 1]  # pre-read 7, write reply 1
 
-            result = _set_flashvars_channel("192.168.1.101", 207, 42, expected_current_value=7)
+            result = _set_flashvars_channel("192.168.1.101", 207, 1, expected_current_value=7)
             data = json.loads(result)
 
             assert data["success"] is True
@@ -3501,7 +3547,7 @@ class TestFlashvarsChannel:
             assert receipt["outcome"] == "APPLIED_VERIFIED"
             assert receipt["verified"] is True
             assert receipt["before"] == 7
-            assert receipt["after"] == 42
+            assert receipt["after"] == 1
             write_kwargs = mock_session.get_json.call_args_list[1].kwargs
             assert write_kwargs.get("allow_redirects") is False
 
@@ -3515,7 +3561,7 @@ class TestFlashvarsChannel:
             mock_session_cls.return_value = mock_session
             mock_session.get_json.side_effect = [9]  # pre-read 9
 
-            result = _set_flashvars_channel("192.168.1.101", 207, 42, expected_current_value=7)
+            result = _set_flashvars_channel("192.168.1.101", 207, 1, expected_current_value=7)
             data = json.loads(result)
             assert data["success"] is False
             assert data["error"]["code"] == "EXPECTED_VALUE_MISMATCH"
@@ -3529,9 +3575,9 @@ class TestFlashvarsChannel:
         ):
             mock_session = MagicMock()
             mock_session_cls.return_value = mock_session
-            mock_session.get_json.side_effect = [42]  # pre-read 42 == payload
+            mock_session.get_json.side_effect = [1]  # pre-read 1 == payload
 
-            result = _set_flashvars_channel("192.168.1.101", 207, 42, expected_current_value=42)
+            result = _set_flashvars_channel("192.168.1.101", 207, 1, expected_current_value=1)
             data = json.loads(result)
             assert data["success"] is True
             assert data["data"]["outcome"] == "NO_CHANGE_VERIFIED"
@@ -3547,7 +3593,7 @@ class TestFlashvarsChannel:
             mock_session_cls.return_value = mock_session
             mock_session.get_json.side_effect = [7, DeviceConnectionError("Connection timed out")]
 
-            result = _set_flashvars_channel("192.168.1.101", 207, 42, expected_current_value=7)
+            result = _set_flashvars_channel("192.168.1.101", 207, 1, expected_current_value=7)
             data = json.loads(result)
             assert data["success"] is False
             assert data["error"]["outcome"] == "MUTATION_OUTCOME_UNKNOWN"
@@ -3561,13 +3607,13 @@ class TestFlashvarsChannel:
         ):
             mock_session = MagicMock()
             mock_session_cls.return_value = mock_session
-            mock_session.get_json.side_effect = [42, 7]  # pre-read 42, write reply 7
+            mock_session.get_json.side_effect = [1, 0]  # pre-read 1, write reply 0
 
-            result = _set_flashvars_channel("192.168.1.101", 207, 7, expected_current_value=42)
+            result = _set_flashvars_channel("192.168.1.101", 207, 0, expected_current_value=1)
             data = json.loads(result)
             assert data["success"] is True
             assert data["data"]["outcome"] == "APPLIED_VERIFIED"
-            assert data["data"]["after"] == 7
+            assert data["data"]["after"] == 0
 
 
 class TestPilotRestart:
@@ -3659,7 +3705,8 @@ class TestPilotIdentityBinding:
                     "mac": mac,
                     "firmware_build": firmware_build,
                     "operation": "iot_set_startup_command",
-                    "max_operations": 5,
+                    "expected_before_sha256": "a" * 64,
+                    "max_operations": 1,
                     "issued_at": datetime.now(UTC).isoformat(),
                     "expires_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
                 }

@@ -74,20 +74,23 @@ DEFAULT_HA_DISCOVERY_PREFIX = "homeassistant"
 #   startup-command handler decodes "data" via http_getArg -> http_copyCarg,
 #   silently truncating anything longer at 511 characters.
 # - Command tokenizer: cmnds/cmd_tokenizer.c:10 (#define MAX_CMD_LEN 512)
-#   with strcpy_safe into g_buffer (cmnds/cmd_tokenizer.c:311) -> 511
-#   characters usable.
+#   with strcpy_safe into g_buffer (cmnds/cmd_tokenizer.c:311) -> a 511
+#   character strcpy_safe ceiling; the operator-approved EFFECTIVE tokenizer
+#   boundary for startup execution is 510 characters (one character of
+#   safety margin below the strcpy_safe ceiling at boot-time tokenization).
 # - Backlog item buffer: cmnds/cmd_tasmota.c:106 (char copy[128]); bytes past
 #   the 127th are dropped (cmd_tasmota.c:122).
 # - Config storage: new_pins.h:1232 (char initCommandLine[1568] on all
 #   platforms except W600/W800, which use new_pins.h:1228 char[512]); via
 #   strcpy_safe_checkForChanges -> 1567 characters usable.
 OPENBK_STARTUP_HTTP_FORM_MAX_BYTES = 511
-OPENBK_STARTUP_TOKENIZER_MAX_BYTES = 511
+OPENBK_STARTUP_TOKENIZER_MAX_BYTES = 510
 OPENBK_STARTUP_BACKLOG_ITEM_MAX_BYTES = 127
 OPENBK_STARTUP_CONFIG_STORAGE_MAX_BYTES = 1567
 # The smallest firmware buffer a startup command must fit end-to-end is the
-# 511-character HTTP form / tokenizer boundary; storage is larger.
-OPENBK_STARTUP_COMMAND_MAX_BYTES = OPENBK_STARTUP_HTTP_FORM_MAX_BYTES
+# operator-approved 510-character tokenizer boundary; the 511-character HTTP
+# form and the 1567-character storage are larger.
+OPENBK_STARTUP_COMMAND_MAX_BYTES = OPENBK_STARTUP_TOKENIZER_MAX_BYTES
 
 # The device TCP server receives the whole request (request line + headers)
 # into one fixed buffer: httpserver/http_tcp_server.c:11
@@ -124,6 +127,16 @@ OPENBK_STARTUP_ENCODED_REQUEST_MAX_BYTES = (
 OPENBK_FLASHVARS_CHANNEL_FIRST = 200
 OPENBK_FLASHVARS_CHANNEL_LAST_USER = 207
 OPENBK_FLASHVARS_MAX_RETAIN_CHANNELS = 12
+# The pilot FlashVars write is bound to exactly CH207 (slot 7) and its
+# payload values are restricted to 0/1 (binary persistence markers).
+OPENBK_PILOT_FLASHVARS_CHANNEL = 207
+OPENBK_PILOT_FLASHVARS_VALUE_MIN = 0
+OPENBK_PILOT_FLASHVARS_VALUE_MAX = 1
+# FlashVars savedValues are C ints in the firmware (hal_flashVars_bk7231.c
+# savedValues[index]); the general read/write surface accepts the signed
+# 16-bit range as the safe envelope for channel data.
+OPENBK_FLASHVARS_VALUE_MIN = -32768
+OPENBK_FLASHVARS_VALUE_MAX = 32767
 
 # =============================================================================
 # TOOL INVOCATION COUNTERS
@@ -885,8 +898,11 @@ TOOL_MANIFESTS: dict[str, dict[str, Any]] = {
         "name": "iot_get_flashvars_channel",
         "description": (
             "Read one OpenBK FlashVars retained channel (CH200..CH207; "
-            "CH207 = FlashVars slot 7) with the persisted flash value, "
-            "slot mapping, and firmware persistence evidence"
+            "CH207 = FlashVars slot 7) with the firmware's currently "
+            "reported value, slot mapping, and firmware persistence "
+            "evidence; this is the reported/cached value, not durable "
+            "proof — durable persistence is proven only by a read after a "
+            "verified restart"
         ),
         "operation_kind": "read",
         "risk": "low",
@@ -919,11 +935,11 @@ TOOL_MANIFESTS: dict[str, dict[str, Any]] = {
         "id": "iot_set_flashvars_channel",
         "name": "iot_set_flashvars_channel",
         "description": (
-            "Write one OpenBK FlashVars retained channel (CH200..CH207) "
-            "with optimistic concurrency and the firmware's own post-write "
-            "readback in the reply; immediate flash persistence, one "
+            "Pilot write bound to exactly CH207 (FlashVars slot 7) with "
+            "optimistic concurrency and the firmware's own post-write "
+            "readback in the reply; values restricted to 0/1; single "
             "request, no retry, no redirect following, no restart; gated "
-            "by the narrow bound pilot-mutation grant"
+            "by the narrow bound single-operation pilot-mutation grant"
         ),
         "operation_kind": "write",
         "risk": "medium",

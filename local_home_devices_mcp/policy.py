@@ -397,6 +397,7 @@ class OperationGate:
     def _authorize_pilot_grant(self, capability_name: str, arguments: Mapping[str, Any]) -> None:
         from local_home_devices_mcp.pilot_grant import (
             GrantConsumedError,
+            LedgerUnavailableError,
             check_argument_bind,
             check_not_expired,
             check_token,
@@ -427,24 +428,24 @@ class OperationGate:
                 extensions.get("pilot_expected_before_argument") or "expected_current_sha256"
             )
             payload_argument: str | None = None
-            if grant.payload_sha256 is not None:
-                payload_argument_value = extensions.get("pilot_payload_argument")
-                if not payload_argument_value:
-                    raise PolicyError(
-                        "pilot grant binds a payload digest, but this capability carries "
-                        "no payload argument; unsupported grant configuration"
-                    )
+            payload_argument_value = extensions.get("pilot_payload_argument")
+            if payload_argument_value:
                 payload_argument = str(payload_argument_value)
+            elif grant.payload_sha256 is not None:
+                raise PolicyError(
+                    "pilot grant binds a payload digest, but this capability carries "
+                    "no payload argument; unsupported grant configuration"
+                )
             check_argument_bind(
                 grant,
                 dict(arguments),
                 expected_before_argument=expected_argument,
                 payload_argument=payload_argument,
             )
-            consume_operation(grant)
+            consume_operation(grant, self.settings.pilot_grant_ledger_path)
         except GrantConsumedError as exc:
             raise PolicyError(str(exc)) from exc
-        except (ValueError, ToolsValidationError) as exc:
+        except (LedgerUnavailableError, ValueError, ToolsValidationError) as exc:
             raise PolicyError(str(exc)) from exc
 
     @staticmethod

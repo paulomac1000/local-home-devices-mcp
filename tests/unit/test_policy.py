@@ -178,12 +178,14 @@ def test_hostname_in_ip_parameter_is_rejected():
         runtime.authorize("mock_get_state", {"ip_address": "localhost"}, READ)
 
 
-def real_gate(**overrides) -> OperationGate:
+def real_gate(tmp_path, **overrides) -> OperationGate:
     from tools.constants import TOOL_MANIFESTS
 
     base = Settings.for_mock()
     fields = {field: getattr(base, field) for field in base.__dataclass_fields__}
     fields.update(overrides)
+    if not fields.get("pilot_grant_ledger_path"):
+        fields["pilot_grant_ledger_path"] = tmp_path / "pilot-ledger.json"
     settings = Settings(**fields)
     return OperationGate(settings, TOOL_MANIFESTS, target_resolver=None)
 
@@ -195,6 +197,7 @@ class TestPilotMutationAuthorization:
     """Typed bound pilot grants (MCP-04): identity, operation, state, budget."""
 
     GRANT_TOKEN = "p" * 32
+    tmp_path: object = None
 
     @staticmethod
     def _grant_json(**overrides) -> str:
@@ -206,7 +209,8 @@ class TestPilotMutationAuthorization:
             "mac": "aa:bb:cc:dd:ee:ff",
             "firmware_build": "1.17.482",
             "operation": "iot_set_startup_command",
-            "max_operations": 3,
+            "expected_before_sha256": "a" * 64,
+            "max_operations": 1,
             "issued_at": "2026-01-01T00:00:00+00:00",
             "expires_at": "2099-01-01T00:00:00+00:00",
         }
@@ -221,7 +225,7 @@ class TestPilotMutationAuthorization:
         yield
         set_active_grant(None)
 
-    def _activate_grant(self, **overrides):
+    def _activate_grant(self, tmp_path, **overrides):
         import json
 
         from local_home_devices_mcp.pilot_grant import parse_grant, set_active_grant
@@ -232,17 +236,19 @@ class TestPilotMutationAuthorization:
             "mac": "aa:bb:cc:dd:ee:ff",
             "firmware_build": "1.17.482",
             "operation": "iot_set_startup_command",
-            "max_operations": 3,
+            "expected_before_sha256": "a" * 64,
+            "max_operations": 1,
             "issued_at": datetime.now(UTC).isoformat(),
             "expires_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
         }
         base.update(overrides)
         grant = parse_grant(json.dumps(base), "test")
         set_active_grant(grant)
+        self.tmp_path = tmp_path
         return grant
 
-    def test_pilot_write_rejected_when_pilot_disabled(self):
-        runtime = real_gate(write_enabled=True, pilot_mutations_enabled=False)
+    def test_pilot_write_rejected_when_pilot_disabled(self, tmp_path):
+        runtime = real_gate(tmp_path, write_enabled=True, pilot_mutations_enabled=False)
         with pytest.raises(PolicyError, match="pilot mutation is disabled"):
             runtime.authorize(
                 "iot_set_startup_command",
@@ -250,8 +256,8 @@ class TestPilotMutationAuthorization:
                 PILOT_WRITER,
             )
 
-    def test_pilot_write_requires_grant_when_enabled(self):
-        runtime = real_gate(pilot_mutations_enabled=True)
+    def test_pilot_write_requires_grant_when_enabled(self, tmp_path):
+        runtime = real_gate(tmp_path, pilot_mutations_enabled=True)
         with pytest.raises(PolicyError, match="no operator grant is configured"):
             runtime.authorize(
                 "iot_set_startup_command",
@@ -259,9 +265,11 @@ class TestPilotMutationAuthorization:
                 PILOT_WRITER,
             )
 
-    def test_pilot_write_refuses_wrong_token(self):
-        self._activate_grant()
-        runtime = real_gate(pilot_mutations_enabled=True)
+    def test_pilot_write_refuses_wrong_token(self, tmp_path):
+        self._activate_grant(
+            tmp_path,
+        )
+        runtime = real_gate(tmp_path, pilot_mutations_enabled=True)
         with pytest.raises(PolicyError, match="token does not match"):
             runtime.authorize(
                 "iot_set_startup_command",
@@ -273,49 +281,71 @@ class TestPilotMutationAuthorization:
                 PILOT_WRITER,
             )
 
-    def test_pilot_write_authorized_with_matching_grant(self):
-        self._activate_grant()
-        runtime = real_gate(pilot_mutations_enabled=True)
+    def test_pilot_write_authorized_with_matching_grant(self, tmp_path):
+        payload_sha = hashlib.sha256(b"new command").hexdigest()
+        self._activate_grant(tmp_path, payload_sha256=payload_sha)
+        runtime = real_gate(tmp_path, pilot_mutations_enabled=True)
         runtime.authorize(
             "iot_set_startup_command",
             {
                 "identifier": "dev_x",
                 "expected_current_sha256": "a" * 64,
+                "command": "new command",
                 "pilot_grant_token": self.GRANT_TOKEN,
             },
             PILOT_WRITER,
         )
 
-    def test_pilot_write_does_not_require_global_write_enabled(self):
-        self._activate_grant()
-        runtime = real_gate(write_enabled=False, pilot_mutations_enabled=True)
+    def test_payload_capable_grant_without_payload_bind_refused_before_budget(self, tmp_path):
+        """MCP-04 hardening: applicable payload SHA must be bound and match."""
+        self._activate_grant(tmp_path)
+        runtime = real_gate(tmp_path, pilot_mutations_enabled=True)
+        with pytest.raises(PolicyError, match="must bind payload_sha256"):
+            runtime.authorize(
+                "iot_set_startup_command",
+                {
+                    "identifier": "dev_x",
+                    "expected_current_sha256": "a" * 64,
+                    "command": "new command",
+                    "pilot_grant_token": self.GRANT_TOKEN,
+                },
+                PILOT_WRITER,
+            )
+
+    def test_pilot_write_does_not_require_global_write_enabled(self, tmp_path):
+        payload_sha = hashlib.sha256(b"new command").hexdigest()
+        self._activate_grant(tmp_path, payload_sha256=payload_sha)
+        runtime = real_gate(tmp_path, write_enabled=False, pilot_mutations_enabled=True)
         runtime.authorize(
             "iot_set_startup_command",
             {
                 "identifier": "dev_x",
                 "expected_current_sha256": "a" * 64,
+                "command": "new command",
                 "pilot_grant_token": self.GRANT_TOKEN,
             },
             PILOT_WRITER,
         )
 
-    def test_pilot_write_requires_pilot_scope(self):
-        self._activate_grant()
-        runtime = real_gate(pilot_mutations_enabled=True)
+    def test_pilot_write_requires_pilot_scope(self, tmp_path):
+        payload_sha = hashlib.sha256(b"new command").hexdigest()
+        self._activate_grant(tmp_path, payload_sha256=payload_sha)
+        runtime = real_gate(tmp_path, pilot_mutations_enabled=True)
         with pytest.raises(PolicyError, match="devices:pilot-startup-command:write"):
             runtime.authorize(
                 "iot_set_startup_command",
                 {
                     "identifier": "dev_x",
                     "expected_current_sha256": "a" * 64,
+                    "command": "new command",
                     "pilot_grant_token": self.GRANT_TOKEN,
                 },
                 GENERIC_WRITER,
             )
 
-    def test_pilot_write_refuses_operation_mismatch(self):
-        self._activate_grant(operation="iot_set_flashvars_channel")
-        runtime = real_gate(pilot_mutations_enabled=True)
+    def test_pilot_write_refuses_operation_mismatch(self, tmp_path):
+        self._activate_grant(tmp_path, operation="iot_set_flashvars_channel")
+        runtime = real_gate(tmp_path, pilot_mutations_enabled=True)
         with pytest.raises(PolicyError, match="binds operation"):
             runtime.authorize(
                 "iot_set_startup_command",
@@ -327,9 +357,9 @@ class TestPilotMutationAuthorization:
                 PILOT_WRITER,
             )
 
-    def test_pilot_write_refuses_expected_before_mismatch(self):
-        self._activate_grant(expected_before_sha256="b" * 64)
-        runtime = real_gate(pilot_mutations_enabled=True)
+    def test_pilot_write_refuses_expected_before_mismatch(self, tmp_path):
+        self._activate_grant(tmp_path, expected_before_sha256="b" * 64)
+        runtime = real_gate(tmp_path, pilot_mutations_enabled=True)
         with pytest.raises(PolicyError, match="expected-before bind"):
             runtime.authorize(
                 "iot_set_startup_command",
@@ -341,10 +371,10 @@ class TestPilotMutationAuthorization:
                 PILOT_WRITER,
             )
 
-    def test_pilot_write_refuses_payload_mismatch(self):
+    def test_pilot_write_refuses_payload_mismatch(self, tmp_path):
         payload_sha = hashlib.sha256(b"new command").hexdigest()
-        self._activate_grant(payload_sha256=payload_sha)
-        runtime = real_gate(pilot_mutations_enabled=True)
+        self._activate_grant(tmp_path, payload_sha256=payload_sha)
+        runtime = real_gate(tmp_path, pilot_mutations_enabled=True)
         with pytest.raises(PolicyError, match="payload bind"):
             runtime.authorize(
                 "iot_set_startup_command",
@@ -357,10 +387,11 @@ class TestPilotMutationAuthorization:
                 PILOT_WRITER,
             )
 
-    def test_pilot_write_accepts_matching_payload_bind(self):
+    def test_pilot_write_accepts_matching_payload_bind(self, tmp_path):
         payload_sha = hashlib.sha256(b"new command").hexdigest()
-        self._activate_grant(payload_sha256=payload_sha)
-        runtime = real_gate(pilot_mutations_enabled=True)
+        self._activate_grant(tmp_path, payload_sha256=payload_sha)
+
+        runtime = real_gate(tmp_path, pilot_mutations_enabled=True)
         runtime.authorize(
             "iot_set_startup_command",
             {
@@ -372,34 +403,62 @@ class TestPilotMutationAuthorization:
             PILOT_WRITER,
         )
 
-    def test_pilot_grant_operation_budget_exhausted(self):
-        self._activate_grant(max_operations=1)
-        runtime = real_gate(pilot_mutations_enabled=True)
+    def test_pilot_grant_single_operation_then_exhausted(self, tmp_path):
+        """One grant = one operation; the consumed state is durable in the ledger."""
+        import json
+
+        from local_home_devices_mcp.pilot_grant import get_active_grant
+
+        payload_sha = hashlib.sha256(b"new command").hexdigest()
+        fixed_binds = {
+            "payload_sha256": payload_sha,
+            "issued_at": "2026-01-01T00:00:00+00:00",
+            "expires_at": "2099-01-01T00:00:00+00:00",
+        }
+        grant = self._activate_grant(tmp_path, **fixed_binds)
+        runtime = real_gate(tmp_path, pilot_mutations_enabled=True)
         arguments = {
             "identifier": "dev_x",
             "expected_current_sha256": "a" * 64,
+            "command": "new command",
             "pilot_grant_token": self.GRANT_TOKEN,
         }
         runtime.authorize("iot_set_startup_command", dict(arguments), PILOT_WRITER)
-        with pytest.raises(PolicyError, match="budget exhausted"):
+        with pytest.raises(PolicyError, match="already consumed"):
             runtime.authorize("iot_set_startup_command", dict(arguments), PILOT_WRITER)
 
-    def test_pilot_target_refuses_stale_identity(self):
+        ledger_path = tmp_path / "pilot-ledger.json"
+        ledger = json.loads(ledger_path.read_text())
+        assert ledger["grants"][grant.fingerprint]["consumed"] == 1
+        assert grant.token not in ledger_path.read_text()
+
+        # Restart simulation: drop all in-memory state, rebuild the gate from
+        # fresh settings — the ledger still refuses the consumed grant.
+        from local_home_devices_mcp.pilot_grant import set_active_grant
+
+        set_active_grant(None)
+        self._activate_grant(tmp_path, **fixed_binds)
+        restarted = real_gate(tmp_path, pilot_mutations_enabled=True)
+        with pytest.raises(PolicyError, match="already consumed"):
+            restarted.authorize("iot_set_startup_command", dict(arguments), PILOT_WRITER)
+        assert get_active_grant() is not None
+
+    def test_pilot_target_refuses_stale_identity(self, tmp_path):
         from local_home_devices_mcp.targeting import BoundTarget
 
-        self._activate_grant(target_id="dev_pilot")
-        runtime = real_gate(pilot_mutations_enabled=True)
+        self._activate_grant(tmp_path, target_id="dev_pilot")
+        runtime = real_gate(tmp_path, pilot_mutations_enabled=True)
         target = BoundTarget(
             target_id="dev_other", address="192.0.2.50", display_name="other", fingerprint="f" * 64
         )
         with pytest.raises(PolicyError, match="different target identity"):
             runtime._authorize_pilot_target("iot_set_startup_command", target)
 
-    def test_pilot_target_accepts_bound_identity(self):
+    def test_pilot_target_accepts_bound_identity(self, tmp_path):
         from local_home_devices_mcp.targeting import BoundTarget
 
-        self._activate_grant(target_id="dev_pilot")
-        runtime = real_gate(pilot_mutations_enabled=True)
+        self._activate_grant(tmp_path, target_id="dev_pilot")
+        runtime = real_gate(tmp_path, pilot_mutations_enabled=True)
         target = BoundTarget(
             target_id="dev_pilot",
             address="192.0.2.50",
@@ -408,20 +467,24 @@ class TestPilotMutationAuthorization:
         )
         runtime._authorize_pilot_target("iot_set_startup_command", target)
 
-    def test_pilot_target_allowlist_rejects_unlisted_target(self):
+    def test_pilot_target_allowlist_rejects_unlisted_target(self, tmp_path):
         from local_home_devices_mcp.targeting import BoundTarget
 
-        runtime = real_gate(pilot_mutations_enabled=True, pilot_mutation_targets=("dev_allowed",))
+        runtime = real_gate(
+            tmp_path, pilot_mutations_enabled=True, pilot_mutation_targets=("dev_allowed",)
+        )
         target = BoundTarget(
             target_id="dev_other", address="192.0.2.50", display_name="other", fingerprint="f" * 64
         )
         with pytest.raises(PolicyError, match="restricted to explicit targets"):
             runtime._authorize_pilot_target("iot_set_startup_command", target)
 
-    def test_pilot_target_allowlist_permits_listed_target(self):
+    def test_pilot_target_allowlist_permits_listed_target(self, tmp_path):
         from local_home_devices_mcp.targeting import BoundTarget
 
-        runtime = real_gate(pilot_mutations_enabled=True, pilot_mutation_targets=("dev_allowed",))
+        runtime = real_gate(
+            tmp_path, pilot_mutations_enabled=True, pilot_mutation_targets=("dev_allowed",)
+        )
         target = BoundTarget(
             target_id="dev_allowed",
             address="192.0.2.50",
@@ -430,7 +493,7 @@ class TestPilotMutationAuthorization:
         )
         runtime._authorize_pilot_target("iot_set_startup_command", target)
 
-    def test_non_pilot_write_still_requires_global_flag(self):
+    def test_non_pilot_write_still_requires_global_flag(self, tmp_path):
         runtime = gate(write_enabled=False)
         with pytest.raises(PolicyError, match="write operations are disabled"):
             runtime.authorize(
@@ -439,12 +502,12 @@ class TestPilotMutationAuthorization:
                 POWER_WRITER,
             )
 
-    def test_pilot_read_tool_is_active_and_readable_without_pilot_mode(self):
+    def test_pilot_read_tool_is_active_and_readable_without_pilot_mode(self, tmp_path):
         from local_home_devices_mcp.manifests import is_runtime_active
         from tools.constants import TOOL_MANIFESTS
 
         assert is_runtime_active(TOOL_MANIFESTS["iot_get_startup_config"])
-        runtime = real_gate(pilot_mutations_enabled=False, write_enabled=False)
+        runtime = real_gate(tmp_path, pilot_mutations_enabled=False, write_enabled=False)
         runtime.authorize("iot_get_startup_config", {"identifier": "dev_x"}, READ)
 
 
@@ -483,7 +546,8 @@ class TestPilotPayloadBindingPerCapability:
             "mac": "aa:bb:cc:dd:ee:ff",
             "firmware_build": "1.17.482",
             "operation": operation,
-            "max_operations": 2,
+            "expected_before_sha256": "a" * 64,
+            "max_operations": 1,
             "issued_at": datetime.now(UTC).isoformat(),
             "expires_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
         }
@@ -495,21 +559,23 @@ class TestPilotPayloadBindingPerCapability:
         return grant
 
     @staticmethod
-    def _real_gate(**overrides) -> OperationGate:
+    def _real_gate(tmp_path, **overrides) -> OperationGate:
         from tools.constants import TOOL_MANIFESTS
 
         base = Settings.for_mock()
         fields = {field: getattr(base, field) for field in base.__dataclass_fields__}
         fields.update(overrides)
+        if not fields.get("pilot_grant_ledger_path"):
+            fields["pilot_grant_ledger_path"] = tmp_path / "pilot-ledger.json"
         return OperationGate(Settings(**fields), TOOL_MANIFESTS, target_resolver=None)
 
     PILOT = Principal("pilot", frozenset({"devices:admin"}), "test")
     TOKEN = "t" * 32
 
-    def test_startup_command_payload_bind_accepted(self):
+    def test_startup_command_payload_bind_accepted(self, tmp_path):
         payload_sha = hashlib.sha256(b"new command").hexdigest()
         self._activate("iot_set_startup_command", payload_sha256=payload_sha)
-        runtime = self._real_gate(pilot_mutations_enabled=True)
+        runtime = self._real_gate(tmp_path, pilot_mutations_enabled=True)
         runtime.authorize(
             "iot_set_startup_command",
             {
@@ -521,10 +587,10 @@ class TestPilotPayloadBindingPerCapability:
             self.PILOT,
         )
 
-    def test_startup_command_payload_bind_mismatch_refused_without_budget(self):
+    def test_startup_command_payload_bind_mismatch_refused_without_budget(self, tmp_path):
         payload_sha = hashlib.sha256(b"new command").hexdigest()
         self._activate("iot_set_startup_command", payload_sha256=payload_sha, max_operations=1)
-        runtime = self._real_gate(pilot_mutations_enabled=True)
+        runtime = self._real_gate(tmp_path, pilot_mutations_enabled=True)
         arguments = {
             "identifier": "dev_x",
             "expected_current_sha256": "a" * 64,
@@ -542,49 +608,55 @@ class TestPilotPayloadBindingPerCapability:
         )
         assert get_active_grant() is not None
 
-    def test_flashvars_value_payload_bind_accepted(self):
+    def test_flashvars_value_payload_bind_accepted(self, tmp_path):
         from hashlib import sha256 as _sha
 
-        value_sha = _sha(b"42").hexdigest()
-        self._activate("iot_set_flashvars_channel", payload_sha256=value_sha)
-        runtime = self._real_gate(pilot_mutations_enabled=True)
+        self._activate(
+            "iot_set_flashvars_channel",
+            payload_sha256=_sha(b"1").hexdigest(),
+            expected_before_sha256=_sha(b"7").hexdigest(),
+        )
+        runtime = self._real_gate(tmp_path, pilot_mutations_enabled=True)
         runtime.authorize(
             "iot_set_flashvars_channel",
             {
                 "identifier": "dev_x",
                 "channel": 207,
-                "value": 42,
+                "value": 1,
                 "expected_current_value": 7,
                 "pilot_grant_token": self.TOKEN,
             },
             self.PILOT,
         )
 
-    def test_flashvars_value_payload_bind_mismatch_refused(self):
+    def test_flashvars_value_payload_bind_mismatch_refused(self, tmp_path):
         from hashlib import sha256 as _sha
 
-        value_sha = _sha(b"42").hexdigest()
-        self._activate("iot_set_flashvars_channel", payload_sha256=value_sha)
-        runtime = self._real_gate(pilot_mutations_enabled=True)
+        self._activate(
+            "iot_set_flashvars_channel",
+            payload_sha256=_sha(b"1").hexdigest(),
+            expected_before_sha256=_sha(b"7").hexdigest(),
+        )
+        runtime = self._real_gate(tmp_path, pilot_mutations_enabled=True)
         with pytest.raises(PolicyError, match="payload bind"):
             runtime.authorize(
                 "iot_set_flashvars_channel",
                 {
                     "identifier": "dev_x",
                     "channel": 207,
-                    "value": 43,
+                    "value": 0,
                     "expected_current_value": 7,
                     "pilot_grant_token": self.TOKEN,
                 },
                 self.PILOT,
             )
 
-    def test_restart_grant_with_payload_bind_is_unsupported(self):
+    def test_restart_grant_with_payload_bind_is_unsupported(self, tmp_path):
         self._activate(
             "iot_pilot_restart",
             payload_sha256=hashlib.sha256(b"whatever").hexdigest(),
         )
-        runtime = self._real_gate(pilot_mutations_enabled=True)
+        runtime = self._real_gate(tmp_path, pilot_mutations_enabled=True)
         with pytest.raises(PolicyError, match="no payload argument"):
             runtime.authorize(
                 "iot_pilot_restart",
@@ -596,9 +668,9 @@ class TestPilotPayloadBindingPerCapability:
                 self.PILOT,
             )
 
-    def test_restart_grant_without_payload_bind_accepted(self):
+    def test_restart_grant_without_payload_bind_accepted(self, tmp_path):
         self._activate("iot_pilot_restart")
-        runtime = self._real_gate(pilot_mutations_enabled=True)
+        runtime = self._real_gate(tmp_path, pilot_mutations_enabled=True)
         runtime.authorize(
             "iot_pilot_restart",
             {
@@ -609,9 +681,11 @@ class TestPilotPayloadBindingPerCapability:
             self.PILOT,
         )
 
-    def test_wrong_token_consumes_no_budget(self):
-        self._activate("iot_set_startup_command", max_operations=1)
-        runtime = self._real_gate(pilot_mutations_enabled=True)
+    def test_wrong_token_consumes_no_budget(self, tmp_path):
+        self._activate(
+            "iot_set_startup_command", payload_sha256=hashlib.sha256(b"new command").hexdigest()
+        )
+        runtime = self._real_gate(tmp_path, pilot_mutations_enabled=True)
         arguments = {
             "identifier": "dev_x",
             "expected_current_sha256": "a" * 64,
@@ -621,6 +695,6 @@ class TestPilotPayloadBindingPerCapability:
             runtime.authorize("iot_set_startup_command", arguments, self.PILOT)
         runtime.authorize(
             "iot_set_startup_command",
-            {**arguments, "pilot_grant_token": self.TOKEN},
+            {**arguments, "command": "new command", "pilot_grant_token": self.TOKEN},
             self.PILOT,
         )
