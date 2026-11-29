@@ -25,6 +25,7 @@ from tools.constants import (
     check_write_enabled,
     increment_tool_count,
     inject_tool_risk_prefix,
+    sanitize_response_data,
     start_tool_context,
 )
 from tools.http_session import DeviceConnectionError, _build_url, _DeviceHttpSession
@@ -946,7 +947,16 @@ def _set_startup_command(
         }
         if success:
             return _success_response(payload)
-        return json.dumps({"success": False, "error": {"code": outcome, **payload}}, default=str)
+        # Receipt-shaped failure: same intentional exception as the startup
+        # write above — structured receipt fields inside the sanitized error
+        # object instead of the _meta envelope.
+        return json.dumps(
+            {
+                "success": False,
+                "error": sanitize_response_data({"code": outcome, **payload}),
+            },
+            default=str,
+        )
 
     if current == command:
         return _receipt(
@@ -1401,7 +1411,16 @@ def _set_flashvars_channel(
         }
         if success:
             return _success_response(payload)
-        return json.dumps({"success": False, "error": {"code": outcome, **payload}}, default=str)
+        # Receipt-shaped failure: same intentional exception as the startup
+        # write above — structured receipt fields inside the sanitized error
+        # object instead of the _meta envelope.
+        return json.dumps(
+            {
+                "success": False,
+                "error": sanitize_response_data({"code": outcome, **payload}),
+            },
+            default=str,
+        )
 
     if current == value:
         return _receipt(
@@ -1573,23 +1592,27 @@ def _pilot_restart(
     try:
         ack = session.get_json(restart_url, allow_redirects=False)
     except DeviceConnectionError as exc:
+        # Receipt-shaped failure with the shared sanitizer applied (see the
+        # startup-write receipt note for the envelope exception rationale).
         return json.dumps(
             {
                 "success": False,
-                "error": {
-                    "code": "RESTART_ACK_UNKNOWN",
-                    "outcome": "MUTATION_OUTCOME_UNKNOWN",
-                    "device_type": dev_type,
-                    "ip": ip_address,
-                    "identity": identity or None,
-                    "write_performed": True,
-                    "verified": False,
-                    "verification_note": (
-                        f"Restart request failed before an acknowledgement: {exc}. "
-                        "The device may or may not reboot."
-                    ),
-                    "timestamp": timestamp,
-                },
+                "error": sanitize_response_data(
+                    {
+                        "code": "RESTART_ACK_UNKNOWN",
+                        "outcome": "MUTATION_OUTCOME_UNKNOWN",
+                        "device_type": dev_type,
+                        "ip": ip_address,
+                        "identity": identity or None,
+                        "write_performed": True,
+                        "verified": False,
+                        "verification_note": (
+                            f"Restart request failed before an acknowledgement: {exc}. "
+                            "The device may or may not reboot."
+                        ),
+                        "timestamp": timestamp,
+                    }
+                ),
             },
             default=str,
         )

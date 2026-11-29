@@ -627,12 +627,14 @@ class TestBuildUrlTasmotaV2:
             _build_url("tasmota", "configure_mqtt")
 
     def test_set_startup_command(self):
-        """tasmota set_startup_command returns Rule1 with System#Boot trigger."""
-        url, dt = _build_url("tasmota", "set_startup_command", command="Power1 ON")
-        assert "Rule1" in url
-        assert "System%23Boot" in url  # # is URL-encoded
-        assert "Power1%20ON" in url
-        assert dt == "tasmota"
+        """tasmota set_startup_command is refused: only OpenBK writes are reachable.
+
+        The verified-write tool refuses non-OpenBK devices before URL
+        construction, so the legacy Rule1 URL path was removed; the URL
+        builder must not hand out a write endpoint for Tasmota.
+        """
+        with pytest.raises(DeviceConnectionError, match="UNSUPPORTED_TYPE"):
+            _build_url("tasmota", "set_startup_command", command="Power1 ON")
 
     def test_set_friendly_name(self):
         """tasmota set_friendly_name returns FriendlyName1 URL."""
@@ -681,3 +683,34 @@ class TestRedirectRefusal:
         session = _DeviceHttpSession("http://192.168.1.100")
         with pytest.raises(DeviceConnectionError, match="REDIRECT_REFUSED"):
             session.get_form("/startup_command?startup_cmd=1&data=x", allow_redirects=False)
+
+
+class TestConnectionErrorMessageSanitization:
+    """Connection/request errors redact URL credentials before surfacing."""
+
+    @patch("tools.http_session.requests.Session")
+    def test_connection_error_embeds_sanitized_url(self, mock_session_cls):
+        mock_session = MagicMock()
+        mock_session_cls.return_value = mock_session
+        mock_session.get.side_effect = requests.exceptions.ConnectionError(
+            "HTTPSConnectionPool(host='10.0.0.5'): url= http://user:hunter2@10.0.0.5/cm"
+        )
+
+        session = _DeviceHttpSession("http://10.0.0.5")
+        with pytest.raises(DeviceConnectionError) as exc_info:
+            session.get_json("/cm?cmnd=Status")
+        assert "hunter2" not in str(exc_info.value)
+
+    @patch("tools.http_session.requests.Session")
+    def test_request_error_embeds_sanitized_url(self, mock_session_cls):
+        mock_session = MagicMock()
+        mock_session_cls.return_value = mock_session
+        mock_session.get.side_effect = requests.exceptions.RequestException(
+            "GET http://broker:secretpw@10.0.0.9/cm?token=abcd1234 failed"
+        )
+
+        session = _DeviceHttpSession("http://10.0.0.9")
+        with pytest.raises(DeviceConnectionError) as exc_info:
+            session.get_form("/startup_command")
+        assert "secretpw" not in str(exc_info.value)
+        assert "abcd1234" not in str(exc_info.value)

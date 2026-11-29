@@ -3811,3 +3811,55 @@ class TestPilotIdentityBinding:
             data = json.loads(result)
             assert data["success"] is True
             mock_session.get_json.assert_not_called()
+
+
+class TestFailureReceiptSanitization:
+    """Receipt-shaped failures run through the shared sanitizer (canonical contract)."""
+
+    def test_failure_receipt_redacts_credential_shaped_fields(self):
+        command = "mqtt_host secret.example; backlog password=hunter2secret"
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            mock_session = MagicMock()
+            mock_session_cls.return_value = mock_session
+            mock_session.get_form.side_effect = [
+                _startup_page("old"),
+                DeviceConnectionError("Connection timed out"),
+            ]
+            result = _set_startup_command(
+                "192.168.1.101", command, expected_current_sha256=_sha("old")
+            )
+
+        data = json.loads(result)
+        assert data["success"] is False
+        assert data["error"]["outcome"] == "MUTATION_OUTCOME_UNKNOWN"
+        assert "hunter2secret" not in result
+        assert "secret.example" not in result
+
+    def test_failure_receipts_carry_structured_receipt_fields(self):
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            mock_session = MagicMock()
+            mock_session_cls.return_value = mock_session
+            mock_session.get_form.side_effect = [
+                _startup_page("old"),
+                "OK",
+                _startup_page("other"),
+            ]
+            result = _set_startup_command(
+                "192.168.1.101", "new", expected_current_sha256=_sha("old")
+            )
+
+        data = json.loads(result)
+        error = data["error"]
+        assert error["code"] == "READBACK_MISMATCH"
+        assert error["outcome"] == "READBACK_MISMATCH"
+        assert error["before"]["sha256"] == _sha("old")
+        assert error["after"]["sha256"] == _sha("other")
+        assert error["write_performed"] is True

@@ -20,6 +20,7 @@ from tools.constants import (
     check_write_enabled,
     increment_tool_count,
     inject_tool_risk_prefix,
+    sanitize_url_credentials,
     start_tool_context,
 )
 from tools.validators import ValidationError, validate_required_string
@@ -87,7 +88,7 @@ def _mqtt_publish(topic: str, payload: str, retain: bool = False, timeout_second
 
         return _success_response(
             {
-                "broker": f"{MQTT_BROKER}:{MQTT_PORT}",
+                "broker": sanitize_url_credentials(f"{MQTT_BROKER}:{MQTT_PORT}"),
                 "topic": topic,
                 "payload": payload,
                 "retain": retain,
@@ -95,7 +96,9 @@ def _mqtt_publish(topic: str, payload: str, retain: bool = False, timeout_second
             }
         )
     except Exception as exc:
-        return _error_response_extended(code="INTERNAL_ERROR", message=str(exc))
+        return _error_response_extended(
+            code="INTERNAL_ERROR", message=sanitize_url_credentials(str(exc))
+        )
 
 
 def _mqtt_get_state(topic_prefix: str, timeout_seconds: int = 10) -> str:
@@ -135,7 +138,9 @@ def _mqtt_get_state(topic_prefix: str, timeout_seconds: int = 10) -> str:
         client.loop_start()
         time.sleep(timeout_seconds)
     except Exception as exc:
-        return _error_response_extended(code="INTERNAL_ERROR", message=str(exc))
+        return _error_response_extended(
+            code="INTERNAL_ERROR", message=sanitize_url_credentials(str(exc))
+        )
     finally:
         with contextlib.suppress(Exception):
             client.loop_stop()

@@ -19,6 +19,7 @@ from tools.constants import (
     OPENBK_HTTP_INCOMING_BUFFER_MAX_BYTES,
     OPENBK_HTTP_MIN_REQUEST_OVERHEAD_BYTES,
     OPENBK_STARTUP_ENCODED_REQUEST_MAX_BYTES,
+    sanitize_url_credentials,
 )
 
 __all__ = [
@@ -124,11 +125,13 @@ class _DeviceHttpSession:
         except requests.exceptions.Timeout as exc:
             raise DeviceConnectionError("Connection timed out") from exc
         except requests.exceptions.ConnectionError as exc:
-            raise DeviceConnectionError(f"Connection failed: {exc}") from exc
+            raise DeviceConnectionError(
+                sanitize_url_credentials(f"Connection failed: {exc}")
+            ) from exc
         except requests.exceptions.HTTPError as exc:
             self._raise_http_error(exc)
         except requests.exceptions.RequestException as exc:
-            raise DeviceConnectionError(f"Request error: {exc}") from exc
+            raise DeviceConnectionError(sanitize_url_credentials(f"Request error: {exc}")) from exc
 
     def get_form(
         self,
@@ -171,11 +174,13 @@ class _DeviceHttpSession:
         except requests.exceptions.Timeout as exc:
             raise DeviceConnectionError("Connection timed out") from exc
         except requests.exceptions.ConnectionError as exc:
-            raise DeviceConnectionError(f"Connection failed: {exc}") from exc
+            raise DeviceConnectionError(
+                sanitize_url_credentials(f"Connection failed: {exc}")
+            ) from exc
         except requests.exceptions.HTTPError as exc:
             self._raise_http_error(exc)
         except requests.exceptions.RequestException as exc:
-            raise DeviceConnectionError(f"Request error: {exc}") from exc
+            raise DeviceConnectionError(sanitize_url_credentials(f"Request error: {exc}")) from exc
 
     def get_text(
         self,
@@ -209,9 +214,11 @@ class _DeviceHttpSession:
         except requests.exceptions.Timeout as exc:
             raise DeviceConnectionError("Connection timed out") from exc
         except requests.exceptions.ConnectionError as exc:
-            raise DeviceConnectionError(f"Connection failed: {exc}") from exc
+            raise DeviceConnectionError(
+                sanitize_url_credentials(f"Connection failed: {exc}")
+            ) from exc
         except requests.exceptions.RequestException as exc:
-            raise DeviceConnectionError(f"Request error: {exc}") from exc
+            raise DeviceConnectionError(sanitize_url_credentials(f"Request error: {exc}")) from exc
         return resp.status_code, resp.text
 
 
@@ -277,10 +284,8 @@ def _build_url(device_type: str, endpoint_name: str, **params: Any) -> tuple[str
                     f"the request. Shorten the command."
                 )
             return (url_path, "openbk")
-        if device_type == "tasmota":
-            return _build_tasmota_url(endpoint_name, **params)
         raise DeviceConnectionError(
-            "[UNSUPPORTED_TYPE] set_startup_command is only supported on OpenBK and Tasmota"
+            "[UNSUPPORTED_TYPE] set_startup_command is only supported on OpenBK devices"
         )
 
     # --- OpenBK-only fixed-path endpoints -----------------------------------

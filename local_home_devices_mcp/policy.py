@@ -421,18 +421,25 @@ class OperationGate:
                 raise PolicyError(
                     f"pilot grant binds operation {grant.operation!r}, not {capability_name!r}"
                 )
-            expected_argument = "expected_current_sha256"
             extensions = self.catalog[capability_name].get("extensions")
-            if (
-                isinstance(extensions, Mapping)
-                and extensions.get("pilot_expected_before_argument") is not None
-            ):
-                expected_argument = str(extensions["pilot_expected_before_argument"])
+            extensions = extensions if isinstance(extensions, Mapping) else {}
+            expected_argument = str(
+                extensions.get("pilot_expected_before_argument") or "expected_current_sha256"
+            )
+            payload_argument: str | None = None
+            if grant.payload_sha256 is not None:
+                payload_argument_value = extensions.get("pilot_payload_argument")
+                if not payload_argument_value:
+                    raise PolicyError(
+                        "pilot grant binds a payload digest, but this capability carries "
+                        "no payload argument; unsupported grant configuration"
+                    )
+                payload_argument = str(payload_argument_value)
             check_argument_bind(
                 grant,
                 dict(arguments),
                 expected_before_argument=expected_argument,
-                payload_argument="command",
+                payload_argument=payload_argument,
             )
             consume_operation(grant)
         except GrantConsumedError as exc:

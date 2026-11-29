@@ -1,33 +1,28 @@
 # Changelog
 
-## [Unreleased] — pilot operation-set audit (MCP-01..05)
+## [Unreleased]
+
+Startup-config capability port plus pilot operation-set audit (MCP-01..05).
 
 ### Added
+- **`iot_get_startup_config` (READ, active by default)**: byte-exact OpenBK startup-command read via the `/startup_command` device page; the `/api/info` `startcmd` field is truncated at 255 characters and is deliberately not used. Also reports firmware identification, LittleFS autoexec.bat presence, ping-watchdog settings, and firmware-derived write limits.
 - **`iot_get_flashvars_channel` (READ, active)**: persisted FlashVars value read for CH200..CH207 (CH207 = FlashVars slot 7) via `GET /cm?cmnd=GetChannel <ch>`; bounds follow the firmware's `MAX_RETAIN_CHANNELS 12` with LED-reserved slots 8..11 excluded (new_pins.h:963-965, hal_flashVars.h:8, hal_flashVars_bk7231.c:524,544-547, json_interface.c:985-991).
 - **`iot_set_flashvars_channel` (WRITE, pilot-gated)**: persistence-testing write with pre-read optimistic concurrency (`EXPECTED_VALUE_MISMATCH`), the firmware's own post-write readback carried in the SetChannel reply, single request, no retry, no redirects, no restart; rollback is a second verified write.
 - **`iot_pilot_restart` (WRITE, pilot-gated)**: bounded authorized restart (firmware delayed module reset, default 3 s, cmd_main.c:211-226); refuses on drifted/unreadable startup-command state so an ambiguous write can never authorize a reboot; receipt outcome `ACK_SCHEDULED` (success:false, verified:false); the reboot clears RAM-resident handlers and repeating events (cmd_eventHandlers.c:284, malloc-backed lists).
 - **Typed bound pilot grants (MCP-04)**: `MCP_PILOT_MUTATION_GRANT` JSON binds each mutation to exact target id, device MAC, firmware build, operation, expected-before state, payload digest, expiry and an operation budget; token compared constant-time; stale identity/state/budget refused (`IDENTITY_MISMATCH`, `PolicyError`); explicitly not an atomic CAS. FlashVars binds use the integer expected-before value; startup binds use the SHA-256.
 - **Canonical outcome vocabulary (MCP-03)**: `NO_CHANGE_VERIFIED`, `APPLIED_VERIFIED`, `REFUSED_NO_MUTATION`, `APPLIED_UNVERIFIED`, `MUTATION_OUTCOME_UNKNOWN`, `READBACK_MISMATCH` (+ restart-specific `ACK_SCHEDULED`). `success:true` is only returned for the two verified outcomes; lost-ack writes surface `MUTATION_OUTCOME_UNKNOWN`.
 - **Authorized empty-command clear (MCP-02)**: `iot_set_startup_command(command="", allow_empty_clear=true)` restores the original empty startup command with the full expected-before hash gate, byte-exact readback and receipt (`restored_empty`), keeping rollback usable via the receipt's before-hash.
-- **Encoded-request gate extended to FlashVars writes**; observation-artifact boundary tests pin the exact 504-byte artifact class (payload accepted end-to-end) plus 510/511 accepted and 512 rejected.
-
-### Changed
-- **Firmware boundary constants corrected (MCP-01)**: all copy paths (`strcpy_safe`, `http_copyCarg`) stop at buffer-1 characters, so the effective HTTP-form and tokenizer boundaries are **511 characters** (was 512) and config storage is 1567 (was 1568); each constant now cites the exact upstream source lines.
-- **Redirect refusal (MCP-05)**: `_DeviceHttpSession.get_json/get_form` gained `allow_redirects` (default true); every mutating call passes False and a 3xx answer raises `REDIRECT_REFUSED` instead of silently becoming a repeated or cross-target write.
-- Pilot authorization now requires a configured grant whenever pilot mode is enabled (fail-closed); the earlier coarse `MCP_PILOT_MUTATION_TARGETS` allowlist remains as an additional control.
-
-## [Unreleased] — startup-config capability port
-
-
-### Added
-- **`iot_get_startup_config` (READ, active by default)**: byte-exact OpenBK startup-command read via the `/startup_command` device page; the `/api/info` `startcmd` field is truncated at 255 characters and is deliberately not used. Also reports firmware identification, LittleFS autoexec.bat presence, ping-watchdog settings, and firmware-derived write limits.
-- **Encoded-request-length gate**: the complete encoded HTTP request (`GET /startup_command?startup_cmd=1&data=… HTTP/1.1` plus minimal headers) is checked against the device receive buffer (`INCOMING_BUFFER_SIZE 1024`, http_tcp_server.c:11) before any device I/O; URL-encoding expansion (e.g. 496 spaces → 1603-byte request) is rejected with `ENCODED_REQUEST_TOO_LONG`.
+- **Encoded-request gate extended to FlashVars writes**; observation-artifact boundary tests pin the exact approved 504-byte Bedroom IR observation payload (validated end-to-end, SHA-256 pinned) plus 510/511 accepted and 512 rejected.
 
 ### Changed
 - **`iot_set_startup_command` is now a verified write**: requires the SHA-256 of the currently stored command (optimistic concurrency, `EXPECTED_HASH_MISMATCH` on drift), fails closed without a parseable pre-read, validates firmware limits before I/O (511-character effective HTTP form and tokenizer boundaries, 127-byte backlog items, printable ASCII, no double quotes/control characters), sends exactly once (`max_retries=0`, no automatic retry), verifies by byte-exact read-back (length + SHA-256 + byte comparison), and emits an explicit mutation receipt. The device is never restarted. The previous unverified form write (silent truncation, blind overwrite) is gone.
-- **Authorization model**: the capability is declared as a canonical `schema_version: 1` manifest (the deployed fail-closed catalogue would otherwise force every legacy mutation inactive via `legacy_mutation`). It carries the narrow scope `devices:pilot-startup-command:write` and is gated by a new typed pilot authorization (`MCP_PILOT_MUTATIONS_ENABLED`, optional `MCP_PILOT_MUTATION_TARGETS` target allowlist) instead of the global `ENABLE_WRITE_OPERATIONS` flag. Non-pilot capabilities keep the existing global-flag gating unchanged; everything defaults to read-only.
+- **Authorization model**: the capabilities are declared as canonical `schema_version: 1` manifests (the deployed fail-closed catalogue would otherwise force every legacy mutation inactive via `legacy_mutation`). The write carries the narrow scope `devices:pilot-startup-command:write` and is gated by typed pilot authorization (`MCP_PILOT_MUTATIONS_ENABLED` plus a bound `MCP_PILOT_MUTATION_GRANT`, optional `MCP_PILOT_MUTATION_TARGETS` target allowlist) instead of the global `ENABLE_WRITE_OPERATIONS` flag. Non-pilot capabilities keep the existing global-flag gating unchanged; everything defaults to read-only.
+- **Firmware boundary constants corrected (MCP-01)**: all copy paths (`strcpy_safe`, `http_copyCarg`) stop at buffer-1 characters, so the effective HTTP-form and tokenizer boundaries are **511 characters** (was 512) and config storage is 1567 (was 1568); each constant now cites the exact upstream source lines.
+- **Redirect refusal (MCP-05)**: `_DeviceHttpSession.get_json/get_form` gained `allow_redirects` (default true); every mutating call passes False and a 3xx answer raises `REDIRECT_REFUSED` instead of silently becoming a repeated or cross-target write.
+- **Pilot grant payload binding is per-capability**: the payload digest bind follows each capability's declared payload argument (startup command text, FlashVars integer value); a grant binding a payload for a capability without one is refused without consuming budget.
+- **Pilot authorization now requires a configured grant whenever pilot mode is enabled (fail-closed)**; the earlier coarse `MCP_PILOT_MUTATION_TARGETS` allowlist remains as an additional control.
+- **URL-credential sanitization**: connection/error messages and broker strings run through a shared URL-credential redactor so credential-bearing URLs never reach tool output.
 
-## [1.7.0] — 2026-08-09
 ## [2.0.0] — 2026-08-09
 
 ### Breaking

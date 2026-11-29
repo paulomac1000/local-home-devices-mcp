@@ -220,6 +220,27 @@ def _sanitize_secrets(text: str) -> str:
     return text
 
 
+_URL_CREDENTIAL_RE = re.compile(r"(?P<scheme>[a-zA-Z][a-zA-Z0-9+.-]*://)(?P<userinfo>[^/?#\s]*@)")
+_QUERY_SECRET_RE = re.compile(
+    r"(?P<param>(?:password|passwd|pwd|token|secret|api_key|apikey|access_token|"
+    r"refresh_token|client_secret)=)(?P<value>[^&\s]*)",
+    re.IGNORECASE,
+)
+
+
+def sanitize_url_credentials(text: str) -> str:
+    """Redact userinfo and secret-bearing query parameters from URL text.
+
+    Error and connection messages can embed full URLs (requests exceptions,
+    broker strings, MQTT host configuration). Applying this before the text
+    enters any response keeps credentials out of tool output even when the
+    operator configured a credential-bearing URL.
+    """
+    redacted = _URL_CREDENTIAL_RE.sub(lambda m: f"{m.group('scheme')}***@", text)
+    redacted = _QUERY_SECRET_RE.sub(lambda m: f"{m.group('param')}<REDACTED>", redacted)
+    return redacted
+
+
 def sanitize_response_data(data: Any) -> Any:
     """Recursively redact credentials from a response payload before returning it.
 
@@ -844,6 +865,12 @@ TOOL_MANIFESTS: dict[str, dict[str, Any]] = {
             "availability_reason": "pilot-mutation-authorization-gated",
             "pilot_mutation": True,
             "pilot_expected_before_argument": "expected_current_sha256",
+            "pilot_payload_argument": "command",
+            "reversible_rationale": (
+                "Rollback is a second verified write restoring the previous command "
+                "text; the receipt's before-hash drives the restore and the byte-exact "
+                "read-back verifies it."
+            ),
             "timeout_ms": 15000,
             "target_binding": {
                 "selector": "exact-device-id-or-authorized-address",
@@ -918,6 +945,12 @@ TOOL_MANIFESTS: dict[str, dict[str, Any]] = {
             "availability_reason": "pilot-mutation-authorization-gated",
             "pilot_mutation": True,
             "pilot_expected_before_argument": "expected_current_value",
+            "pilot_payload_argument": "value",
+            "reversible_rationale": (
+                "Rollback is a second verified write restoring the previous FlashVars "
+                "value; the receipt records the pre-read value and the SetChannel reply "
+                "verifies the restored value."
+            ),
             "timeout_ms": 15000,
             "target_binding": {
                 "selector": "exact-device-id-or-authorized-address",
@@ -958,6 +991,11 @@ TOOL_MANIFESTS: dict[str, dict[str, Any]] = {
             "availability_reason": "pilot-mutation-authorization-gated",
             "pilot_mutation": True,
             "pilot_expected_before_argument": "expected_current_sha256",
+            "reversible_rationale": (
+                "The restart is a scheduled module reset returning the device to "
+                "service from persisted configuration; FlashVars and the startup "
+                "command survive the reboot, so the operation destroys no state."
+            ),
             "timeout_ms": 15000,
             "target_binding": {
                 "selector": "exact-device-id-or-authorized-address",

@@ -457,3 +457,42 @@ class TestUtilityFunctions:
         fake_tool.__name__ = "nonexistent_tool"
         wrapped = inject_tool_risk_prefix(fake_tool)
         assert wrapped.__doc__ == "Do something."
+
+
+class TestCanonicalManifestSemanticRules:
+    """Mirror the hosted canonical validator's semantic rules for pilot manifests.
+
+    The authoritative check runs the pinned ai-skills validator
+    (validate_capability_manifest.py) over the exported catalogue in CI; this
+    unit test pins the reversible=>rationale rule locally so pilot manifests
+    cannot regress between CI runs.
+    """
+
+    PILOT_TOOLS = (
+        "iot_set_startup_command",
+        "iot_set_flashvars_channel",
+        "iot_pilot_restart",
+    )
+
+    def test_pilot_write_manifests_carry_reversible_rationale(self):
+        from tools.constants import TOOL_MANIFESTS
+
+        for name in self.PILOT_TOOLS:
+            manifest = TOOL_MANIFESTS[name]
+            assert manifest["operation_kind"] == "write"
+            if manifest["reversible"] is True:
+                rationale = manifest["extensions"].get("reversible_rationale")
+                assert isinstance(rationale, str) and rationale.strip(), name
+
+    def test_pilot_payload_argument_metadata_matches_tools(self):
+        from tools.constants import TOOL_MANIFESTS
+
+        assert (
+            TOOL_MANIFESTS["iot_set_startup_command"]["extensions"]["pilot_payload_argument"]
+            == "command"
+        )
+        assert (
+            TOOL_MANIFESTS["iot_set_flashvars_channel"]["extensions"]["pilot_payload_argument"]
+            == "value"
+        )
+        assert "pilot_payload_argument" not in TOOL_MANIFESTS["iot_pilot_restart"]["extensions"]
