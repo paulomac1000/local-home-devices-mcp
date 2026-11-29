@@ -778,7 +778,8 @@ def _set_startup_command(
     Args:
         identifier: IP address or device name.
         command: New startup command. ASCII only, no double quotes or control
-            characters, max 511 bytes total, each backlog item max 127 bytes.
+            characters, max 510 bytes total (the operator-approved effective
+            tokenizer boundary), each backlog item max 127 bytes.
             Empty string clears the startup command and requires
             allow_empty_clear=True (explicit authorized clear/rollback).
         expected_current_sha256: SHA-256 of the currently stored startup
@@ -2181,6 +2182,7 @@ def register_iot_config_tools(mcp: Any) -> None:
         expected_current_sha256: str,
         timeout_seconds: int = 10,
         allow_empty_clear: bool = False,
+        pilot_grant_token: str = "",
     ) -> str:
         """Set the OpenBK startup command with optimistic concurrency and byte-exact verification.
 
@@ -2204,7 +2206,7 @@ def register_iot_config_tools(mcp: Any) -> None:
 
         Args:
             identifier: IP address or device name.
-            command: New startup command (ASCII, max 511 bytes; empty string
+            command: New startup command (ASCII, max 510 bytes; empty string
                 clears and requires allow_empty_clear=true).
             expected_current_sha256: SHA-256 of the currently stored startup
                 command as reported by iot_get_startup_config.
@@ -2219,6 +2221,9 @@ def register_iot_config_tools(mcp: Any) -> None:
         try:
             start_tool_context()
             increment_tool_count("iot_set_startup_command")
+            # pilot_grant_token is consumed by the policy gate from the raw
+            # call arguments; it is never forwarded to device handlers,
+            # receipts, or logs.
             return _set_startup_command(
                 identifier, command, expected_current_sha256, timeout_seconds, allow_empty_clear
             )
@@ -2261,6 +2266,7 @@ def register_iot_config_tools(mcp: Any) -> None:
         value: int,
         expected_current_value: int,
         timeout_seconds: int = 10,
+        pilot_grant_token: str = "",
     ) -> str:
         """Pilot write bound to exactly CH207 (FlashVars slot 7) with verified delivery.
 
@@ -2291,6 +2297,9 @@ def register_iot_config_tools(mcp: Any) -> None:
         try:
             start_tool_context()
             increment_tool_count("iot_set_flashvars_channel")
+            # pilot_grant_token is consumed by the policy gate from the raw
+            # call arguments; it is never forwarded to device handlers,
+            # receipts, or logs.
             return _set_flashvars_channel(
                 identifier, channel, value, expected_current_value, timeout_seconds
             )
@@ -2300,7 +2309,10 @@ def register_iot_config_tools(mcp: Any) -> None:
     @mcp.tool()
     @inject_tool_risk_prefix
     def iot_pilot_restart(
-        identifier: str, expected_current_sha256: str, timeout_seconds: int = 10
+        identifier: str,
+        expected_current_sha256: str,
+        timeout_seconds: int = 10,
+        pilot_grant_token: str = "",
     ) -> str:
         """Bounded authorized OpenBK restart for persistence verification.
 
@@ -2327,6 +2339,9 @@ def register_iot_config_tools(mcp: Any) -> None:
         try:
             start_tool_context()
             increment_tool_count("iot_pilot_restart")
+            # pilot_grant_token is consumed by the policy gate from the raw
+            # call arguments; it is never forwarded to device handlers,
+            # receipts, or logs.
             return _pilot_restart(identifier, expected_current_sha256, timeout_seconds)
         except Exception as exc:
             return _error_response_extended(code="INTERNAL_ERROR", message=str(exc))
