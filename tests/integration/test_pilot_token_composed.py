@@ -22,7 +22,7 @@ import pytest
 
 pytestmark = pytest.mark.integration
 
-REPO_ROOT = "/home/pablo/tasmota-openbk-mcp-worktrees/issue-264-openbk-port"
+REPO_ROOT = str(Path(__file__).resolve().parents[2])
 
 SERVER_SCRIPT_TEMPLATE = r"""
 import asyncio
