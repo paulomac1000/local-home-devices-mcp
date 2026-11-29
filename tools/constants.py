@@ -962,6 +962,8 @@ TOOL_MANIFESTS: dict[str, dict[str, Any]] = {
             "pilot_mutation": True,
             "pilot_expected_before_argument": "expected_current_value",
             "pilot_payload_argument": "value",
+            "pilot_channel_argument": "channel",
+            "pilot_channel_value": 207,
             "reversible_rationale": (
                 "Rollback is a second verified write restoring the previous FlashVars "
                 "value; the receipt records the pre-read value and the SetChannel reply "

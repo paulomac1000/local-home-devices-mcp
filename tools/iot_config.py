@@ -203,12 +203,12 @@ def _validate_startup_command_payload(command: str) -> None:
     """Validate a startup-command payload against all firmware-derived limits.
 
     Checks, in order: printable ASCII without double quotes and control
-    characters, total length <= 511 bytes (the HTTP form buffer and tokenizer
-    both copy at most buffer-1 characters: http_getArg -> http_copyCarg
-    maxSize 512 and strcpy_safe into g_buffer[512]), and each backlog item
-    <= 127 bytes because cmnd_backlog silently drops bytes past the 127th of
-    every ';'-separated item once a segment begins with the "backlog" command
-    word.
+    characters, total length <= 510 bytes (the operator-approved effective
+    tokenizer boundary, one below the 511-character strcpy_safe ceiling
+    shared by the HTTP form buffer and the tokenizer backing buffer), and
+    each backlog item <= 127 bytes because cmnd_backlog silently drops
+    bytes past the 127th of every ';'-separated item once a segment begins
+    with the "backlog" command word.
 
     Raises:
         ValidationError: On the first violated rule.

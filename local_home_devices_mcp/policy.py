@@ -442,6 +442,16 @@ class OperationGate:
                 expected_before_argument=expected_argument,
                 payload_argument=payload_argument,
             )
+            channel_argument = extensions.get("pilot_channel_argument")
+            if channel_argument:
+                channel_value = extensions.get("pilot_channel_value")
+                supplied = arguments.get(str(channel_argument))
+                if supplied != channel_value:
+                    raise PolicyError(
+                        f"pilot grant binds this capability to "
+                        f"{channel_argument}={channel_value!r}; refusing "
+                        f"{supplied!r} without consuming the grant"
+                    )
             consume_operation(grant, self.settings.pilot_grant_ledger_path)
         except GrantConsumedError as exc:
             raise PolicyError(str(exc)) from exc

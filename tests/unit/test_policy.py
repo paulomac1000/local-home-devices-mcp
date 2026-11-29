@@ -698,3 +698,50 @@ class TestPilotPayloadBindingPerCapability:
             {**arguments, "command": "new command", "pilot_grant_token": self.TOKEN},
             self.PILOT,
         )
+
+
+class TestPilotChannelBindInGate:
+    """The CH207 bind is enforced by the gate before grant consumption."""
+
+    def test_wrong_channel_refused_without_burning_grant(self, tmp_path):
+        import hashlib
+        import json
+        from datetime import datetime, timedelta
+
+        from local_home_devices_mcp.pilot_grant import parse_grant, set_active_grant
+
+        set_active_grant(None)
+        base = {
+            "token": "t" * 32,
+            "target_id": "dev_pilot",
+            "mac": "aa:bb:cc:dd:ee:ff",
+            "firmware_build": "1.17.482",
+            "operation": "iot_set_flashvars_channel",
+            "expected_before_sha256": hashlib.sha256(b"7").hexdigest(),
+            "payload_sha256": hashlib.sha256(b"1").hexdigest(),
+            "max_operations": 1,
+            "issued_at": datetime.now(UTC).isoformat(),
+            "expires_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+        }
+        set_active_grant(parse_grant(json.dumps(base), "TEST"))
+        runtime = real_gate(tmp_path, pilot_mutations_enabled=True)
+        arguments = {
+            "identifier": "dev_x",
+            "channel": 200,
+            "value": 1,
+            "expected_current_value": 7,
+            "pilot_grant_token": "t" * 32,
+        }
+        flashvars_writer = Principal("pilot", frozenset({"devices:pilot-flashvars:write"}), "test")
+        with pytest.raises(PolicyError, match="binds this capability"):
+            runtime.authorize("iot_set_flashvars_channel", arguments, flashvars_writer)
+
+        ledger_path = tmp_path / "pilot-ledger.json"
+        assert not ledger_path.exists() or json.loads(ledger_path.read_text())["grants"] == {}
+
+        arguments["channel"] = 207
+        runtime.authorize("iot_set_flashvars_channel", arguments, flashvars_writer)
+        ledger = json.loads(ledger_path.read_text())
+        assert len(ledger["grants"]) == 1
+
+        set_active_grant(None)

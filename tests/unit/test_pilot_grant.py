@@ -7,6 +7,7 @@ import pytest
 
 from local_home_devices_mcp.pilot_grant import (
     GrantConsumedError,
+    GrantLedger,
     LedgerUnavailableError,
     check_argument_bind,
     check_not_expired,
@@ -81,9 +82,9 @@ class TestParseGrant:
             parse_grant(_grant_json(token="short"), "TEST")
 
     def test_budget_larger_than_one_rejected(self):
-        with pytest.raises(ValueError, match="exactly 1"):
+        with pytest.raises(ValueError, match="must be the integer 1"):
             parse_grant(_grant_json(max_operations=2), "TEST")
-        with pytest.raises(ValueError, match="exactly 1"):
+        with pytest.raises(ValueError, match="must be the integer 1"):
             parse_grant(_grant_json(max_operations=5), "TEST")
 
     def test_missing_expected_before_rejected(self):
@@ -183,7 +184,7 @@ class TestGrantChecks:
 
         grant = self._grant()
         ledger_path = tmp_path / "ledger.json"
-        assert consume_operation(grant, ledger_path) == 0
+        assert consume_operation(grant, ledger_path) == 1
         with pytest.raises(GrantConsumedError, match="already consumed"):
             consume_operation(grant, ledger_path)
         data = json.loads(ledger_path.read_text())
@@ -216,7 +217,122 @@ class TestGrantChecks:
         grant_a = self._grant()
         grant_b = self._grant(target_id="dev_other")
         ledger_path = tmp_path / "ledger.json"
-        assert consume_operation(grant_a, ledger_path) == 0
+        assert consume_operation(grant_a, ledger_path) == 1
         with pytest.raises(GrantConsumedError):
             consume_operation(grant_a, ledger_path)
-        assert consume_operation(grant_b, ledger_path) == 0
+        assert consume_operation(grant_b, ledger_path) == 1
+
+
+class TestAtomicCrossProcessConsumption:
+    """MAJOR finding: one exclusive flock across load->check->record->replace."""
+
+    def _grant(self, **overrides):
+        return parse_grant(_grant_json(**overrides), "TEST")
+
+    def test_consume_once_is_atomic_under_single_lock(self, tmp_path):
+        grant = self._grant()
+        ledger = GrantLedger(tmp_path / "ledger.json")
+        assert ledger.consume_once(grant.fingerprint, "now") == 1
+        with pytest.raises(GrantConsumedError):
+            ledger.consume_once(grant.fingerprint, "now")
+
+    def test_cross_process_exactly_one_winner(self, tmp_path):
+        """Two synchronized processes race for one grant: exactly one succeeds."""
+        import multiprocessing as mp
+
+        grant = self._grant()
+        ledger_path = tmp_path / "ledger.json"
+        grant_json = _grant_json()
+        context = mp.get_context("fork")
+        barrier = context.Barrier(2)
+        result_queue = context.Queue()
+
+        def worker(start_barrier, results):
+            try:
+                start_barrier.wait(timeout=30)
+                # Each process parses its own grant from the operator JSON,
+                # exactly like two independent MCP processes would.
+                local_grant = parse_grant(grant_json, "WORKER")
+                try:
+                    consume_operation(local_grant, ledger_path)
+                    results.put("consumed-ok")
+                except GrantConsumedError:
+                    results.put("consumed-refused")
+            except Exception as exc:  # pragma: no cover - surfaced via queue
+                results.put(f"error:{type(exc).__name__}:{exc}")
+
+        workers = [context.Process(target=worker, args=(barrier, result_queue)) for _ in range(2)]
+        for worker_process in workers:
+            worker_process.start()
+        results = sorted(result_queue.get(timeout=30) for _ in range(2))
+        for worker_process in workers:
+            worker_process.join(timeout=30)
+            assert worker_process.exitcode == 0
+
+        assert results == ["consumed-ok", "consumed-refused"]
+        ledger = GrantLedger(ledger_path)
+        assert ledger.consumed_count(grant.fingerprint) == 1
+
+    def test_no_orphaned_temp_files_when_replace_fails(self, tmp_path, monkeypatch):
+        import os
+
+        grant = self._grant()
+        ledger_path = tmp_path / "ledger.json"
+        real_replace = os.replace
+
+        def failing_replace(src, dst, **kwargs):
+            raise OSError("simulated replace failure")
+
+        monkeypatch.setattr(os, "replace", failing_replace)
+        with pytest.raises(LedgerUnavailableError, match="cannot write"):
+            consume_operation(grant, ledger_path)
+        monkeypatch.setattr(os, "replace", real_replace)
+
+        leftovers = list(tmp_path.glob(".pilot-ledger-*.tmp"))
+        assert leftovers == []
+
+    def test_corrupt_grants_section_fails_closed(self, tmp_path):
+        import json
+
+        grant = self._grant()
+        ledger_path = tmp_path / "ledger.json"
+        ledger_path.write_text(json.dumps({"version": 1, "grants": ["not", "a", "dict"]}))
+        with pytest.raises(LedgerUnavailableError, match="invalid structure"):
+            consume_operation(grant, ledger_path)
+
+    def test_corrupt_entry_not_object_fails_closed(self, tmp_path):
+        import json
+
+        grant = self._grant()
+        ledger_path = tmp_path / "ledger.json"
+        ledger_path.write_text(json.dumps({"version": 1, "grants": {grant.fingerprint: "bogus"}}))
+        with pytest.raises(LedgerUnavailableError, match="not an object"):
+            consume_operation(grant, ledger_path)
+
+    def test_corrupt_consumed_not_strict_int_fails_closed(self, tmp_path):
+        import json
+
+        grant = self._grant()
+        ledger_path = tmp_path / "ledger.json"
+        for bad_consumed in ("1", 1.0, True, None):
+            ledger_path.write_text(
+                json.dumps(
+                    {"version": 1, "grants": {grant.fingerprint: {"consumed": bad_consumed}}}
+                )
+            )
+            with pytest.raises(LedgerUnavailableError, match="non-integer"):
+                consume_operation(grant, ledger_path)
+
+    def test_unwritable_ledger_directory_fails_closed(self, tmp_path):
+        """A ledger path that is a directory cannot be opened or replaced."""
+        grant = self._grant()
+        ledger_path = tmp_path / "ledger-dir"
+        ledger_path.mkdir()
+        with pytest.raises(LedgerUnavailableError):
+            consume_operation(grant, ledger_path)
+
+    def test_strict_max_operations_parsing(self):
+        for bad in (2, 0, True, 1.0, "1", 1.5):
+            with pytest.raises(ValueError, match="must be the integer 1"):
+                parse_grant(_grant_json(max_operations=bad), "TEST")
+        assert parse_grant(_grant_json(max_operations=1), "TEST") is not None

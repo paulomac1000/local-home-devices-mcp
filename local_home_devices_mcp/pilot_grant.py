@@ -20,6 +20,7 @@ write atomic.
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import hashlib
 import hmac
@@ -128,9 +129,10 @@ def parse_grant(raw: str | None, env_name: str) -> PilotMutationGrant | None:
     if len(token) < 32:
         raise ValueError(f"{env_name} token must contain at least 32 characters")
     max_operations = data.get("max_operations", 1)
-    if max_operations != 1 or isinstance(max_operations, bool):
+    if type(max_operations) is not int or max_operations != 1:
         raise ValueError(
-            f"{env_name} max_operations must be exactly 1: one grant authorizes one operation"
+            f"{env_name} max_operations must be the integer 1: one grant "
+            "authorizes exactly one operation"
         )
     try:
         datetime.fromisoformat(data["issued_at"])
@@ -170,10 +172,12 @@ class GrantLedger:
     """Persistent, non-secret record of consumed pilot grant operations.
 
     The ledger stores only grant fingerprints and consumed counts — never
-    the bearer token. Writes are atomic (temp file + rename) under an
-    exclusive flock on a sidecar lock file, and the file is created with
-    0600 permissions. Any I/O failure is fail-closed: consumption is
-    refused rather than allowed without a persistent record.
+    the bearer token. Consumption is atomic: one exclusive flock is held
+    across load -> check -> record -> fsync/replace, so concurrent
+    consumers (including across processes) see exactly one winner. The
+    file is created with 0600 permissions and any failure is fail-closed:
+    an unusable or corrupt ledger refuses consumption instead of allowing
+    an unrecorded mutation.
     """
 
     def __init__(self, path: Path) -> None:
@@ -183,10 +187,23 @@ class GrantLedger:
     def _locked(self) -> int:
         try:
             self.lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            handle = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+            return os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
         except OSError as exc:
             raise LedgerUnavailableError(f"cannot open pilot grant ledger: {exc}") from exc
-        return handle
+
+    @staticmethod
+    def _validate_entry(entry: object, fingerprint: str) -> int:
+        if not isinstance(entry, dict):
+            raise LedgerUnavailableError(
+                f"pilot grant ledger entry for {fingerprint[:12]}... is not an object"
+            )
+        consumed = entry.get("consumed")
+        if type(consumed) is not int:
+            raise LedgerUnavailableError(
+                f"pilot grant ledger entry for {fingerprint[:12]}... has a "
+                "non-integer consumed count"
+            )
+        return consumed
 
     def _load(self) -> dict[str, object]:
         try:
@@ -203,7 +220,7 @@ class GrantLedger:
             raise LedgerUnavailableError("pilot grant ledger has an invalid structure")
         return data
 
-    def _store(self, data: dict[str, object]) -> None:
+    def _write_tmp(self, data: dict[str, object]) -> str:
         try:
             fd, tmp_name = tempfile.mkstemp(
                 dir=str(self.path.parent), prefix=".pilot-ledger-", suffix=".tmp"
@@ -213,8 +230,7 @@ class GrantLedger:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.chmod(tmp_name, 0o600)
-            os.replace(tmp_name, self.path)
-            os.chmod(self.path, 0o600)
+            return tmp_name
         except OSError as exc:
             raise LedgerUnavailableError(f"cannot write pilot grant ledger: {exc}") from exc
 
@@ -224,24 +240,50 @@ class GrantLedger:
             fcntl.flock(handle, fcntl.LOCK_EX)
             grants = self._load()["grants"]
             entry = grants.get(fingerprint) if isinstance(grants, dict) else None
-            if entry is None or not isinstance(entry, dict):
-                return 0
-            consumed = entry.get("consumed", 0)
-            return consumed if isinstance(consumed, int) else 0
+            return self._validate_entry(entry, fingerprint) if entry is not None else 0
         finally:
             os.close(handle)
 
-    def record_consumption(self, fingerprint: str, consumed: int, now: str) -> None:
+    def consume_once(self, fingerprint: str, now: str) -> int:
+        """Atomically consume one operation under a single exclusive lock.
+
+        Holds the flock across load -> check -> record -> fsync/replace so
+        two concurrent consumers (same or different processes) cannot both
+        succeed. Returns the consumed count (always 1 for a valid grant).
+
+        Raises:
+            GrantConsumedError: The grant's operation is already consumed.
+            LedgerUnavailableError: The ledger is unusable or corrupt.
+        """
         handle = self._locked()
+        tmp_name: str | None = None
         try:
             fcntl.flock(handle, fcntl.LOCK_EX)
             data = self._load()
-            data["version"] = _LEDGER_VERSION
             grants = data["grants"]
-            if isinstance(grants, dict):
-                grants[fingerprint] = {"consumed": consumed, "updated_at": now}
-            self._store(data)
+            if not isinstance(grants, dict):
+                raise LedgerUnavailableError("pilot grant ledger has an invalid structure")
+            entry = grants.get(fingerprint)
+            consumed = self._validate_entry(entry, fingerprint) if entry is not None else 0
+            if consumed >= 1:
+                raise GrantConsumedError(
+                    f"pilot grant operation already consumed "
+                    f"({consumed}/1; fingerprint {fingerprint[:12]}...)"
+                )
+            grants[fingerprint] = {"consumed": consumed + 1, "updated_at": now}
+            data["version"] = _LEDGER_VERSION
+            tmp_name = self._write_tmp(data)
+            try:
+                os.replace(tmp_name, self.path)
+            except OSError as exc:
+                raise LedgerUnavailableError(f"cannot write pilot grant ledger: {exc}") from exc
+            tmp_name = None
+            os.chmod(self.path, 0o600)
+            return consumed + 1
         finally:
+            if tmp_name is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name)
             os.close(handle)
 
 
@@ -295,27 +337,21 @@ def check_argument_bind(
 
 
 def consume_operation(grant: PilotMutationGrant, ledger_path: Path | None) -> int:
-    """Consume the grant's single operation and return the remaining count.
+    """Consume the grant's single operation and return the consumed count.
 
-    Consumption is persisted in the operator-controlled ledger so the
-    refusal survives restarts. A missing or unusable ledger is fail-closed.
+    Consumption is atomic under one exclusive flock and persisted in the
+    operator-controlled ledger so the refusal survives restarts. A missing
+    or unusable ledger is fail-closed.
 
     Raises:
-        GrantConsumedError: When the grant's operation is already consumed.
-        LedgerUnavailableError: When the ledger cannot be used.
+        GrantConsumedError: The grant's operation is already consumed.
+        LedgerUnavailableError: The ledger cannot be used.
     """
     if ledger_path is None:
         raise LedgerUnavailableError(
             "no pilot grant ledger is configured; refusing to consume the grant "
             "without a persistent record"
         )
-    ledger = GrantLedger(Path(ledger_path))
-    fingerprint = grant.fingerprint
-    consumed = ledger.consumed_count(fingerprint)
-    if consumed >= 1:
-        raise GrantConsumedError(
-            f"pilot grant operation already consumed "
-            f"({consumed}/1; fingerprint {fingerprint[:12]}...)"
-        )
-    ledger.record_consumption(fingerprint, 1, datetime.now(UTC).isoformat())
-    return 0
+    return GrantLedger(Path(ledger_path)).consume_once(
+        grant.fingerprint, datetime.now(UTC).isoformat()
+    )
