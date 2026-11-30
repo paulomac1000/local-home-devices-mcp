@@ -1017,7 +1017,15 @@ def _set_startup_command(
         return json.dumps(
             {
                 "success": False,
-                "error": sanitize_response_data({"code": outcome, **payload}),
+                "error": sanitize_response_data(
+                    {
+                        "code": outcome,
+                        "message": verification_note,
+                        "retryable": False,
+                        "unknown_outcome": outcome == "MUTATION_OUTCOME_UNKNOWN",
+                        **payload,
+                    }
+                ),
             },
             default=str,
         )
