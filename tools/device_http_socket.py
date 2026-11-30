@@ -28,7 +28,7 @@ class DirectHttpSocket:
             )
         if deadline is not None and time.monotonic() >= deadline:
             raise DeviceConnectionError(
-                "device HTTP operation deadline exceeded",
+                "device HTTP deadline exceeded",
                 request_dispatched=request_dispatched,
             )
 
@@ -54,26 +54,33 @@ class DirectHttpSocket:
         connection = connection_type(parsed.hostname, parsed.port, timeout=request_timeout)
         family = socket.AF_INET6 if address.version == 6 else socket.AF_INET
         device_socket = socket.socket(family, socket.SOCK_STREAM)
-        device_socket.setblocking(False)
         connection.sock = device_socket
-        default_port = 443 if parsed.scheme == "https" else 80
-        self._connect_socket(
-            device_socket,
-            (parsed.hostname, parsed.port or default_port),
-            request_timeout,
-            operation_deadline,
-        )
-        if parsed.scheme == "https":
-            tls_socket = ssl.create_default_context().wrap_socket(
+        handed_to_request = False
+        try:
+            device_socket.setblocking(False)
+            default_port = 443 if parsed.scheme == "https" else 80
+            self._connect_socket(
                 device_socket,
-                server_hostname=parsed.hostname,
-                do_handshake_on_connect=False,
+                (parsed.hostname, parsed.port or default_port),
+                request_timeout,
+                operation_deadline,
             )
-            connection.sock = tls_socket
-            self._handshake_tls(tls_socket, request_timeout, operation_deadline)
-            return connection, tls_socket
-        device_socket.settimeout(self._socket_timeout(request_timeout, operation_deadline))
-        return connection, device_socket
+            if parsed.scheme == "https":
+                tls_socket = ssl.create_default_context().wrap_socket(
+                    device_socket,
+                    server_hostname=parsed.hostname,
+                    do_handshake_on_connect=False,
+                )
+                connection.sock = tls_socket
+                self._handshake_tls(tls_socket, request_timeout, operation_deadline)
+                handed_to_request = True
+                return connection, tls_socket
+            device_socket.settimeout(self._socket_timeout(request_timeout, operation_deadline))
+            handed_to_request = True
+            return connection, device_socket
+        finally:
+            if not handed_to_request:
+                connection.close()
 
     def connect_probe(
         self,

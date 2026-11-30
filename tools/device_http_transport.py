@@ -16,6 +16,8 @@ from tools.device_http_socket import DeviceConnectionError, DirectHttpSocket
 
 __all__ = ["DeviceConnectionError", "_DeviceHttpSession"]
 
+_RESPONSE_READ_CHUNK_BYTES = 64 * 1024
+
 
 class _DeviceHttpSession:
     """Direct-IP client separating inactivity limits from operation deadlines."""
@@ -28,12 +30,18 @@ class _DeviceHttpSession:
         *,
         operation_deadline: float | None = None,
         cancel_event: threading.Event | None = None,
+        max_request_seconds: float = 30.0,
+        max_response_bytes: int = 2 * 1024 * 1024,
     ) -> None:
+        if max_request_seconds <= 0 or max_response_bytes <= 0:
+            raise DeviceConnectionError("device HTTP request limits must be positive")
         self._base_url: str = base_url.rstrip("/")
         self._default_timeout: float = default_timeout
         self._operation_deadline = operation_deadline
         self._cancel_event = cancel_event
         self._max_retries = max_retries
+        self._max_request_seconds = max_request_seconds
+        self._max_response_bytes = max_response_bytes
         self._socket_transport = DirectHttpSocket(cancel_event)
 
     def _resolve_timeout(self, timeout: float | None) -> float:
@@ -71,7 +79,9 @@ class _DeviceHttpSession:
         allow_error_status: bool = False,
     ) -> tuple[int, bytes, bool]:
         request_timeout = self._request_budget(timeout)
-        deadline = self._operation_deadline
+        deadline = time.monotonic() + self._max_request_seconds
+        if self._operation_deadline is not None:
+            deadline = min(deadline, self._operation_deadline)
         url = self._url(path, params)
         redirects = 0
         retries = 0
@@ -92,13 +102,10 @@ class _DeviceHttpSession:
                 while not stop_event.is_set():
                     if self._cancel_event is not None and self._cancel_event.is_set():
                         break
-                    if deadline is None:
-                        stop_event.wait(0.01)
-                    else:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            break
-                        stop_event.wait(min(remaining, 0.01))
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    stop_event.wait(min(remaining, 0.01))
                 pending_connection = pending_socket[0]
                 if not stop_event.is_set() and pending_connection is not None:
                     with contextlib.suppress(OSError):
@@ -167,14 +174,32 @@ class _DeviceHttpSession:
                     url = redirected
                     redirects += 1
                     continue
-                body = response.read()
+                body = bytearray()
+                while len(body) <= self._max_response_bytes:
+                    self._check_operation(deadline, request_dispatched)
+                    chunk = response.read(
+                        min(_RESPONSE_READ_CHUNK_BYTES, self._max_response_bytes - len(body) + 1)
+                    )
+                    if not chunk:
+                        break
+                    if len(body) + len(chunk) > self._max_response_bytes:
+                        raise DeviceConnectionError(
+                            f"device HTTP response exceeds {self._max_response_bytes} bytes",
+                            request_dispatched=request_dispatched,
+                        )
+                    body.extend(chunk)
+                if response.length is not None and response.length > 0:
+                    raise DeviceConnectionError(
+                        "device HTTP response body ended prematurely",
+                        request_dispatched=request_dispatched,
+                    )
                 self._check_operation(deadline, request_dispatched)
                 if status >= 400 and not allow_error_status:
                     raise DeviceConnectionError(
                         f"HTTP {status}: {body[:100].decode('utf-8', errors='replace')}",
                         request_dispatched=request_dispatched,
                     )
-                return status, body, request_dispatched
+                return status, bytes(body), request_dispatched
             except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
                 self._check_operation(deadline, request_dispatched)
                 if not request_dispatched and not mutating and retries < self._max_retries:
