@@ -9,6 +9,8 @@ configuration tools (set_flags, set_name, configure_mqtt, etc.).
 
 import contextlib
 import json
+import threading
+import time
 import urllib.parse
 from typing import Any, NoReturn
 
@@ -51,10 +53,11 @@ class _DeviceHttpSession:
         default_timeout: Default per-request timeout in seconds.
     """
 
-    def __init__(self, base_url: str, default_timeout: int = 10, max_retries: int = 1) -> None:
+    def __init__(self, base_url: str, default_timeout: float = 10, max_retries: int = 1) -> None:
         # ---- Public attributes ------------------------------------------------
         self._base_url: str = base_url.rstrip("/")
-        self._default_timeout: int = default_timeout
+        self._default_timeout: float = default_timeout
+        self._deadline = time.monotonic() + default_timeout
 
         # ---- Session setup ----------------------------------------------------
         self._session = requests.Session()
@@ -66,9 +69,44 @@ class _DeviceHttpSession:
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _resolve_timeout(self, timeout: int | None) -> int:
+    def _resolve_timeout(self, timeout: float | None) -> float:
         """Return the explicit timeout or fall back to the instance default."""
         return timeout if timeout is not None else self._default_timeout
+
+    def _request_budget(self, timeout: float | None) -> tuple[float, float]:
+        requested = self._resolve_timeout(timeout)
+        now = time.monotonic()
+        deadline = min(self._deadline, now + requested)
+        remaining = deadline - now
+        if remaining <= 0:
+            raise DeviceConnectionError("device HTTP deadline exceeded")
+        return remaining, deadline
+
+    def _read_response(self, response: requests.Response, deadline: float) -> bytes:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise requests.exceptions.Timeout("device HTTP deadline exceeded")
+
+        def close_at_deadline() -> None:
+            expired.set()
+            response.close()
+
+        expired = threading.Event()
+        timer = threading.Timer(remaining, close_at_deadline)
+        timer.daemon = True
+        timer.start()
+        try:
+            content = response.content
+            if time.monotonic() >= deadline:
+                raise requests.exceptions.Timeout("device HTTP deadline exceeded")
+            return content
+        except (requests.exceptions.RequestException, AttributeError) as exc:
+            if expired.is_set():
+                raise requests.exceptions.Timeout("device HTTP deadline exceeded") from exc
+            raise
+        finally:
+            timer.cancel()
+            response.close()
 
     @staticmethod
     def _raise_http_error(exc: requests.HTTPError) -> NoReturn:
@@ -110,9 +148,12 @@ class _DeviceHttpSession:
                 HTTP 3xx when redirects are disabled, or HTTP 4xx/5xx.
         """
         url = f"{self._base_url}{path}"
-        t = self._resolve_timeout(timeout)
+        t, deadline = self._request_budget(timeout)
         try:
-            resp = self._session.get(url, params=params, timeout=t, allow_redirects=allow_redirects)
+            resp = self._session.get(
+                url, params=params, timeout=t, allow_redirects=allow_redirects, stream=True
+            )
+            _ = self._read_response(resp, deadline)
             if not allow_redirects and 300 <= resp.status_code < 400:
                 raise DeviceConnectionError(
                     f"REDIRECT_REFUSED: device answered HTTP {resp.status_code} with a "
@@ -161,9 +202,12 @@ class _DeviceHttpSession:
                 when redirects are disabled, or HTTP 4xx/5xx response.
         """
         url = f"{self._base_url}{path}"
-        t = self._resolve_timeout(timeout)
+        t, deadline = self._request_budget(timeout)
         try:
-            resp = self._session.get(url, params=params, timeout=t, allow_redirects=allow_redirects)
+            resp = self._session.get(
+                url, params=params, timeout=t, allow_redirects=allow_redirects, stream=True
+            )
+            _ = self._read_response(resp, deadline)
             if not allow_redirects and 300 <= resp.status_code < 400:
                 raise DeviceConnectionError(
                     f"REDIRECT_REFUSED: device answered HTTP {resp.status_code} with a "
@@ -208,9 +252,10 @@ class _DeviceHttpSession:
             DeviceConnectionError: On timeout or connection failure.
         """
         url = f"{self._base_url}{path}"
-        t = self._resolve_timeout(timeout)
+        t, deadline = self._request_budget(timeout)
         try:
-            resp = self._session.get(url, params=params, timeout=t)
+            resp = self._session.get(url, params=params, timeout=t, stream=True)
+            _ = self._read_response(resp, deadline)
         except requests.exceptions.Timeout as exc:
             raise DeviceConnectionError("Connection timed out") from exc
         except requests.exceptions.ConnectionError as exc:

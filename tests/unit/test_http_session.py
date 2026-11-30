@@ -123,9 +123,18 @@ class TestGetJson:
         result = session.get_json("/test")
 
         assert result == {"key": "value"}
-        mock_session.get.assert_called_once_with(
-            "http://192.168.1.100/test", params=None, timeout=10, allow_redirects=True
-        )
+        mock_session.get.assert_called_once()
+        assert mock_session.get.call_args.args == ("http://192.168.1.100/test",)
+        assert {
+            key: value
+            for key, value in mock_session.get.call_args.kwargs.items()
+            if key != "timeout"
+        } == {
+            "params": None,
+            "allow_redirects": True,
+            "stream": True,
+        }
+        assert 0 < mock_session.get.call_args.kwargs["timeout"] <= 10
 
     @patch("tools.http_session.requests.Session")
     def test_success_with_custom_params_and_timeout(self, mock_session_cls):
@@ -142,9 +151,18 @@ class TestGetJson:
         result = session.get_json("/test", params={"a": "b"}, timeout=5)
 
         assert result == [1, 2, 3]
-        mock_session.get.assert_called_once_with(
-            "http://192.168.1.100/test", params={"a": "b"}, timeout=5, allow_redirects=True
-        )
+        mock_session.get.assert_called_once()
+        assert mock_session.get.call_args.args == ("http://192.168.1.100/test",)
+        assert {
+            key: value
+            for key, value in mock_session.get.call_args.kwargs.items()
+            if key != "timeout"
+        } == {
+            "params": {"a": "b"},
+            "allow_redirects": True,
+            "stream": True,
+        }
+        assert 0 < mock_session.get.call_args.kwargs["timeout"] <= 5
 
     @patch("tools.http_session.requests.Session")
     def test_timeout_raises_device_connection_error(self, mock_session_cls):
@@ -224,9 +242,18 @@ class TestGetForm:
         result = session.get_form("/cfg_name")
 
         assert result == "<html><body>Form</body></html>"
-        mock_session.get.assert_called_once_with(
-            "http://192.168.1.100/cfg_name", params=None, timeout=10, allow_redirects=True
-        )
+        mock_session.get.assert_called_once()
+        assert mock_session.get.call_args.args == ("http://192.168.1.100/cfg_name",)
+        assert {
+            key: value
+            for key, value in mock_session.get.call_args.kwargs.items()
+            if key != "timeout"
+        } == {
+            "params": None,
+            "allow_redirects": True,
+            "stream": True,
+        }
+        assert 0 < mock_session.get.call_args.kwargs["timeout"] <= 10
 
     @patch("tools.http_session.requests.Session")
     def test_timeout_raises_device_connection_error(self, mock_session_cls):
