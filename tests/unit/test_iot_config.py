@@ -1209,7 +1209,11 @@ class TestSetStartupCommand:
                 "192.168.1.101", self.NEW_CMD, expected_current_sha256=_sha(self.OLD_CMD)
             )
             mock_session_cls.assert_called_once_with(
-                "http://192.168.1.101", default_timeout=10, max_retries=0
+                "http://192.168.1.101",
+                default_timeout=10,
+                max_retries=0,
+                operation_deadline=None,
+                cancel_event=None,
             )
 
     def test_set_startup_command_hash_mismatch_refuses_write(self):
@@ -1377,7 +1381,7 @@ class TestSetStartupCommand:
             mock_session_cls.return_value = mock_session
             mock_session.get_form.side_effect = [
                 _startup_page(self.OLD_CMD),
-                DeviceConnectionError("Timeout"),
+                DeviceConnectionError("Timeout", request_dispatched=True),
             ]
 
             result = _set_startup_command(
@@ -3463,7 +3467,7 @@ class TestOutcomeContract:
             mock_session_cls.return_value = mock_session
             mock_session.get_form.side_effect = [
                 _startup_page("old"),
-                DeviceConnectionError("Connection timed out"),
+                DeviceConnectionError("Connection timed out", request_dispatched=True),
             ]
             data = json.loads(
                 _set_startup_command("192.168.1.101", "new", expected_current_sha256=_sha("old"))
@@ -3882,7 +3886,7 @@ class TestFailureReceiptSanitization:
             mock_session_cls.return_value = mock_session
             mock_session.get_form.side_effect = [
                 _startup_page("old"),
-                DeviceConnectionError("Connection timed out"),
+                DeviceConnectionError("Connection timed out", request_dispatched=True),
             ]
             result = _set_startup_command(
                 "192.168.1.101", command, expected_current_sha256=_sha("old")

@@ -18,6 +18,10 @@ The HTTP boundary is separate from capability policy. It bounds connections, que
 
 `LegacyRegistrationProxy` is a migration boundary. It replaces model selectors with the authorized address, wraps blocking calls in a bounded worker pool, retains ownership until cancelled physical work ends, and normalizes legacy envelopes. Global compatibility patches obtain Settings from the current invocation context so public calls are not bound to whichever server instance installed a patch first.
 
+The device HTTP adapter treats `timeout_seconds` as the per-socket-operation inactivity limit; it is not silently reused as a cumulative operation budget. Startup configuration calls derive one absolute operation deadline from the invocation policy and share it across discovery, identity checks, pre-read, write, and read-back. The direct-IP transport does not consult environment proxies or `.netrc`, and it bounds connection establishment, response headers, successful bodies, and error bodies by that absolute deadline. A write redirect is refused before its body is read. Permitted read redirects and connection retries share the same remaining operation budget.
+
+When a caller cancels or the invocation deadline expires, the adapter interrupts pending socket I/O. The target permit remains held until its blocking worker exits; an outer response timeout does not itself stop that worker. A startup-write refusal before request dispatch is `REFUSED_NO_MUTATION` with `changed:false` and `write_performed:false`. Once dispatched, a lost or invalid acknowledgement is not evidence of persistence. Only byte-exact read-back yields `APPLIED_VERIFIED`; `ACK_SCHEDULED` remains reserved for the restart operation.
+
 `/ready` checks component registration plus target-registry and artifact-store dependency state. Registration count alone is not considered readiness.
 
 Candidate-local CI is not approval authority for itself. Final adoption/release acceptance is bound outside the assessed tree to one immutable SHA and exact artifact identities.

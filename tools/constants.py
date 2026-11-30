@@ -538,6 +538,8 @@ def _error_response_extended(
     retry_safe: bool | None = None,
     outcome: str | None = None,
     write_performed: bool | None = None,
+    changed: bool | None = None,
+    unknown_outcome: bool | None = None,
     **meta_extra: Any,
 ) -> str:
     """Build structured error response with machine-readable fields.
@@ -567,6 +569,10 @@ def _error_response_extended(
         err["outcome"] = outcome
     if write_performed is not None:
         err["write_performed"] = write_performed
+    if changed is not None:
+        err["changed"] = changed
+    if unknown_outcome is not None:
+        err["unknown_outcome"] = unknown_outcome
     return json.dumps(
         {
             "success": False,

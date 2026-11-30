@@ -28,6 +28,7 @@ from .manifests import (
 from .mock_runtime import MockTargetResolver
 from .policy import (
     CapabilityUnavailable,
+    InvocationContext,
     OperationGate,
     PolicyError,
     Principal,
@@ -261,6 +262,7 @@ async def _invoke_public_component[T](
     deadline = time.monotonic() + manifest_timeout_seconds(manifest)
     operation_kind = str(manifest["operation_kind"])
     execution_started = False
+    active_context: InvocationContext | None = None
     try:
         async with gate.guard_async(
             capability_name,
@@ -269,6 +271,7 @@ async def _invoke_public_component[T](
             deadline=deadline,
         ):
             execution_started = True
+            active_context = current_context()
             result = await callback()
             if encoded_response_bytes(result) > maximum:
                 raise PublicInvocationError(
@@ -277,7 +280,13 @@ async def _invoke_public_component[T](
                 )
             return result
     except TimeoutError as exc:
-        unknown = execution_started and operation_kind in {"write", "destructive"}
+        tracked_dispatch = active_context is not None and active_context.mutation_dispatch_tracked
+        may_have_dispatched = (
+            active_context is None or not tracked_dispatch or (active_context.mutation_dispatched)
+        )
+        unknown = (
+            execution_started and operation_kind in {"write", "destructive"} and may_have_dispatched
+        )
         if unknown:
             raise PublicInvocationError(
                 "UNKNOWN_OUTCOME",

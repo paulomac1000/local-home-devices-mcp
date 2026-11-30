@@ -8,6 +8,7 @@ Uses the _DeviceHttpSession from http_session.py for HTTP communication.
 import hashlib
 import json
 import re
+import time
 from datetime import UTC, datetime
 from typing import Any
 
@@ -846,7 +847,14 @@ def _set_startup_command(
         unverified terminal state a structured error/receipt with the
         canonical outcome and no success:true.
     """
+    from local_home_devices_mcp.policy import current_context
     from tools.iot_discovery import _detect_device_type
+
+    invocation = current_context()
+    operation_deadline = invocation.deadline if invocation is not None else None
+    cancel_event = invocation.cancel_event if invocation is not None else None
+    if invocation is not None:
+        invocation.mutation_dispatch_tracked = True
 
     clearing = command == ""
     if clearing and not allow_empty_clear:
@@ -875,10 +883,19 @@ def _set_startup_command(
 
     device_type = _detect_device_type(ip_address, timeout_seconds)
     if not device_type:
+        if cancel_event is not None and cancel_event.is_set():
+            reason = "cancelled before write dispatch"
+        elif operation_deadline is not None and time.monotonic() >= operation_deadline:
+            reason = "operation budget exhausted before write dispatch"
+        else:
+            reason = f"No IoT device found at {ip_address}"
         return _error_response_extended(
             code="DEVICE_NOT_FOUND",
             outcome="REFUSED_NO_MUTATION",
-            message=f"No IoT device found at {ip_address}",
+            message=reason,
+            changed=False,
+            write_performed=False,
+            unknown_outcome=False,
         )
 
     if device_type != "openbk":
@@ -925,7 +942,11 @@ def _set_startup_command(
 
     # max_retries=0: a write must never be retried automatically.
     session = _DeviceHttpSession(
-        f"http://{ip_address}", default_timeout=timeout_seconds, max_retries=0
+        f"http://{ip_address}",
+        default_timeout=timeout_seconds,
+        max_retries=0,
+        operation_deadline=operation_deadline,
+        cancel_event=cancel_event,
     )
 
     identity = _verify_pilot_identity(session)
@@ -949,6 +970,9 @@ def _set_startup_command(
             code="PRE_READ_UNAVAILABLE",
             outcome="REFUSED_NO_MUTATION",
             message=f"Cannot read the current startup command: {exc}",
+            changed=False,
+            write_performed=False,
+            unknown_outcome=False,
             retryable=False,
             suggestion=(
                 "Refusing to write without a verified pre-read (no blind overwrite). "
@@ -960,6 +984,9 @@ def _set_startup_command(
             code="PRE_READ_UNPARSEABLE",
             outcome="REFUSED_NO_MUTATION",
             message="Could not parse the startup command field on the /startup_command page",
+            changed=False,
+            write_performed=False,
+            unknown_outcome=False,
             suggestion="Refusing to write without a verified pre-read (no blind overwrite).",
         )
 
@@ -977,6 +1004,9 @@ def _set_startup_command(
                 f"expected {expected_current_sha256}; refusing to overwrite"
             ),
             retryable=False,
+            changed=False,
+            write_performed=False,
+            unknown_outcome=False,
             suggestion="Re-read with iot_get_startup_config and retry with the fresh hash.",
             current_length_bytes=before["length_bytes"],
         )
@@ -990,6 +1020,7 @@ def _set_startup_command(
         verification_status: str,
         verification_note: str,
         after: dict[str, Any] | None,
+        acknowledged: bool = False,
         success: bool = True,
     ) -> str:
         payload = {
@@ -1000,6 +1031,7 @@ def _set_startup_command(
             "restored_empty": clearing,
             "changed": changed,
             "write_performed": write_performed,
+            "acknowledged": acknowledged,
             "verified": verified,
             "verification_status": verification_status,
             "verification_note": verification_note,
@@ -1044,8 +1076,21 @@ def _set_startup_command(
         )
 
     try:
-        session.get_form(url_path, allow_redirects=False)
+        acknowledgement = session.get_form(url_path, allow_redirects=False)
     except DeviceConnectionError as exc:
+        if not exc.request_dispatched:
+            return _receipt(
+                outcome="REFUSED_NO_MUTATION",
+                changed=False,
+                write_performed=False,
+                verified=False,
+                verification_status="not_applicable",
+                verification_note=(
+                    f"Write was refused before dispatch: {exc}. No mutation request was sent."
+                ),
+                after=None,
+                success=False,
+            )
         receipt = _receipt(
             outcome="MUTATION_OUTCOME_UNKNOWN",
             changed=True,
@@ -1061,29 +1106,44 @@ def _set_startup_command(
         )
         return receipt
 
+    acknowledged = acknowledgement == "OK"
+
     try:
         readback = _fetch_startup_command_page(session)
     except DeviceConnectionError as exc:
+        outcome = "APPLIED_UNVERIFIED" if acknowledged else "MUTATION_OUTCOME_UNKNOWN"
         return _receipt(
-            outcome="APPLIED_UNVERIFIED",
+            outcome=outcome,
             changed=True,
             write_performed=True,
             verified=False,
-            verification_status="unverified",
-            verification_note=f"Read-back failed after the write: {exc}",
+            verification_status="unverified" if acknowledged else "unknown",
+            verification_note=(
+                f"Read-back failed after the validated acknowledgement: {exc}"
+                if acknowledged
+                else f"Write acknowledgement was invalid and read-back failed: {exc}"
+            ),
             after=None,
+            acknowledged=acknowledged,
             success=False,
         )
 
     if readback is None:
+        outcome = "APPLIED_UNVERIFIED" if acknowledged else "MUTATION_OUTCOME_UNKNOWN"
         return _receipt(
-            outcome="APPLIED_UNVERIFIED",
+            outcome=outcome,
             changed=True,
             write_performed=True,
             verified=False,
-            verification_status="unverified",
-            verification_note=("Read-back page could not be parsed; byte verification impossible."),
+            verification_status="unverified" if acknowledged else "unknown",
+            verification_note=(
+                "Read-back page could not be parsed; byte verification impossible."
+                if acknowledged
+                else "Invalid acknowledgement and unreadable read-back leave the write "
+                "outcome unknown."
+            ),
             after=None,
+            acknowledged=acknowledged,
             success=False,
         )
 
@@ -1105,6 +1165,7 @@ def _set_startup_command(
             verification_status="verified",
             verification_note="Read-back is byte-identical to the payload.",
             after=after,
+            acknowledged=acknowledged,
         )
     return _receipt(
         outcome="READBACK_MISMATCH",
@@ -1117,6 +1178,7 @@ def _set_startup_command(
             f"observed {after['length_bytes']} bytes / {after['sha256']}"
         ),
         after=after,
+        acknowledged=acknowledged,
         success=False,
     )
 

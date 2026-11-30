@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import threading
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -71,6 +72,10 @@ class InvocationContext:
     operation_kind: str
     target: BoundTarget | None
     ownership: BackendOwnership = field(default_factory=BackendOwnership)
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    dispatch_lock: threading.Lock = field(default_factory=threading.Lock)
+    mutation_dispatched: bool = False
+    mutation_dispatch_tracked: bool = False
 
 
 _current_context: ContextVar[InvocationContext | None] = ContextVar(
@@ -602,6 +607,8 @@ class OperationGate:
             _current_context.reset(token)
             completion = context.ownership.completion
             if completion is not None and not completion.done() and leases:
+                with context.dispatch_lock:
+                    context.cancel_event.set()
                 deferred = True
                 self._defer_release(completion, leases)
             if not deferred:

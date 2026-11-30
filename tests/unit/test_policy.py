@@ -166,6 +166,81 @@ async def test_target_concurrency_honors_limit_one():
     assert max_active == 1
 
 
+@pytest.mark.asyncio
+async def test_unstarted_write_deadline_is_not_reported_unknown_and_keeps_permit() -> None:
+    from local_home_devices_mcp.composition import PublicInvocationError, _invoke_public_component
+    from local_home_devices_mcp.policy import register_backend_completion
+
+    runtime = gate()
+    runtime.catalog["mock_set_power"]["extensions"]["timeout_ms"] = 1000
+    runtime.catalog["mock_set_power"]["concurrency"]["queue_limit"] = 0
+    release_worker = asyncio.Event()
+
+    async def callback() -> None:
+        context = current_context()
+        assert context is not None
+        context.mutation_dispatch_tracked = True
+        completion = asyncio.create_task(release_worker.wait())
+        register_backend_completion(completion)
+        await asyncio.Event().wait()
+
+    with pytest.raises(PublicInvocationError) as raised:
+        await _invoke_public_component(
+            runtime,
+            runtime.settings,
+            "mock_set_power",
+            {"identifier": "dev_mock_light", "power": True},
+            POWER_WRITER,
+            callback,
+        )
+    assert raised.value.code == "DEADLINE_EXCEEDED"
+    assert raised.value.unknown_outcome is False
+    assert runtime.concurrency.entry_count == 1
+    with pytest.raises(PolicyError, match="queue is full"):
+        await runtime.invoke_async(
+            "mock_set_power",
+            lambda identifier, power: power,
+            {"identifier": "dev_mock_light", "power": False},
+            POWER_WRITER,
+        )
+    release_worker.set()
+    await asyncio.gather(*tuple(runtime._supervisors))
+    assert runtime.concurrency.entry_count == 0
+
+
+@pytest.mark.asyncio
+async def test_dispatched_write_deadline_is_reported_unknown() -> None:
+    from local_home_devices_mcp.composition import PublicInvocationError, _invoke_public_component
+    from local_home_devices_mcp.policy import register_backend_completion
+
+    runtime = gate()
+    runtime.catalog["mock_set_power"]["extensions"]["timeout_ms"] = 1000
+    release_worker = asyncio.Event()
+
+    async def callback() -> None:
+        context = current_context()
+        assert context is not None
+        context.mutation_dispatch_tracked = True
+        context.mutation_dispatched = True
+        completion = asyncio.create_task(release_worker.wait())
+        register_backend_completion(completion)
+        await asyncio.Event().wait()
+
+    with pytest.raises(PublicInvocationError) as raised:
+        await _invoke_public_component(
+            runtime,
+            runtime.settings,
+            "mock_set_power",
+            {"identifier": "dev_mock_light", "power": True},
+            POWER_WRITER,
+            callback,
+        )
+    assert raised.value.code == "UNKNOWN_OUTCOME"
+    assert raised.value.unknown_outcome is True
+    release_worker.set()
+    await asyncio.gather(*tuple(runtime._supervisors))
+
+
 def test_timeout_above_manifest_budget_is_rejected():
     runtime = gate()
     with pytest.raises(PolicyError, match="timeout_seconds"):

@@ -129,16 +129,7 @@ if tool == "iot_pilot_restart":
 
     _http_session_module._DeviceHttpSession = _PortedSession
     _iot_config_module._DeviceHttpSession = _PortedSession
-
-    class _PortedRequests:
-        def __init__(self, real):
-            self._real = real
-
-        def get(self, url, *args, **kwargs):
-            url = url.replace("http://127.0.0.1/", f"http://127.0.0.1:{mock_port}/")
-            return self._real.get(url, *args, **kwargs)
-
-    _iot_discovery_module.requests = _PortedRequests(_iot_discovery_module.requests)
+    _iot_discovery_module._DeviceHttpSession = _PortedSession
 
     # Targeting shim: the mock device is bound to loopback, which the
     # production validate_address rejects as non-device. Test scaffolding
