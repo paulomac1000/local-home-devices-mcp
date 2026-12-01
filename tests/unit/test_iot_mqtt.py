@@ -299,3 +299,39 @@ class TestMqttWriteGuardDisabled:
             assert data["success"] is False
             assert data["error"]["code"] == "WRITE_DISABLED"
             mock_client.connect.assert_not_called()
+
+
+class TestBrokerCredentialSanitization:
+    """Credential-bearing broker URLs never reach tool output (MQTT-URL finding)."""
+
+    def test_publish_error_sanitizes_credential_bearing_broker(self, monkeypatch):
+        monkeypatch.setattr("tools.iot_mqtt.MQTT_BROKER", "mqtt://broker:pumpPass123@10.0.0.5")
+        monkeypatch.setattr("tools.iot_mqtt.MQTT_PORT", 1883)
+        with patch("tools.iot_mqtt._get_mqtt_client") as mock_client_factory:
+            mock_client = MagicMock()
+            mock_client.connect.side_effect = OSError(
+                "Connection to mqtt://broker:pumpPass123@10.0.0.5:1883 refused"
+            )
+            mock_client_factory.return_value = mock_client
+
+            result = _mqtt_publish("cmnd/x/Power", "ON")
+            data = json.loads(result)
+
+            assert data["success"] is False
+            assert "pumpPass123" not in result
+            assert "***@10.0.0.5:1883" in data["error"]["message"]
+
+    def test_publish_success_sanitizes_broker_field(self, monkeypatch):
+        monkeypatch.setattr("tools.iot_mqtt.MQTT_BROKER", "mqtt://broker:pumpPass123@10.0.0.5")
+        monkeypatch.setattr("tools.iot_mqtt.MQTT_PORT", 1883)
+        with patch("tools.iot_mqtt._get_mqtt_client") as mock_client_factory:
+            mock_client = MagicMock()
+            mock_client.publish.return_value = MagicMock(rc=0)
+            mock_client_factory.return_value = mock_client
+
+            result = _mqtt_publish("cmnd/x/Power", "ON")
+            data = json.loads(result)
+
+            assert data["success"] is True
+            assert "pumpPass123" not in result
+            assert data["data"]["broker"] == "mqtt://***@10.0.0.5:1883"

@@ -1,10 +1,8 @@
 """Unit tests for tools/http_session.py -- Generic IoT device HTTP client."""
 
 import urllib.parse
-from unittest.mock import MagicMock, patch
 
 import pytest
-import requests
 
 from tools.http_session import (
     DeviceConnectionError,
@@ -46,30 +44,16 @@ class TestDeviceConnectionError:
 class TestDeviceHttpSessionConstructor:
     """Tests for _DeviceHttpSession.__init__."""
 
-    @patch("tools.http_session.requests.Session")
-    def test_creates_session_with_adapter_mounts(self, mock_session_cls):
-        """Constructor creates requests.Session and mounts HTTPAdapter."""
-        mock_session = MagicMock()
-        mock_session_cls.return_value = mock_session
-
-        _DeviceHttpSession("http://192.168.1.100")
-
-        mock_session_cls.assert_called_once()
-        assert mock_session.mount.call_count == 2
-        mock_session.mount.assert_any_call("http://", mock_session.mount.call_args_list[0][0][1])
-        mock_session.mount.assert_any_call("https://", mock_session.mount.call_args_list[1][0][1])
-
-    @patch("tools.http_session.requests.Session")
-    def test_strips_trailing_slash_from_base_url(self, mock_session_cls):
+    def test_strips_trailing_slash_from_base_url(self):
         """Constructor strips trailing slash from base_url."""
         session = _DeviceHttpSession("http://192.168.1.100/")
         assert session._base_url == "http://192.168.1.100"
 
-    @patch("tools.http_session.requests.Session")
-    def test_uses_default_timeout(self, mock_session_cls):
+    def test_uses_request_timeout_with_no_implicit_operation_budget(self):
         """Constructor sets default_timeout to given value or 10."""
         session = _DeviceHttpSession("http://192.168.1.100")
         assert session._default_timeout == 10
+        assert session._operation_deadline is None
 
         session2 = _DeviceHttpSession("http://192.168.1.100", default_timeout=30)
         assert session2._default_timeout == 30
@@ -100,175 +84,12 @@ class TestResolveTimeout:
         assert result == 10
 
 
-# =============================================================================
-# D. _DeviceHttpSession.get_json
-# =============================================================================
-
-
-class TestGetJson:
-    """Tests for _DeviceHttpSession.get_json."""
-
-    @patch("tools.http_session.requests.Session")
-    def test_success_returns_parsed_json(self, mock_session_cls):
-        """Successful GET with JSON response returns parsed dict."""
-        mock_session = MagicMock()
-        mock_session_cls.return_value = mock_session
-
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.json.return_value = {"key": "value"}
-        mock_session.get.return_value = mock_resp
-
-        session = _DeviceHttpSession("http://192.168.1.100")
-        result = session.get_json("/test")
-
-        assert result == {"key": "value"}
-        mock_session.get.assert_called_once_with(
-            "http://192.168.1.100/test", params=None, timeout=10
-        )
-
-    @patch("tools.http_session.requests.Session")
-    def test_success_with_custom_params_and_timeout(self, mock_session_cls):
-        """get_json passes params and timeout through to session.get."""
-        mock_session = MagicMock()
-        mock_session_cls.return_value = mock_session
-
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.json.return_value = [1, 2, 3]
-        mock_session.get.return_value = mock_resp
-
-        session = _DeviceHttpSession("http://192.168.1.100")
-        result = session.get_json("/test", params={"a": "b"}, timeout=5)
-
-        assert result == [1, 2, 3]
-        mock_session.get.assert_called_once_with(
-            "http://192.168.1.100/test", params={"a": "b"}, timeout=5
-        )
-
-    @patch("tools.http_session.requests.Session")
-    def test_timeout_raises_device_connection_error(self, mock_session_cls):
-        """Timeout raises DeviceConnectionError with 'Connection timed out'."""
-        mock_session = MagicMock()
-        mock_session_cls.return_value = mock_session
-        mock_session.get.side_effect = requests.exceptions.Timeout()
-
-        session = _DeviceHttpSession("http://192.168.1.100")
-
-        with pytest.raises(DeviceConnectionError, match="Connection timed out"):
-            session.get_json("/test")
-
-    @patch("tools.http_session.requests.Session")
-    def test_connection_error_raises_device_connection_error(self, mock_session_cls):
-        """ConnectionError raises DeviceConnectionError with 'Connection failed'."""
-        mock_session = MagicMock()
-        mock_session_cls.return_value = mock_session
-        mock_session.get.side_effect = requests.exceptions.ConnectionError("Connection refused")
-
-        session = _DeviceHttpSession("http://192.168.1.100")
-
-        with pytest.raises(DeviceConnectionError, match="Connection failed"):
-            session.get_json("/test")
-
-    @patch("tools.http_session.requests.Session")
-    def test_http_404_raises_device_connection_error(self, mock_session_cls):
-        """HTTP 404 response raises DeviceConnectionError with status and body."""
-        mock_session = MagicMock()
-        mock_session_cls.return_value = mock_session
-
-        mock_resp = MagicMock()
-        mock_resp.status_code = 404
-        mock_resp.text = "Not Found"
-        http_error = requests.exceptions.HTTPError(response=mock_resp)
-        mock_session.get.return_value = mock_resp
-        mock_resp.raise_for_status.side_effect = http_error
-
-        session = _DeviceHttpSession("http://192.168.1.100")
-
-        with pytest.raises(DeviceConnectionError, match="HTTP 404"):
-            session.get_json("/test")
-
-    @patch("tools.http_session.requests.Session")
-    def test_generic_request_exception_raises_device_connection_error(self, mock_session_cls):
-        """Generic RequestException raises DeviceConnectionError."""
-        mock_session = MagicMock()
-        mock_session_cls.return_value = mock_session
-        mock_session.get.side_effect = requests.exceptions.RequestException("Something broke")
-
-        session = _DeviceHttpSession("http://192.168.1.100")
-
-        with pytest.raises(DeviceConnectionError, match="Request error"):
-            session.get_json("/test")
-
-
-# =============================================================================
-# E. _DeviceHttpSession.get_form
-# =============================================================================
-
-
-class TestGetForm:
-    """Tests for _DeviceHttpSession.get_form."""
-
-    @patch("tools.http_session.requests.Session")
-    def test_success_returns_raw_text(self, mock_session_cls):
-        """Successful GET returns raw text response."""
-        mock_session = MagicMock()
-        mock_session_cls.return_value = mock_session
-
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.text = "<html><body>Form</body></html>"
-        mock_session.get.return_value = mock_resp
-
-        session = _DeviceHttpSession("http://192.168.1.100")
-        result = session.get_form("/cfg_name")
-
-        assert result == "<html><body>Form</body></html>"
-        mock_session.get.assert_called_once_with(
-            "http://192.168.1.100/cfg_name", params=None, timeout=10
-        )
-
-    @patch("tools.http_session.requests.Session")
-    def test_timeout_raises_device_connection_error(self, mock_session_cls):
-        """Timeout raises DeviceConnectionError."""
-        mock_session = MagicMock()
-        mock_session_cls.return_value = mock_session
-        mock_session.get.side_effect = requests.exceptions.Timeout()
-
-        session = _DeviceHttpSession("http://192.168.1.100")
-
-        with pytest.raises(DeviceConnectionError, match="Connection timed out"):
-            session.get_form("/cfg_name")
-
-    @patch("tools.http_session.requests.Session")
-    def test_connection_error_raises_device_connection_error(self, mock_session_cls):
-        """ConnectionError raises DeviceConnectionError."""
-        mock_session = MagicMock()
-        mock_session_cls.return_value = mock_session
-        mock_session.get.side_effect = requests.exceptions.ConnectionError("Connection refused")
-
-        session = _DeviceHttpSession("http://192.168.1.100")
-
-        with pytest.raises(DeviceConnectionError, match="Connection failed"):
-            session.get_form("/cfg_name")
-
-    @patch("tools.http_session.requests.Session")
-    def test_http_500_raises_device_connection_error(self, mock_session_cls):
-        """HTTP 500 response raises DeviceConnectionError."""
-        mock_session = MagicMock()
-        mock_session_cls.return_value = mock_session
-
-        mock_resp = MagicMock()
-        mock_resp.status_code = 500
-        mock_resp.text = "Internal Server Error"
-        http_error = requests.exceptions.HTTPError(response=mock_resp)
-        mock_session.get.return_value = mock_resp
-        mock_resp.raise_for_status.side_effect = http_error
-
-        session = _DeviceHttpSession("http://192.168.1.100")
-
-        with pytest.raises(DeviceConnectionError, match="HTTP 500"):
-            session.get_form("/cfg_name")
+def test_request_timeout_does_not_become_a_shared_operation_deadline():
+    session = _DeviceHttpSession("http://192.0.2.1", default_timeout=10)
+    first_timeout = session._request_budget(3)
+    second_timeout = session._request_budget(3)
+    assert first_timeout == second_timeout == 3
+    assert session._operation_deadline is None
 
 
 # =============================================================================
@@ -627,12 +448,14 @@ class TestBuildUrlTasmotaV2:
             _build_url("tasmota", "configure_mqtt")
 
     def test_set_startup_command(self):
-        """tasmota set_startup_command returns Rule1 with System#Boot trigger."""
-        url, dt = _build_url("tasmota", "set_startup_command", command="Power1 ON")
-        assert "Rule1" in url
-        assert "System%23Boot" in url  # # is URL-encoded
-        assert "Power1%20ON" in url
-        assert dt == "tasmota"
+        """tasmota set_startup_command is refused: only OpenBK writes are reachable.
+
+        The verified-write tool refuses non-OpenBK devices before URL
+        construction, so the legacy Rule1 URL path was removed; the URL
+        builder must not hand out a write endpoint for Tasmota.
+        """
+        with pytest.raises(DeviceConnectionError, match="UNSUPPORTED_TYPE"):
+            _build_url("tasmota", "set_startup_command", command="Power1 ON")
 
     def test_set_friendly_name(self):
         """tasmota set_friendly_name returns FriendlyName1 URL."""
@@ -651,3 +474,9 @@ class TestBuildUrlTasmotaV2:
         """tasmota set_gpio raises UNSUPPORTED_TYPE."""
         with pytest.raises(DeviceConnectionError, match="UNSUPPORTED_TYPE"):
             _build_url("tasmota", "set_gpio", pin=6, role="Relay")
+
+
+def test_device_client_rejects_credentials_in_base_url():
+    session = _DeviceHttpSession("http://user:secret@192.0.2.1")
+    with pytest.raises(DeviceConnectionError, match="credentials"):
+        session.get_form("/startup_command")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import os
 from dataclasses import dataclass
+from dataclasses import replace as dataclass_replace
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -87,6 +88,10 @@ class Settings:
     http_queue_limit: int = 32
     http_queue_wait_ms: int = 1000
     http_ingress_timeout_ms: int = 5000
+    pilot_mutations_enabled: bool = False
+    pilot_mutation_targets: tuple[str, ...] = ()
+    pilot_mutation_grant_json: str | None = None
+    pilot_grant_ledger_path: Path | None = None
 
     @property
     def is_loopback(self) -> bool:
@@ -400,6 +405,21 @@ def load_settings() -> Settings:
             minimum=100,
             maximum=60_000,
         ),
+        pilot_mutations_enabled=_bool("MCP_PILOT_MUTATIONS_ENABLED", False),
+        pilot_mutation_targets=_csv("MCP_PILOT_MUTATION_TARGETS"),
+        pilot_mutation_grant_json=os.getenv("MCP_PILOT_MUTATION_GRANT") or None,
     )
     settings.validate()
+    ledger_env = os.getenv("MCP_PILOT_GRANT_LEDGER")
+    settings = dataclass_replace(
+        settings,
+        pilot_grant_ledger_path=(
+            Path(ledger_env)
+            if ledger_env
+            else Path(settings.artifact_root) / "pilot-grant-ledger.json"
+        ),
+    )
+    from local_home_devices_mcp.pilot_grant import parse_grant, set_active_grant
+
+    set_active_grant(parse_grant(settings.pilot_mutation_grant_json, "MCP_PILOT_MUTATION_GRANT"))
     return settings

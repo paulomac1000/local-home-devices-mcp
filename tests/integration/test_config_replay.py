@@ -335,11 +335,11 @@ class TestTasmotaReplay:
                 "iot_set_startup_command",
                 identifier="192.0.2.100",
                 command="Power1 ON",
+                expected_current_sha256="a" * 64,
             )
-            assert data["success"] is True
-            mock_session.get_form.assert_called_once()
-            url_path = mock_session.get_form.call_args[0][0]
-            assert "Rule1" in url_path
+            assert data["success"] is False
+            assert data["error"]["code"] == "UNSUPPORTED_TYPE"
+            mock_session.get_form.assert_not_called()
 
 
 # ============================================================================

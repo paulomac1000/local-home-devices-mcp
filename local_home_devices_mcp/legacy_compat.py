@@ -42,6 +42,28 @@ class _ContextSlot:
         self._value.set(value)
 
 
+_CANONICAL_OUTCOME_VERIFIED = frozenset({"NO_CHANGE_VERIFIED", "APPLIED_VERIFIED"})
+_CANONICAL_OUTCOMES = _CANONICAL_OUTCOME_VERIFIED | frozenset(
+    {
+        "ACK_SCHEDULED",
+        "REFUSED_NO_MUTATION",
+        "APPLIED_UNVERIFIED",
+        "MUTATION_OUTCOME_UNKNOWN",
+        "READBACK_MISMATCH",
+    }
+)
+
+
+def _canonical_outcome_of(payload: dict[str, Any]) -> str | None:
+    outcome = payload.get("outcome")
+    if not isinstance(outcome, str):
+        error = payload.get("error")
+        outcome = error.get("outcome") if isinstance(error, dict) else None
+    if isinstance(outcome, str) and outcome in _CANONICAL_OUTCOMES:
+        return outcome
+    return None
+
+
 def normalize_legacy_result(value: Any) -> Any:
     if not isinstance(value, str):
         return value
@@ -51,6 +73,20 @@ def normalize_legacy_result(value: Any) -> Any:
         return value
     if not isinstance(payload, dict) or "success" not in payload:
         return payload
+
+    # Canonical pilot receipts carry a recognized outcome and are returned
+    # as structured results: an ACK/refusal/ambiguous receipt is never
+    # converted into a generic exception. success:true is reserved for the
+    # two verified outcomes; a disagreement is an internal contract failure.
+    outcome = _canonical_outcome_of(payload)
+    if outcome is not None:
+        if (outcome in _CANONICAL_OUTCOME_VERIFIED) != bool(payload.get("success")):
+            raise LegacyToolFailure(
+                "INTERNAL_CONTRACT_ERROR",
+                f"canonical outcome {outcome} contradicts success={payload.get('success')}",
+            )
+        return payload
+
     if payload.get("success") is False:
         error = payload.get("error") or {}
         raise LegacyToolFailure(

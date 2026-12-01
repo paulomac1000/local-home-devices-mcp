@@ -81,3 +81,59 @@ def test_in_memory_gate_governs_mock_catalog(monkeypatch) -> None:
     assert "artifact_read" in gate.catalog
     assert MOCK_TOOLS.issubset(gate.catalog)
     assert mcp_server is not None
+
+
+def test_real_catalogue_routes_startup_tools_through_the_same_gate(monkeypatch) -> None:
+    """Governance parity for the ported startup tools (in-memory, no transport claim).
+
+    The ported capabilities ride the identical catalogue normalization, policy
+    gate, and manifest contract as every other tool. Composition itself is not
+    exercised here in non-mock mode because build_server permanently installs
+    legacy-safety wrappers (install_legacy_safety) that would leak into other
+    tests; registration↔manifest parity is pinned by
+    tests/compliance/test_registration_coverage.py and real transports run in
+    mock mode under tests/compliance/test_real_transports.py.
+    """
+    from local_home_devices_mcp.pilot_grant import set_active_grant
+
+    set_active_grant(None)
+
+    from local_home_devices_mcp.manifests import is_runtime_active, normalize_catalog
+    from local_home_devices_mcp.policy import OperationGate, PolicyError, Principal
+    from local_home_devices_mcp.public_catalog import build_public_catalog
+    from tools.constants import TOOL_MANIFESTS
+
+    for var in (
+        "MCP_PILOT_MUTATIONS_ENABLED",
+        "MCP_PILOT_MUTATION_GRANT",
+        "MCP_PILOT_MUTATION_TARGETS",
+        "ENABLE_WRITE_OPERATIONS",
+        "ENABLE_DANGEROUS_OPERATIONS",
+        "MCP_MOCK_MODE",
+        "MCP_TRANSPORT",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    catalogue = build_public_catalog(TOOL_MANIFESTS)
+    settings = load_settings()
+    gate = OperationGate(settings, catalogue, target_resolver=None)
+
+    read_manifest = gate.catalog["iot_get_startup_config"]
+    write_manifest = gate.catalog["iot_set_startup_command"]
+    assert is_runtime_active(normalize_catalog(TOOL_MANIFESTS)["iot_get_startup_config"])
+    assert is_runtime_active(read_manifest)
+    assert is_runtime_active(write_manifest)
+    assert read_manifest["extensions"]["component_kind"] == "tool"
+    assert write_manifest["extensions"]["component_kind"] == "tool"
+    assert read_manifest["operation_kind"] == "read"
+    assert write_manifest["operation_kind"] == "write"
+
+    admin = Principal("local", frozenset({"devices:admin"}), "stdio")
+    with pytest.raises(PolicyError, match="pilot mutation is disabled"):
+        gate.authorize(
+            "iot_set_startup_command",
+            {"identifier": "dev_x", "expected_current_sha256": "a" * 64},
+            admin,
+        )
+    gate.authorize("iot_get_startup_config", {"identifier": "dev_x"}, admin)
+    set_active_grant(None)

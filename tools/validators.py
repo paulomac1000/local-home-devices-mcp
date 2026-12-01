@@ -182,6 +182,84 @@ def validate_mqtt_port(port: int) -> int:
 
 
 def validate_positive_int(value: int, name: str) -> int:
+    """Validate that a value is a positive integer."""
     if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
         raise ValidationError(f"{name} must be a positive integer")
+    return value
+
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def validate_sha256_hex(value: str | None, name: str) -> str:
+    """Validate that a value is a lowercase 64-character SHA-256 hex digest.
+
+    Args:
+        value: The value to validate.
+        name: Parameter name for error messages.
+
+    Returns:
+        The validated, stripped digest string.
+
+    Raises:
+        ValidationError: If the value is not a 64-character hex string.
+    """
+    if value is None:
+        raise ValidationError(f"{name} is required and must be a 64-character SHA-256 hex digest")
+    value = value.strip().lower()
+    if not _SHA256_HEX_RE.match(value):
+        raise ValidationError(
+            f"{name} must be a 64-character lowercase SHA-256 hex digest, "
+            f"got {len(value)} characters"
+        )
+    return value
+
+
+def validate_ascii_command_payload(value: str | None, name: str, max_length: int) -> str:
+    """Validate a raw command payload that must survive a lossless device round trip.
+
+    The payload is returned exactly as provided (never stripped) because every
+    byte is significant for byte-exact read-back verification.
+
+    Args:
+        value: The raw payload.
+        name: Parameter name for error messages.
+        max_length: Maximum payload length in bytes.
+
+    Returns:
+        The payload unchanged.
+
+    Raises:
+        ValidationError: If the payload is empty, whitespace-only, non-ASCII,
+            contains control characters or double quotes, or exceeds
+            max_length bytes. Double quotes are rejected because the
+            device's HTML read-back renders the value unescaped inside a
+            double-quoted attribute, which would make the bytes ambiguous.
+    """
+    if value is None or value == "":
+        raise ValidationError(f"{name} is required and must not be empty")
+    if not value.strip():
+        raise ValidationError(f"{name} must not be whitespace-only")
+    if not value.isascii():
+        raise ValidationError(
+            f"{name} must be pure ASCII; non-ASCII bytes cannot round-trip losslessly"
+        )
+    for char in value:
+        code = ord(char)
+        if code < 0x20 or code == 0x7F:
+            raise ValidationError(
+                f"{name} contains control character 0x{code:02X}; "
+                "control characters cannot round-trip losslessly"
+            )
+        if char == '"':
+            raise ValidationError(
+                f"{name} must not contain double quotes; the device read-back "
+                "renders values unescaped inside a double-quoted HTML attribute"
+            )
+    length = len(value.encode("ascii"))
+    if length > max_length:
+        raise ValidationError(
+            f"{name} is {length} bytes; the firmware limit is {max_length} bytes. "
+            "The device would silently truncate the value."
+        )
     return value

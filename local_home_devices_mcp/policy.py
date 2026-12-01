@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import threading
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, TypeVar
 
+from tools.validators import ValidationError as ToolsValidationError
+
+from . import pilot_grant
 from .config import Settings
 from .manifests import (
     ManifestError,
@@ -67,6 +72,10 @@ class InvocationContext:
     operation_kind: str
     target: BoundTarget | None
     ownership: BackendOwnership = field(default_factory=BackendOwnership)
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    dispatch_lock: threading.Lock = field(default_factory=threading.Lock)
+    mutation_dispatched: bool = False
+    mutation_dispatch_tracked: bool = False
 
 
 _current_context: ContextVar[InvocationContext | None] = ContextVar(
@@ -262,7 +271,13 @@ class OperationGate:
             )
 
         operation = str(manifest["operation_kind"])
-        if operation in {"write", "destructive"} and not self.settings.write_enabled:
+        extensions = manifest.get("extensions")
+        is_pilot_mutation = isinstance(extensions, Mapping) and bool(
+            extensions.get("pilot_mutation")
+        )
+        if is_pilot_mutation:
+            self._authorize_pilot_grant(capability_name, arguments)
+        elif operation in {"write", "destructive"} and not self.settings.write_enabled:
             raise PolicyError("write operations are disabled by the operator")
         if (
             operation == "destructive" or manifest["risk"] == "critical"
@@ -356,6 +371,97 @@ class OperationGate:
             return
         if principal.target_ids is not None and target.target_id not in principal.target_ids:
             raise PolicyError(f"principal is not authorized for target: {target.target_id}")
+
+    def _authorize_pilot_target(self, capability_name: str, target: BoundTarget | None) -> None:
+        manifest = self.catalog.get(capability_name)
+        if not manifest:
+            return
+        extensions = manifest.get("extensions")
+        if not (isinstance(extensions, Mapping) and extensions.get("pilot_mutation")):
+            return
+        grant = pilot_grant.get_active_grant()
+        if grant is not None:
+            if target is None or target.target_id != grant.target_id:
+                raise PolicyError(
+                    "pilot grant binds a different target identity: "
+                    f"grant={grant.target_id}, resolved="
+                    f"{target.target_id if target else '<no target>'}"
+                )
+            return
+        allowed = self.settings.pilot_mutation_targets
+        if not allowed:
+            return
+        target_id = target.target_id if target else None
+        if target_id is None or target_id not in allowed:
+            raise PolicyError(
+                "pilot mutations are restricted to explicit targets "
+                f"(MCP_PILOT_MUTATION_TARGETS); "
+                f"{target_id if target_id else '<no target>'} is not in the allowlist"
+            )
+
+    def _authorize_pilot_grant(self, capability_name: str, arguments: Mapping[str, Any]) -> None:
+        from local_home_devices_mcp.pilot_grant import (
+            GrantConsumedError,
+            LedgerUnavailableError,
+            check_argument_bind,
+            check_not_expired,
+            check_token,
+            consume_operation,
+        )
+
+        if not self.settings.pilot_mutations_enabled:
+            raise PolicyError(
+                "pilot mutation is disabled by the operator "
+                "(set MCP_PILOT_MUTATIONS_ENABLED=1 to authorize this capability)"
+            )
+        grant = pilot_grant.get_active_grant()
+        if grant is None:
+            raise PolicyError(
+                "pilot mutation mode is enabled but no operator grant is configured "
+                "(set MCP_PILOT_MUTATION_GRANT); refusing to mutate without a bound grant"
+            )
+        try:
+            check_token(arguments.get("pilot_grant_token"), grant)
+            check_not_expired(grant, datetime.now(UTC))
+            if grant.operation != capability_name:
+                raise PolicyError(
+                    f"pilot grant binds operation {grant.operation!r}, not {capability_name!r}"
+                )
+            extensions = self.catalog[capability_name].get("extensions")
+            extensions = extensions if isinstance(extensions, Mapping) else {}
+            expected_argument = str(
+                extensions.get("pilot_expected_before_argument") or "expected_current_sha256"
+            )
+            payload_argument: str | None = None
+            payload_argument_value = extensions.get("pilot_payload_argument")
+            if payload_argument_value:
+                payload_argument = str(payload_argument_value)
+            elif grant.payload_sha256 is not None:
+                raise PolicyError(
+                    "pilot grant binds a payload digest, but this capability carries "
+                    "no payload argument; unsupported grant configuration"
+                )
+            check_argument_bind(
+                grant,
+                dict(arguments),
+                expected_before_argument=expected_argument,
+                payload_argument=payload_argument,
+            )
+            channel_argument = extensions.get("pilot_channel_argument")
+            if channel_argument:
+                channel_value = extensions.get("pilot_channel_value")
+                supplied = arguments.get(str(channel_argument))
+                if supplied != channel_value:
+                    raise PolicyError(
+                        f"pilot grant binds this capability to "
+                        f"{channel_argument}={channel_value!r}; refusing "
+                        f"{supplied!r} without consuming the grant"
+                    )
+            consume_operation(grant, self.settings.pilot_grant_ledger_path)
+        except GrantConsumedError as exc:
+            raise PolicyError(str(exc)) from exc
+        except (LedgerUnavailableError, ValueError, ToolsValidationError) as exc:
+            raise PolicyError(str(exc)) from exc
 
     @staticmethod
     def _concurrency_key(
@@ -485,6 +591,7 @@ class OperationGate:
                 self.authorize(capability_name, arguments, principal)
                 target = await self._resolve_target(arguments, principal)
                 self.authorize_target(target, principal)
+                self._authorize_pilot_target(capability_name, target)
                 context.target = target
                 leases = await self._acquire_permits(
                     manifest,
@@ -500,6 +607,8 @@ class OperationGate:
             _current_context.reset(token)
             completion = context.ownership.completion
             if completion is not None and not completion.done() and leases:
+                with context.dispatch_lock:
+                    context.cancel_event.set()
                 deferred = True
                 self._defer_release(completion, leases)
             if not deferred:
