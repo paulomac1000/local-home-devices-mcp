@@ -1,6 +1,7 @@
 """Integration tests - OpenHASP live panel at 192.168.1.100 + mocked Telnet."""
 
 import json
+import os
 import socket
 from unittest.mock import MagicMock, patch
 
@@ -19,13 +20,11 @@ def _panel_reachable():
         return False
 
 
-pytestmark = [
-    pytest.mark.integration,
-    pytest.mark.skipif(
-        not _panel_reachable(),
-        reason=f"OpenHASP panel not reachable at {PANEL_IP}",
-    ),
-]
+pytestmark = pytest.mark.integration
+_real_system_gate = pytest.mark.skipif(
+    os.getenv("RUN_REAL_SYSTEM_TESTS") != "1" or not _panel_reachable(),
+    reason=f"OpenHASP panel not enabled for real-system testing at {PANEL_IP}",
+)
 
 
 def _get_result(mcp_client, tool_name, **kwargs):
@@ -38,6 +37,11 @@ def _get_result(mcp_client, tool_name, **kwargs):
 # =============================================================================
 
 
+@pytest.mark.real_system
+@pytest.mark.skipif(
+    os.getenv("RUN_REAL_SYSTEM_TESTS") != "1" or not _panel_reachable(),
+    reason=f"OpenHASP panel not enabled for real-system testing at {PANEL_IP}",
+)
 class TestOpenHASPLiveRead:
     def test_detect_live(self, mcp_client):
         data = _get_result(mcp_client, "openhasp_detect", ip_address=PANEL_IP)
@@ -365,6 +369,8 @@ class TestOpenHASPWriteTools:
             assert data["data"]["backlight_state"] == {"state": "on", "brightness": 255}
             assert data["data"]["tft_driver"] == "ST7796"
 
+    @pytest.mark.real_system
+    @_real_system_gate
     def test_iot_get_device_power_openhasp(self, mcp_client):
         with patch("tools.openhasp.telnet.OpenHASPTelnet") as mock_tn_cls:
             mock_telnet = MagicMock()
@@ -377,6 +383,8 @@ class TestOpenHASPWriteTools:
             assert data["data"]["device_type"] == "openhasp"
             assert data["data"]["state"] == "ON"
 
+    @pytest.mark.real_system
+    @_real_system_gate
     def test_iot_set_power_openhasp(self, mcp_client):
         with patch("tools.openhasp.telnet.OpenHASPTelnet") as mock_tn_cls:
             mock_telnet = MagicMock()
@@ -388,6 +396,8 @@ class TestOpenHASPWriteTools:
             assert data["data"]["device_type"] == "openhasp"
             mock_telnet.idle_off.assert_called_once()
 
+    @pytest.mark.real_system
+    @_real_system_gate
     def test_iot_set_brightness_openhasp(self, mcp_client):
         with patch("tools.openhasp.telnet.OpenHASPTelnet") as mock_tn_cls:
             mock_telnet = MagicMock()
@@ -400,6 +410,8 @@ class TestOpenHASPWriteTools:
             assert data["data"]["brightness"] == 50
             assert data["data"]["raw_brightness"] == 127
 
+    @pytest.mark.real_system
+    @_real_system_gate
     def test_iot_get_wifi_config_openhasp(self, mcp_client):
         with patch("tools.openhasp.http_client.OpenHASPHTTPClient") as mock_http_cls:
             mock_client = MagicMock()
@@ -411,6 +423,8 @@ class TestOpenHASPWriteTools:
             assert data["data"]["device_type"] == "openhasp"
             assert data["data"]["wifi"]["ssid"] == "TestWiFi"
 
+    @pytest.mark.real_system
+    @_real_system_gate
     def test_iot_restart_device_openhasp(self, mcp_client):
         with patch("tools.openhasp.telnet.OpenHASPTelnet") as mock_tn_cls:
             mock_telnet = MagicMock()
