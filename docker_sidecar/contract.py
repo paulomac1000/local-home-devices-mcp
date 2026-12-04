@@ -6,7 +6,7 @@ from typing import Final, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 TARGET_ID: Final = "hikvision-doorbell"
-ALLOWED_OPERATIONS: Final = frozenset({"status", "logs", "restart"})
+ALLOWED_OPERATIONS: Final = frozenset({"status", "logs"})
 _SINCE_PATTERN: Final = r"^[1-9][0-9]{0,2}[smh]$"
 
 
@@ -16,7 +16,7 @@ class InvalidRequest(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class SidecarRequest:
-    operation: Literal["status", "logs", "restart"]
+    operation: Literal["status", "logs"]
     target: Literal["hikvision-doorbell"]
     since: str = "1h"
     tail: int = 100
@@ -25,7 +25,7 @@ class SidecarRequest:
 class _RequestPayload(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    operation: Literal["status", "logs", "restart"]
+    operation: Literal["status", "logs"]
     target: Literal["hikvision-doorbell"]
     since: str = Field(default="1h", pattern=_SINCE_PATTERN)
     tail: int = Field(default=100, strict=True, ge=1, le=200)

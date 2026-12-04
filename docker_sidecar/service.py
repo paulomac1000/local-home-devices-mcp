@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-import os
+import json
 import re
-from typing import Final, Protocol, TypedDict, assert_never
+from typing import Final, Literal, Protocol, TypedDict, assert_never
 
 from docker_sidecar.contract import TARGET_ID, SidecarRequest
 
@@ -33,23 +33,23 @@ class StatusResult(TypedDict):
     health: str
 
 
+class LogEvent(TypedDict):
+    stream: Literal["stdout", "stderr"]
+    timestamp: str
+    message: str
+
+
 class LogsResult(TypedDict):
-    logs: str
+    events: list[LogEvent]
 
 
-class RestartResult(TypedDict):
-    success: bool
-
-
-SidecarResult = StatusResult | LogsResult | RestartResult
+SidecarResult = StatusResult | LogsResult
 
 
 class DockerApi(Protocol):
     def inspect(self, container: str, *, timeout: float) -> ContainerState: ...
 
-    def logs(self, container: str, since: str, tail: int, *, timeout: float) -> str: ...
-
-    def restart(self, container: str, *, timeout: float) -> bool: ...
+    def logs(self, container: str, since: str, tail: int, *, timeout: float) -> list[LogEvent]: ...
 
 
 class DockerOperations:
@@ -69,23 +69,32 @@ class DockerOperations:
                     "health": str(state.get("health", "no_healthcheck"))[:32],
                 }
             case "logs":
-                raw_logs = self._client.logs(TARGET_ID, request.since, request.tail, timeout=1.5)
-                safe_lines = [
-                    line
-                    for line in raw_logs.splitlines()
-                    if any(marker in line for marker in _SAFE_LOG_MARKERS)
-                    or _DOOR_UNLOCK_PATTERN.search(line)
-                ]
-                safe_logs = "\n".join(
-                    _SECRET_PATTERN.sub(r"\1<REDACTED>", line) for line in safe_lines
-                )
-                encoded = safe_logs.encode()[:_MAX_LOG_BYTES]
-                return {"logs": encoded.decode("utf-8", errors="replace")}
-            case "restart":
-                if os.getenv("DOCKER_SIDECAR_ALLOW_RESTART") != "1":
-                    raise PermissionError("restart is disabled by operator policy")
-                if not self._client.restart(TARGET_ID, timeout=1.5):
-                    return {"success": False}
-                return {"success": True}
+                events = self._client.logs(TARGET_ID, request.since, request.tail, timeout=1.5)
+                safe_events: list[LogEvent] = []
+                for event in events:
+                    if not (
+                        any(marker in event["message"] for marker in _SAFE_LOG_MARKERS)
+                        or _DOOR_UNLOCK_PATTERN.search(event["message"])
+                    ):
+                        continue
+                    safe_event: LogEvent = {
+                        "stream": event["stream"],
+                        "timestamp": event["timestamp"],
+                        "message": _SECRET_PATTERN.sub(r"\1<REDACTED>", event["message"])[
+                            :_MAX_LOG_BYTES
+                        ],
+                    }
+                    safe_events.append(safe_event)
+                encoded_events: list[LogEvent] = []
+                remaining = _MAX_LOG_BYTES - len(b'{"events":[]}')
+                for event in safe_events:
+                    size = len(json.dumps(event, separators=(",", ":")).encode("utf-8"))
+                    if encoded_events:
+                        size += 1
+                    if size > remaining:
+                        break
+                    encoded_events.append(event)
+                    remaining -= size
+                return {"events": encoded_events}
             case unreachable:
                 assert_never(unreachable)
