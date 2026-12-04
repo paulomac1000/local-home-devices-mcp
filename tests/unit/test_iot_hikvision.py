@@ -78,42 +78,26 @@ class TestHikvisionDockerClient:
     def test_container_running(self):
         from tools.hikvision.docker_client import get_container_status
 
-        with patch("tools.hikvision.docker_client._docker_request") as mock_req:
-            mock_req.return_value = (
-                200,
-                json.dumps(
-                    {
-                        "State": {
-                            "Running": True,
-                            "Status": "running",
-                            "StartedAt": "2026-06-01T18:43:11Z",
-                            "Health": {"Status": "healthy"},
-                        }
-                    }
-                ),
-            )
+        with patch("tools.hikvision.sidecar_client._call") as mock_call:
+            mock_call.return_value = {
+                "running": True,
+                "status": "running",
+                "started_at": "2026-06-01T18:43:11Z",
+                "health": "healthy",
+            }
             result = get_container_status()
             assert result["running"] is True
             assert result["status"] == "running"
             assert result["health"] == "healthy"
 
-    def test_container_not_found(self):
-        from tools.hikvision.docker_client import get_container_status
+    def test_invalid_sidecar_status_is_rejected(self):
+        from tools.hikvision.docker_client import SidecarProtocolError, get_container_status
 
-        with patch("tools.hikvision.docker_client._docker_request") as mock_req:
-            mock_req.return_value = (404, "")
-            result = get_container_status()
-            assert result["running"] is False
-            assert result["status"] == "not_found"
-
-    def test_container_error(self):
-        from tools.hikvision.docker_client import get_container_status
-
-        with patch("tools.hikvision.docker_client._docker_request") as mock_req:
-            mock_req.return_value = None
-            result = get_container_status()
-            assert result["running"] is False
-            assert result["status"] == "not_found"
+        with (
+            patch("tools.hikvision.sidecar_client._call", return_value={"State": {}}),
+            pytest.raises(SidecarProtocolError),
+        ):
+            get_container_status()
 
     def test_count_vmd_events_with_events(self):
         from tools.hikvision.docker_client import count_vmd_events
@@ -153,29 +137,21 @@ class TestHikvisionDockerClient:
             assert result["call_count"] == 0
             assert result["has_calls"] is False
 
-    def test_restart_container_success(self):
-        from tools.hikvision.docker_client import restart_container
-
-        with patch("tools.hikvision.docker_client._docker_request") as mock_req:
-            mock_req.return_value = (204, "")
-            result = restart_container()
-            assert result["success"] is True
-
-    def test_restart_container_failure(self):
-        from tools.hikvision.docker_client import restart_container
-
-        with patch("tools.hikvision.docker_client._docker_request") as mock_req:
-            mock_req.return_value = (500, "error")
-            result = restart_container()
-            assert result["success"] is False
-
     def test_get_container_logs_success(self):
         from tools.hikvision.docker_client import get_container_logs
 
-        with patch("tools.hikvision.docker_client._docker_request") as mock_req:
-            mock_req.return_value = (200, "log line 1\nlog line 2\n")
+        response = MagicMock(status_code=200)
+        response.headers = {"Content-Length": "24"}
+        response.iter_content.return_value = [b'{"logs":"Doorbell ringing\\n"}']
+        context = MagicMock()
+        context.principal.scopes = frozenset({"devices:read"})
+        with (
+            patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_TOKEN": "test-secret"}),
+            patch("tools.hikvision.sidecar_client.current_context", return_value=context),
+            patch("tools.hikvision.sidecar_client.requests.post", return_value=response),
+        ):
             result = get_container_logs(since="1h", tail=50)
-            assert "log line 1" in result
+            assert "Doorbell ringing" in result
 
 
 class TestHikvisionISAPIClient:
@@ -783,60 +759,77 @@ class TestHikvisionToolRegistration:
 
 
 class TestHikvisionDockerClientDeep:
-    def test_decode_chunked_normal(self):
-        from tools.hikvision.docker_client import _decode_chunked
+    def test_get_container_status_invalid_response(self):
+        from tools.hikvision.docker_client import SidecarProtocolError, get_container_status
 
-        assert _decode_chunked("5\r\nhello\r\n0\r\n\r\n") == "hello"
+        with (
+            patch("tools.hikvision.sidecar_client._call", return_value={"State": {}}),
+            pytest.raises(SidecarProtocolError),
+        ):
+            get_container_status()
 
-    def test_decode_chunked_empty(self):
-        from tools.hikvision.docker_client import _decode_chunked
+    def test_get_container_logs_sidecar_failure(self):
+        from tools.hikvision.docker_client import SidecarProtocolError, get_container_logs
 
-        assert _decode_chunked("") == ""
+        response = MagicMock(status_code=500)
+        context = MagicMock()
+        context.principal.scopes = frozenset({"devices:read"})
+        with (
+            patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_TOKEN": "test-secret"}),
+            patch("tools.hikvision.sidecar_client.current_context", return_value=context),
+            patch("tools.hikvision.sidecar_client.requests.post", return_value=response),
+            pytest.raises(SidecarProtocolError),
+        ):
+            get_container_logs(since="1h")
 
-    def test_decode_chunked_no_chunks(self):
-        from tools.hikvision.docker_client import _decode_chunked
+    def test_get_container_logs_sidecar_unavailable(self):
+        from requests import ConnectionError
 
-        assert _decode_chunked("plain text") == "plain text"
+        from tools.hikvision.docker_client import SidecarUnavailable, get_container_logs
 
-    def test_get_container_status_invalid_json(self):
-        from tools.hikvision.docker_client import get_container_status
+        context = MagicMock()
+        context.principal.scopes = frozenset({"devices:read"})
+        with (
+            patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_TOKEN": "test-secret"}),
+            patch("tools.hikvision.sidecar_client.current_context", return_value=context),
+            patch(
+                "tools.hikvision.sidecar_client.requests.post",
+                side_effect=ConnectionError,
+            ),
+            pytest.raises(SidecarUnavailable),
+        ):
+            get_container_logs(since="1h")
 
-        with patch("tools.hikvision.docker_client._docker_request") as mock_req:
-            mock_req.return_value = (200, "not json")
-            result = get_container_status()
-            assert result["running"] is False
+    def test_restart_default_policy_blocks_before_sidecar_io(self):
+        from tools.hikvision.docker_client import SidecarAuthorizationError, restart_container
 
-    def test_get_container_logs_error(self):
-        from tools.hikvision.docker_client import get_container_logs
+        context = MagicMock()
+        context.principal.scopes = frozenset({"devices:admin"})
+        context.operation_kind = "destructive"
+        context.settings.write_enabled = True
+        with (
+            patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_ALLOW_RESTART": "0"}),
+            patch("tools.hikvision.sidecar_client.current_context", return_value=context),
+            patch("tools.hikvision.sidecar_client.requests.post") as request,
+            pytest.raises(SidecarAuthorizationError),
+        ):
+            restart_container()
+        request.assert_not_called()
 
-        with patch("tools.hikvision.docker_client._docker_request") as mock_req:
-            mock_req.return_value = (500, "server error")
-            result = get_container_logs(since="1h")
-            assert "HTTP 500" in result
-
-    def test_get_container_logs_unreachable(self):
-        from tools.hikvision.docker_client import get_container_logs
-
-        with patch("tools.hikvision.docker_client._docker_request") as mock_req:
-            mock_req.return_value = None
-            result = get_container_logs(since="1h")
-            assert "unreachable" in result.lower()
-
-    def test_restart_container_unreachable(self):
-        from tools.hikvision.docker_client import restart_container
-
-        with patch("tools.hikvision.docker_client._docker_request") as mock_req:
-            mock_req.return_value = None
-            result = restart_container()
-            assert result["success"] is False
-
-    def test_count_vmd_events_direct(self):
+    def test_event_counts_read_bounded_logs(self):
         from tools.hikvision.docker_client import count_vmd_events
 
         with patch("tools.hikvision.docker_client.get_container_logs") as mock_logs:
             mock_logs.return_value = "2026-06-01 Motion detected from Gate\n"
             result = count_vmd_events(since="4h")
             assert result["vmd_count"] == 1
+
+    def test_non_event_status_is_not_rewritten_as_missing_container(self):
+        from tools.hikvision.docker_client import get_container_status
+
+        response = {"running": True, "status": "running", "started_at": "", "health": "healthy"}
+        with patch("tools.hikvision.sidecar_client._call", return_value=response):
+            assert get_container_status() == response
 
 
 FAKE_ALARM_SERVER_XML = (
