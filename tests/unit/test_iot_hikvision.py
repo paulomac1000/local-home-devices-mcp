@@ -140,16 +140,12 @@ class TestHikvisionDockerClient:
     def test_get_container_logs_success(self):
         from tools.hikvision.docker_client import get_container_logs
 
-        response = MagicMock(status_code=200)
-        response.headers = {"Content-Length": "24"}
-        response.iter_content.return_value = [b'{"logs":"Doorbell ringing\\n"}']
-        context = MagicMock()
-        context.principal.scopes = frozenset({"devices:read"})
-        with (
-            patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_TOKEN": "test-secret"}),
-            patch("tools.hikvision.sidecar_client.current_context", return_value=context),
-            patch("tools.hikvision.sidecar_client.requests.post", return_value=response),
-        ):
+        event = {
+            "stream": "stdout",
+            "timestamp": "2026-12-04T10:00:00Z",
+            "message": "Doorbell ringing",
+        }
+        with patch("tools.hikvision.sidecar_client._call", return_value={"events": [event]}):
             result = get_container_logs(since="1h", tail=50)
             assert "Doorbell ringing" in result
 
@@ -383,22 +379,6 @@ class TestHikvisionTools:
             result = _hikvision_check_vmd(since="4h")
             assert '"isapi_healthy": true' in result
 
-    def test_restart_container_success(self):
-        from tools.iot_hikvision import _hikvision_restart_container
-
-        with patch("tools.iot_hikvision.restart_container") as mock:
-            mock.return_value = {"success": True, "message": "restarted"}
-            result = _hikvision_restart_container()
-            assert '"success": true' in result
-
-    def test_restart_container_error(self):
-        from tools.iot_hikvision import _hikvision_restart_container
-
-        with patch("tools.iot_hikvision.restart_container") as mock:
-            mock.return_value = {"success": False, "message": "docker error"}
-            result = _hikvision_restart_container()
-            assert '"DOCKER_ERROR"' in result
-
     def test_device_info_success(self):
         from tools.iot_hikvision import _hikvision_device_info
 
@@ -631,9 +611,10 @@ class TestHikvisionToolRegistration:
             register_hikvision_tools(mock_mcp)
         return mock_mcp
 
-    def test_all_fourteen_tools_registered(self, mcp):
+    def test_thirteen_tools_registered_without_container_restart(self, mcp):
         hik_tools = [n for n in mcp._tools if n.startswith("hikvision_")]
-        assert len(hik_tools) == 14
+        assert len(hik_tools) == 13
+        assert "hikvision_restart_container" not in mcp._tools
 
     def test_eight_isapi_tools_when_docker_unavailable(self):
         from tools.iot_hikvision import register_hikvision_tools
@@ -694,12 +675,8 @@ class TestHikvisionToolRegistration:
             result = mcp.get_tool("hikvision_check_vmd")()
             assert json.loads(result)["success"] is True
 
-    def test_restart_container_write_guard(self, mcp):
-        with patch(
-            "tools.iot_hikvision.check_write_enabled", side_effect=Exception("write disabled")
-        ):
-            result = mcp.get_tool("hikvision_restart_container")()
-            assert json.loads(result)["success"] is False
+    def test_restart_container_tool_is_not_registered(self, mcp):
+        assert mcp.get_tool("hikvision_restart_container") is None
 
     def test_open_gate_write_guard(self, mcp):
         with patch(
@@ -769,52 +746,38 @@ class TestHikvisionDockerClientDeep:
             get_container_status()
 
     def test_get_container_logs_sidecar_failure(self):
-        from tools.hikvision.docker_client import SidecarProtocolError, get_container_logs
+        from tools.hikvision.docker_client import SidecarError, get_container_logs
 
-        response = MagicMock(status_code=500)
-        context = MagicMock()
-        context.principal.scopes = frozenset({"devices:read"})
         with (
-            patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_TOKEN": "test-secret"}),
-            patch("tools.hikvision.sidecar_client.current_context", return_value=context),
-            patch("tools.hikvision.sidecar_client.requests.post", return_value=response),
-            pytest.raises(SidecarProtocolError),
+            patch(
+                "tools.hikvision.sidecar_client._call",
+                side_effect=SidecarError("upstream failure"),
+            ),
+            pytest.raises(SidecarError),
         ):
             get_container_logs(since="1h")
 
     def test_get_container_logs_sidecar_unavailable(self):
-        from requests import ConnectionError
-
         from tools.hikvision.docker_client import SidecarUnavailable, get_container_logs
 
-        context = MagicMock()
-        context.principal.scopes = frozenset({"devices:read"})
         with (
-            patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_TOKEN": "test-secret"}),
-            patch("tools.hikvision.sidecar_client.current_context", return_value=context),
             patch(
-                "tools.hikvision.sidecar_client.requests.post",
-                side_effect=ConnectionError,
+                "tools.hikvision.sidecar_client._call",
+                side_effect=SidecarUnavailable("unavailable"),
             ),
             pytest.raises(SidecarUnavailable),
         ):
             get_container_logs(since="1h")
 
-    def test_restart_default_policy_blocks_before_sidecar_io(self):
+    def test_restart_client_is_denied_without_sidecar_io(self):
         from tools.hikvision.docker_client import SidecarAuthorizationError, restart_container
 
-        context = MagicMock()
-        context.principal.scopes = frozenset({"devices:admin"})
-        context.operation_kind = "destructive"
-        context.settings.write_enabled = True
         with (
-            patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_ALLOW_RESTART": "0"}),
-            patch("tools.hikvision.sidecar_client.current_context", return_value=context),
-            patch("tools.hikvision.sidecar_client.requests.post") as request,
+            patch("tools.hikvision.sidecar_client.UnixHTTPConnection") as connection,
             pytest.raises(SidecarAuthorizationError),
         ):
             restart_container()
-        request.assert_not_called()
+        connection.assert_not_called()
 
     def test_event_counts_read_bounded_logs(self):
         from tools.hikvision.docker_client import count_vmd_events

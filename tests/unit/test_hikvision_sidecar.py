@@ -1,23 +1,46 @@
 from __future__ import annotations
 
+import json
+import os
+import socketserver
 import threading
 import time
-from http.server import HTTPServer
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
-from requests import Timeout
+
+
+def _read_context(scopes: set[str] | frozenset[str] = frozenset({"devices:read"})) -> Mock:
+    context = Mock()
+    context.principal.scopes = frozenset(scopes)
+    context.deadline = time.monotonic() + 10
+    context.cancel_event.is_set.return_value = False
+    return context
+
+
+def _install_response(monkeypatch: pytest.MonkeyPatch, body: bytes) -> Mock:
+    connection = Mock()
+    connection.sock = None
+    response = Mock(status=200)
+    response.getheader.return_value = str(len(body))
+    response.read.side_effect = [body, b""]
+    connection.getresponse.return_value = response
+    monkeypatch.setattr(
+        "tools.hikvision.sidecar_client.UnixHTTPConnection",
+        lambda *_args, **_kwargs: connection,
+    )
+    return connection
 
 
 def test_missing_sidecar_returns_typed_unavailability() -> None:
     from tools.hikvision.sidecar_client import SidecarUnavailable, get_container_status
 
-    context = Mock()
-    context.principal.scopes = frozenset({"devices:read"})
+    context = _read_context()
     with (
         patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_TOKEN": "test-secret"}),
         patch("tools.hikvision.sidecar_client.current_context", return_value=context),
-        patch("tools.hikvision.sidecar_client.requests.post", side_effect=OSError),
+        patch("tools.hikvision.sidecar_client.UnixHTTPConnection", side_effect=OSError),
         pytest.raises(SidecarUnavailable) as failure,
     ):
         get_container_status()
@@ -30,144 +53,119 @@ def test_client_refuses_unauthorized_capability_before_io() -> None:
 
     with (
         patch("tools.hikvision.sidecar_client.current_context", return_value=None),
-        patch("tools.hikvision.sidecar_client.requests.post") as request,
+        patch("tools.hikvision.sidecar_client.UnixHTTPConnection") as connection,
         pytest.raises(SidecarAuthorizationError),
     ):
         get_container_status()
 
-    request.assert_not_called()
+    connection.assert_not_called()
 
 
 def test_client_refuses_missing_scope_before_io() -> None:
     from tools.hikvision.sidecar_client import SidecarAuthorizationError, get_container_status
 
-    context = Mock()
-    context.principal.scopes = frozenset()
+    context = _read_context(frozenset())
     with (
         patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_TOKEN": "test-secret"}),
         patch("tools.hikvision.sidecar_client.current_context", return_value=context),
-        patch("tools.hikvision.sidecar_client.requests.post") as request,
+        patch("tools.hikvision.sidecar_client.UnixHTTPConnection") as connection,
         pytest.raises(SidecarAuthorizationError),
     ):
         get_container_status()
 
-    request.assert_not_called()
+    connection.assert_not_called()
 
 
-def test_sidecar_client_sends_fixed_target_and_allowlisted_operation() -> None:
+def test_sidecar_client_sends_fixed_target_with_total_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from tools.hikvision.sidecar_client import get_container_status
 
-    context = Mock()
-    context.principal.scopes = frozenset({"devices:read"})
-    context.settings.write_enabled = False
-    response = Mock(status_code=200)
-    response.headers = {"Content-Length": "84"}
-    response.iter_content.return_value = [
-        b'{"running":true,"status":"running","started_at":"","health":"healthy"}'
-    ]
-
+    context = _read_context()
+    body = b'{"running":true,"status":"running","started_at":"","health":"healthy"}'
+    connection = _install_response(monkeypatch, body)
     with (
         patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_TOKEN": "test-secret"}),
         patch("tools.hikvision.sidecar_client.current_context", return_value=context),
-        patch("tools.hikvision.sidecar_client.requests.post", return_value=response) as request,
     ):
         assert get_container_status()["running"] is True
 
-    assert request.call_args.kwargs["json"] == {
+    assert connection.request.call_args.args[:2] == ("POST", "/v1/operation")
+    assert json.loads(connection.request.call_args.kwargs["body"]) == {
         "operation": "status",
         "target": "hikvision-doorbell",
     }
-    assert request.call_args.kwargs["timeout"] == 2.0
-    assert request.call_args.kwargs["allow_redirects"] is False
+    assert connection.request.call_args.kwargs["headers"]["Authorization"] == "Bearer test-secret"
 
 
-def test_sidecar_client_rejects_malformed_or_oversized_result() -> None:
+def test_sidecar_client_rejects_oversized_result_before_read() -> None:
     from tools.hikvision.sidecar_client import SidecarProtocolError, get_container_status
 
-    context = Mock()
-    context.principal.scopes = frozenset({"devices:read"})
-    response = Mock(status_code=200)
-    response.headers = {"Content-Length": "70000"}
-
+    context = _read_context()
+    connection = Mock()
+    response = Mock(status=200)
+    response.getheader.return_value = "70000"
+    connection.getresponse.return_value = response
     with (
         patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_TOKEN": "test-secret"}),
         patch("tools.hikvision.sidecar_client.current_context", return_value=context),
-        patch("tools.hikvision.sidecar_client.requests.post", return_value=response),
+        patch(
+            "tools.hikvision.sidecar_client.UnixHTTPConnection",
+            return_value=connection,
+        ),
         pytest.raises(SidecarProtocolError),
     ):
         get_container_status()
 
+    response.read.assert_not_called()
 
-def test_restart_is_disabled_before_sidecar_io_by_default() -> None:
+
+def test_container_restart_is_refused_without_sidecar_io() -> None:
     from tools.hikvision.sidecar_client import SidecarAuthorizationError, restart_container
 
-    context = Mock()
-    context.principal.scopes = frozenset({"devices:admin"})
-    context.settings.write_enabled = True
-    context.dispatch_lock = threading.Lock()
-    context.cancel_event = threading.Event()
-    context.deadline = time.monotonic() + 10
-    context.mutation_dispatched = False
-
     with (
-        patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_TOKEN": "test-secret"}),
-        patch("tools.hikvision.sidecar_client.current_context", return_value=context),
-        patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_ALLOW_RESTART": "0"}),
-        patch("tools.hikvision.sidecar_client.requests.post") as request,
+        patch("tools.hikvision.sidecar_client.UnixHTTPConnection") as connection,
         pytest.raises(SidecarAuthorizationError),
     ):
         restart_container()
 
-    request.assert_not_called()
+    connection.assert_not_called()
 
 
-def test_restart_refuses_principal_without_dangerous_scope_before_io() -> None:
-    from tools.hikvision.sidecar_client import SidecarAuthorizationError, restart_container
-
-    context = Mock()
-    context.principal.scopes = frozenset({"devices:write"})
-    context.operation_kind = "destructive"
-    context.settings.write_enabled = True
-    context.dispatch_lock = threading.Lock()
-    context.cancel_event = threading.Event()
-    context.deadline = time.monotonic() + 10
-    context.mutation_dispatched = False
-    with (
-        patch.dict(
-            "os.environ",
-            {
-                "HIKVISION_DOCKER_SIDECAR_ALLOW_RESTART": "1",
-                "HIKVISION_DOCKER_SIDECAR_TOKEN": "test-secret",
-            },
-        ),
-        patch("tools.hikvision.sidecar_client.current_context", return_value=context),
-        patch("tools.hikvision.sidecar_client.requests.post") as request,
-        pytest.raises(SidecarAuthorizationError),
-    ):
-        restart_container()
-
-    request.assert_not_called()
-
-
-def test_logs_request_has_bounded_tail_and_sanitized_output() -> None:
+def test_logs_are_structured_bounded_and_sanitized(monkeypatch: pytest.MonkeyPatch) -> None:
     from tools.hikvision.sidecar_client import get_container_logs
 
-    context = Mock()
-    context.principal.scopes = frozenset({"devices:read"})
-    response = Mock(status_code=200)
-    response.headers = {"Content-Length": "64"}
-    response.iter_content.return_value = [
-        b'{"logs":"private record\\nAuthorization: Bearer abcsecret\\nDoorbell ringing"}'
-    ]
-
+    context = _read_context()
+    body = json.dumps(
+        {
+            "events": [
+                {
+                    "stream": "stdout",
+                    "timestamp": "2026-12-04T10:00:00Z",
+                    "message": "private record",
+                },
+                {
+                    "stream": "stderr",
+                    "timestamp": "2026-12-04T10:00:01Z",
+                    "message": "Authorization: Bearer abcsecret",
+                },
+                {
+                    "stream": "stdout",
+                    "timestamp": "2026-12-04T10:00:02Z",
+                    "message": "Doorbell ringing",
+                },
+            ]
+        }
+    ).encode()
+    connection = _install_response(monkeypatch, body)
     with (
         patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_TOKEN": "test-secret"}),
         patch("tools.hikvision.sidecar_client.current_context", return_value=context),
-        patch("tools.hikvision.sidecar_client.requests.post", return_value=response) as request,
     ):
         logs = get_container_logs(tail=50)
 
-    assert request.call_args.kwargs["json"] == {
+    payload = json.loads(connection.request.call_args.kwargs["body"])
+    assert payload == {
         "operation": "logs",
         "target": "hikvision-doorbell",
         "tail": 50,
@@ -178,7 +176,7 @@ def test_logs_request_has_bounded_tail_and_sanitized_output() -> None:
     assert "Doorbell ringing" in logs
 
 
-def test_authorized_read_round_trip_uses_sidecar_http_contract() -> None:
+def test_authorized_read_round_trip_uses_sidecar_http_contract(tmp_path: Path) -> None:
     from docker_sidecar.contract import TARGET_ID
     from docker_sidecar.server import make_handler
     from docker_sidecar.service import ContainerState, DockerOperations
@@ -195,22 +193,20 @@ def test_authorized_read_round_trip_uses_sidecar_http_contract() -> None:
                 "health": "healthy",
             }
 
-    server = HTTPServer(
-        ("127.0.0.1", 0),
+    socket_path = tmp_path / "sidecar.sock"
+    server = socketserver.UnixStreamServer(
+        str(socket_path),
         make_handler(DockerOperations(FixtureDocker()), "test-secret"),
     )
+    os.chmod(socket_path, 0o666)
     worker = threading.Thread(target=server.serve_forever)
     worker.start()
-    context = Mock()
-    context.principal.scopes = frozenset({"devices:read"})
+    context = _read_context()
     try:
         with (
             patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_TOKEN": "test-secret"}),
             patch("tools.hikvision.sidecar_client.current_context", return_value=context),
-            patch(
-                "tools.hikvision.sidecar_client.SIDECAR_URL",
-                f"http://127.0.0.1:{server.server_port}/v1/operation",
-            ),
+            patch("tools.hikvision.sidecar_client.SIDECAR_SOCKET_PATH", str(socket_path)),
         ):
             assert get_container_status() == {
                 "running": True,
@@ -222,35 +218,41 @@ def test_authorized_read_round_trip_uses_sidecar_http_contract() -> None:
         server.shutdown()
         worker.join(timeout=2)
         server.server_close()
+        socket_path.unlink()
 
 
-def test_sidecar_mutation_timeout_is_unknown_and_never_retried() -> None:
-    from tools.hikvision.sidecar_client import SidecarUnknownOutcome, restart_container
+def test_expired_invocation_deadline_prevents_sidecar_connection() -> None:
+    from tools.hikvision.sidecar_client import SidecarUnavailable, get_container_status
 
-    context = Mock()
-    context.principal.scopes = frozenset({"devices:admin"})
-    context.operation_kind = "destructive"
-    context.settings.write_enabled = True
-    context.dispatch_lock = threading.Lock()
-    context.cancel_event = threading.Event()
-    context.deadline = time.monotonic() + 10
-    context.mutation_dispatched = False
+    context = _read_context()
+    context.deadline = time.monotonic() - 1
     with (
+        patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_TOKEN": "test-secret"}),
         patch("tools.hikvision.sidecar_client.current_context", return_value=context),
-        patch.dict(
-            "os.environ",
-            {
-                "HIKVISION_DOCKER_SIDECAR_ALLOW_RESTART": "1",
-                "HIKVISION_DOCKER_SIDECAR_TOKEN": "test-secret",
-            },
-        ),
-        patch(
-            "tools.hikvision.sidecar_client.requests.post",
-            side_effect=Timeout,
-        ) as request,
-        pytest.raises(SidecarUnknownOutcome),
+        patch("tools.hikvision.sidecar_client.UnixHTTPConnection") as connection,
+        pytest.raises(SidecarUnavailable),
     ):
-        restart_container()
+        get_container_status()
 
-    request.assert_called_once()
-    assert context.mutation_dispatched is True
+    connection.assert_not_called()
+
+
+def test_sidecar_client_enforces_total_deadline_after_body_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tools.hikvision import sidecar_client
+    from tools.hikvision.sidecar_client import SidecarUnavailable, get_container_status
+
+    context = _read_context()
+    context.deadline = 15.0
+    body = b'{"running":true,"status":"running","started_at":"","health":"healthy"}'
+    _install_response(monkeypatch, body)
+    clock_values = iter((10.0, 10.0, 20.0))
+    monkeypatch.setattr(sidecar_client.time, "monotonic", lambda: next(clock_values))
+
+    with (
+        patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_TOKEN": "test-secret"}),
+        patch("tools.hikvision.sidecar_client.current_context", return_value=context),
+        pytest.raises(SidecarUnavailable, match="deadline"),
+    ):
+        get_container_status()

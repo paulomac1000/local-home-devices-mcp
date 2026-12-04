@@ -69,9 +69,10 @@ class TestHikvisionIntegration:
         assert data["data"]["format"] == "jpeg"
         assert data["data"]["size_bytes"] > 1000
 
-    def test_restart_container_write_guard(self, mcp_client):
-        data = _get_result(mcp_client, "hikvision_restart_container")
-        assert data["success"] is True
+    def test_restart_container_tool_is_unavailable(self, mcp_client):
+        with pytest.raises(ValueError) as failure:
+            mcp_client.call_tool("hikvision_restart_container")
+        assert "not found" in str(failure.value)
 
     def test_open_gate_write_guard(self, mcp_client):
         data = _get_result(mcp_client, "hikvision_open_gate")

@@ -1,17 +1,19 @@
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
 import time
-from typing import Final, TypedDict
+from typing import Final, NoReturn, TypedDict
 
-import requests
 from pydantic import TypeAdapter, ValidationError
 
+from docker_sidecar.server import UnixHTTPConnection
 from local_home_devices_mcp.policy import InvocationContext, current_context
 
-SIDECAR_URL: Final = "http://127.0.0.1:9120/v1/operation"
+SIDECAR_SOCKET_PATH: Final = "/run/hikvision-sidecar/sidecar.sock"
+SIDECAR_PATH: Final = "/v1/operation"
 TARGET_ID: Final = "hikvision-doorbell"
 MAX_RESPONSE_BYTES: Final = 65536
 MAX_LOG_TAIL: Final = 200
@@ -35,6 +37,12 @@ class ContainerStatus(TypedDict):
     health: str
 
 
+class LogEvent(TypedDict):
+    stream: str
+    timestamp: str
+    message: str
+
+
 class VmdEvents(TypedDict):
     vmd_count: int
     isapi_healthy: bool
@@ -53,7 +61,7 @@ class RestartResult(TypedDict):
 
 
 _STATUS_ADAPTER: Final = TypeAdapter(ContainerStatus)
-_RESTART_ADAPTER: Final = TypeAdapter(RestartResult)
+_EVENTS_ADAPTER: Final = TypeAdapter(list[LogEvent])
 
 
 class SidecarError(RuntimeError):
@@ -80,18 +88,9 @@ def _authorized(operation: str) -> tuple[str, InvocationContext]:
     context = current_context()
     if context is None:
         raise SidecarAuthorizationError("sidecar access requires an authorized invocation")
-    if operation == "restart":
-        if (
-            context.operation_kind != "destructive"
-            or not context.settings.write_enabled
-            or os.getenv("HIKVISION_DOCKER_SIDECAR_ALLOW_RESTART") != "1"
-            or (
-                "devices:admin" not in context.principal.scopes
-                and "devices:dangerous" not in context.principal.scopes
-            )
-        ):
-            raise SidecarAuthorizationError("container restart is disabled by operator policy")
-    elif "devices:admin" not in context.principal.scopes and not (
+    if operation not in {"status", "logs"}:
+        raise SidecarAuthorizationError("Docker sidecar operation is not allowlisted")
+    if "devices:admin" not in context.principal.scopes and not (
         {"devices:read"} & context.principal.scopes
     ):
         raise SidecarAuthorizationError("sidecar read requires devices:read")
@@ -105,50 +104,51 @@ def _call(operation: str, **arguments: str | int) -> dict[str, object]:
     token, context = _authorized(operation)
     payload: dict[str, str | int] = {"operation": operation, "target": TARGET_ID}
     payload.update(arguments)
-    if operation == "restart":
-        with context.dispatch_lock:
-            if context.cancel_event.is_set() or time.monotonic() >= context.deadline:
-                raise TimeoutError("restart deadline expired before dispatch")
-            context.mutation_dispatched = True
+
+    def remaining_time() -> float:
+        remaining = context.deadline - time.monotonic()
+        if context.cancel_event.is_set() or remaining <= 0:
+            raise TimeoutError("Docker sidecar invocation deadline expired")
+        return remaining
+
+    connection: http.client.HTTPConnection | None = None
     try:
-        response = requests.post(
-            SIDECAR_URL,
-            json=payload,
-            headers={"Authorization": f"Bearer {token}"},
-            timeout=2.0,
-            stream=True,
-            allow_redirects=False,
+        connection = UnixHTTPConnection(SIDECAR_SOCKET_PATH, timeout=remaining_time())
+        connection.request(
+            "POST",
+            SIDECAR_PATH,
+            body=json.dumps(payload, separators=(",", ":")),
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+                "Connection": "close",
+            },
         )
-    except requests.Timeout as exc:
-        if operation == "restart":
-            raise SidecarUnknownOutcome(
-                "restart completion is unknown; reconcile before retry"
-            ) from exc
-        raise SidecarUnavailable("Docker sidecar is unavailable") from exc
-    except requests.RequestException as exc:
-        raise SidecarUnavailable("Docker sidecar is unavailable") from exc
-    except OSError as exc:
-        raise SidecarUnavailable("Docker sidecar is unavailable") from exc
-    try:
-        if response.status_code == 504:
-            if operation == "restart":
-                raise SidecarUnknownOutcome("restart completion is unknown; reconcile before retry")
+        response = connection.getresponse()
+        if response.status == 504:
             raise SidecarUnavailable("Docker sidecar operation exceeded its deadline")
-        if response.status_code == 503:
-            raise SidecarUnavailable("Docker API proxy is unavailable")
-        if response.status_code == 404:
+        if response.status == 503:
+            raise SidecarUnavailable("Docker Engine is unavailable")
+        if response.status == 404:
             raise SidecarProtocolError("sidecar rejected the target or operation")
-        if response.status_code in {401, 403}:
+        if response.status in {401, 403}:
             raise SidecarAuthorizationError("sidecar authorization failed")
-        if response.status_code != 200:
+        if response.status != 200:
             raise SidecarProtocolError("sidecar request failed")
-        declared_size = response.headers.get("Content-Length")
+        declared_size = response.getheader("Content-Length")
         if declared_size is not None and (
             not declared_size.isdecimal() or int(declared_size) > MAX_RESPONSE_BYTES
         ):
             raise SidecarProtocolError("sidecar response exceeded the size limit")
         body = bytearray()
-        for chunk in response.iter_content(chunk_size=8192):
+        while True:
+            timeout = remaining_time()
+            if connection.sock is not None:
+                connection.sock.settimeout(timeout)
+            chunk = response.read(min(8192, MAX_RESPONSE_BYTES + 1 - len(body)))
+            remaining_time()
+            if not chunk:
+                break
             body.extend(chunk)
             if len(body) > MAX_RESPONSE_BYTES:
                 raise SidecarProtocolError("sidecar response exceeded the size limit")
@@ -159,16 +159,11 @@ def _call(operation: str, **arguments: str | int) -> dict[str, object]:
         if not isinstance(result, dict):
             raise SidecarProtocolError("sidecar returned an invalid response")
         return result
-    except requests.Timeout as exc:
-        if operation == "restart":
-            raise SidecarUnknownOutcome(
-                "restart completion is unknown; reconcile before retry"
-            ) from exc
-        raise SidecarUnavailable("Docker sidecar response timed out") from exc
-    except requests.RequestException as exc:
-        raise SidecarUnavailable("Docker sidecar response failed") from exc
+    except (http.client.HTTPException, OSError) as exc:
+        raise SidecarUnavailable("Docker sidecar request exceeded its deadline or failed") from exc
     finally:
-        response.close()
+        if connection is not None:
+            connection.close()
 
 
 def get_container_status() -> ContainerStatus:
@@ -186,21 +181,21 @@ def get_container_logs(since: str = "1h", tail: int = 100) -> str:
         raise SidecarProtocolError("log time window is invalid")
     bounded_tail = min(max(tail, 1), MAX_LOG_TAIL)
     result = _call("logs", since=since, tail=bounded_tail)
-    logs = result.get("logs")
-    if not isinstance(logs, str) or len(logs.encode()) > MAX_RESPONSE_BYTES:
-        raise SidecarProtocolError("sidecar returned invalid logs")
-    safe_lines = [
-        line
-        for line in logs.splitlines()
-        if any(marker in line for marker in _SAFE_LOG_MARKERS) or _DOOR_UNLOCK_PATTERN.search(line)
+    try:
+        events = _EVENTS_ADAPTER.validate_python(result.get("events"), strict=True)
+    except ValidationError as exc:
+        raise SidecarProtocolError("sidecar returned invalid log events") from exc
+    safe_events = [
+        f"{event['timestamp']} {_SECRET_PATTERN.sub(r'\1<REDACTED>', event['message'])}"
+        for event in events
+        if event["stream"] in {"stdout", "stderr"}
+        and (
+            any(marker in event["message"] for marker in _SAFE_LOG_MARKERS)
+            or _DOOR_UNLOCK_PATTERN.search(event["message"])
+        )
     ]
-    return "\n".join(_SECRET_PATTERN.sub(r"\1<REDACTED>", line) for line in safe_lines)
+    return "\n".join(safe_events)
 
 
-def restart_container() -> RestartResult:
-    result = _call("restart")
-    if result != {"success": True}:
-        raise SidecarProtocolError("sidecar returned an invalid restart result")
-    return _RESTART_ADAPTER.validate_python(
-        {"success": True, "message": "Container restart accepted"}, strict=True
-    )
+def restart_container() -> NoReturn:
+    raise SidecarAuthorizationError("container restart is permanently disabled")

@@ -21,13 +21,11 @@ from tools.constants import (
 )
 from tools.hikvision.docker_client import (
     SidecarError,
-    SidecarUnknownOutcome,
     _docker_available,
     count_call_events,
     count_vmd_events,
     get_container_logs,
     get_container_status,
-    restart_container,
 )
 from tools.hikvision.isapi_client import create_isapi_client
 from tools.validators import ValidationError, validate_required_string
@@ -43,7 +41,6 @@ __all__ = [
     "_hikvision_isapi_health",
     "_hikvision_open_gate",
     "_hikvision_pipeline_diagnose",
-    "_hikvision_restart_container",
     "_hikvision_set_motion_detection",
     "_hikvision_snapshot_to_file",
     "_hikvision_take_snapshot",
@@ -83,39 +80,8 @@ def _hikvision_check_vmd(since: str = "4h") -> str:
         return _sidecar_error(exc)
 
 
-def _hikvision_restart_container() -> str:
-    """Restart the hikvision-doorbell Docker container."""
-    try:
-        result = restart_container()
-    except TimeoutError as exc:
-        return _error_response_extended(
-            code="DEADLINE_EXCEEDED",
-            message=str(exc),
-            outcome="not_started",
-            write_performed=False,
-            retryable=False,
-        )
-    except SidecarError as exc:
-        return _sidecar_error(exc)
-    if result["success"]:
-        return _success_response(result)
-    return _error_response_extended(
-        code="DOCKER_ERROR",
-        message=result["message"],
-    )
-
-
 def _sidecar_error(error: SidecarError) -> str:
     match error:
-        case SidecarUnknownOutcome():
-            return _error_response_extended(
-                code=error.code,
-                message=str(error),
-                outcome="unknown",
-                write_performed=True,
-                unknown_outcome=True,
-                retryable=False,
-            )
         case SidecarError() as sidecar_error:
             return _error_response_extended(
                 code=sidecar_error.code,
@@ -496,39 +462,6 @@ def register_hikvision_tools(mcp: Any) -> None:
                 start_tool_context()
                 increment_tool_count("hikvision_check_vmd")
                 return _hikvision_check_vmd(since)
-            except Exception as exc:
-                return _error_response_extended(code="INTERNAL_ERROR", message=str(exc))
-
-        @mcp.tool()
-        @inject_tool_risk_prefix
-        def hikvision_restart_container() -> str:
-            """Restart the hikvision-doorbell Docker container.
-
-            WARNING: Write operation - drops the ISAPI connection to the doorbell
-            and re-authenticates. The doorbell is unmonitored for ~10-15 seconds
-            during restart. Use only when hikvision_check_vmd() confirms ISAPI is
-            dead (isapi_healthy=false for 4+ hours).
-
-            After restart, verify recovery with:
-            1. hikvision_container_logs(since="30s") - look for "Connected to doorbell"
-            2. hikvision_check_vmd(since="30s") - VMD should resume within seconds
-
-            Returns:
-                JSON with success (bool) and message (str).
-
-            @since v1.4.0
-            """
-            try:
-                start_tool_context()
-                check_write_enabled()
-                increment_tool_count("hikvision_restart_container")
-                return _hikvision_restart_container()
-            except ValidationError as exc:
-                return _error_response_extended(
-                    code="WRITE_DISABLED",
-                    message=str(exc),
-                    suggestion="Ask the server operator to set ENABLE_WRITE_OPERATIONS=1.",
-                )
             except Exception as exc:
                 return _error_response_extended(code="INTERNAL_ERROR", message=str(exc))
 
