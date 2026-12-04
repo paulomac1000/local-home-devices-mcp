@@ -16,32 +16,7 @@ services:
       - /tmp:size=16m,mode=1777
     volumes:
       - local-home-devices-mcp-data:/app/data
-    cap_drop: [ALL]
-    security_opt:
-      - no-new-privileges:true
-    restart: unless-stopped
-
-  docker-socket-proxy:
-    image: ghcr.io/tecnativa/docker-socket-proxy@sha256:027f9fa5ee70be5836eeaa10ce889d7a83f34a8db16a7f412818b92997e0beab
-    profiles: [hikvision-docker-sidecar]
-    read_only: true
-    environment:
-      BIND_CONFIG: unix@/run/docker-api/docker.sock user root group root mode 660
-      CONTAINERS: "1"
-      POST: "0"
-      ALLOW_RESTARTS: "0"
-      ALLOW_START: "0"
-      ALLOW_STOP: "0"
-      ALLOW_PAUSE: "0"
-      ALLOW_UNPAUSE: "0"
-      EVENTS: "0"
-      PING: "0"
-      VERSION: "0"
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
-      - docker-sidecar-api:/run/docker-api
-    networks:
-      - hikvision-sidecar-internal
+      - docker-sidecar-http:/run/hikvision-sidecar
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
@@ -50,31 +25,39 @@ services:
   hikvision-docker-sidecar:
     image: ghcr.io/paulomac1000/local-home-devices-mcp@sha256:REPLACE_WITH_VERIFIED_DIGEST
     profiles: [hikvision-docker-sidecar]
-    command: ["python", "-m", "docker_sidecar.server"]
+    entrypoint: ["python", "-m", "docker_sidecar.server"]
     environment:
       HIKVISION_DOCKER_SIDECAR_TOKEN: ${HIKVISION_DOCKER_SIDECAR_TOKEN:-}
-      DOCKER_API_PROXY_SOCKET: /run/docker-api/docker.sock
-    ports:
-      - "127.0.0.1:9120:9120"
+      DOCKER_ENGINE_SOCKET: /var/run/docker.sock
+      DOCKER_SIDECAR_HTTP_SOCKET: /run/hikvision-sidecar/sidecar.sock
     networks:
       - hikvision-sidecar-internal
     group_add:
       - "0"
     volumes:
-      - docker-sidecar-api:/run/docker-api:ro
+      - ${DOCKER_ENGINE_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock:ro
+      - docker-sidecar-http:/run/hikvision-sidecar
     read_only: true
     tmpfs:
       - /tmp:size=4m,mode=1777
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
-    depends_on:
-      - docker-socket-proxy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import socket; client=socket.socket(socket.AF_UNIX); client.settimeout(1); client.connect('/run/hikvision-sidecar/sidecar.sock'); client.close()
+      interval: 5s
+      timeout: 2s
+      retries: 3
+      start_period: 5s
     restart: unless-stopped
 
 volumes:
   local-home-devices-mcp-data:
-  docker-sidecar-api:
+  docker-sidecar-http:
 
 networks:
   hikvision-sidecar-internal:

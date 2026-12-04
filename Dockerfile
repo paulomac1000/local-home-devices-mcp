@@ -14,7 +14,8 @@ RUN python -m pip install --no-cache-dir \
       -r /tmp/requirements.lock \
     && python -m pip install --no-cache-dir --no-index --no-deps /tmp/package/*.whl \
     && rm -rf /tmp/package /tmp/requirements.lock /tmp/wheelhouse
-RUN mkdir -p /app/data/artifacts && chown -R mcp:mcp /app
+RUN mkdir -p /app/data/artifacts /run/hikvision-sidecar \
+    && chown -R mcp:mcp /app /run/hikvision-sidecar
 USER mcp
 
 ENV MCP_TRANSPORT=http \
