@@ -41,7 +41,7 @@ local-home-devices-mcp = "server:main"
 py-modules = ["server"]
 
 [tool.setuptools.packages.find]
-include = ["local_home_devices_mcp*", "tools*"]
+include = ["docker_sidecar*", "local_home_devices_mcp*", "tools*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
