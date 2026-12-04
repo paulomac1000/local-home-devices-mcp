@@ -31,8 +31,10 @@ verification: Run candidate CI for the exact revision, inspect immutable artifac
 - real-device DHCP identity-change, disconnect/reconciliation, Hikvision relay, and backend compensation checks;
 - backend-specific migration/evidence for additional mutations and OpenHASP;
 - production identity-provider deployment evidence;
-- least-privileged Docker sidecar;
+- a typed Hikvision Docker sidecar profile in `docker-compose.yml`, isolated on a private Unix socket behind a read-only Docker API socket proxy; the MCP adapter addresses only the fixed `hikvision-doorbell` target and bounded status/log operations;
 - read-only discovery separated from registry persistence.
+
+The Docker sidecar profile is not enabled by default. Restart remains disabled in both the adapter and the socket-proxy profile (`POST=0`, `ALLOW_RESTARTS=0`). The deployed service currently lives in `/var/apps/ha-mcp-stack/docker-compose.yml`, which has no sidecar; this repository change does not update that external deployment owner. Do not enable the Docker capabilities in production until that owner adopts the profile and exact-artifact checks pass. The separately running `personal-agents-docker-api-readonly` container is not used: its API is a generic Docker proxy and its deployment network is not the local-home-devices service boundary.
 
 Previous 1.7-era real-device observations do not automatically transfer to 2.0.0 after runtime-boundary changes. Re-run the cases in `tests/real_system_todos.py` on the exact final artifact.
 
