@@ -831,6 +831,14 @@ class TestHikvisionDockerClientDeep:
         with patch("tools.hikvision.sidecar_client._call", return_value=response):
             assert get_container_status() == response
 
+    def test_log_tool_reports_the_enforced_tail_limit(self):
+        from tools.iot_hikvision import _hikvision_container_logs
+
+        with patch("tools.iot_hikvision.get_container_logs", return_value="Doorbell ringing"):
+            result = json.loads(_hikvision_container_logs(tail=1000))
+
+        assert result["data"]["tail"] == 200
+
 
 FAKE_ALARM_SERVER_XML = (
     '<?xml version="1.0" encoding="UTF-8"?>'

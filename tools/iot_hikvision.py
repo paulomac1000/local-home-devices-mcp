@@ -66,7 +66,7 @@ def _hikvision_container_logs(since: str = "1h", tail: int = 100) -> str:
         return _success_response(
             {
                 "since": since,
-                "tail": min(tail, 200),
+                "tail": min(max(tail, 1), 200),
                 "log_size_chars": len(logs),
                 "logs": logs,
             }
