@@ -19,3 +19,9 @@ def test_mcp_adapters_contain_no_docker_socket_implementation() -> None:
     sources = [path.read_text() for path in tool_root.rglob("*.py")]
 
     assert not any("DOCKER_SOCKET" in source or "_docker_request" in source for source in sources)
+
+
+def test_legacy_docker_tool_list_excludes_disabled_container_restart() -> None:
+    from tools.constants import DOCKER_TOOL_NAMES
+
+    assert "hikvision_restart_container" not in DOCKER_TOOL_NAMES

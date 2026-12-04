@@ -34,7 +34,6 @@ DOCKER_TOOL_NAMES: list[str] = [
     "hikvision_container_status",
     "hikvision_container_logs",
     "hikvision_check_vmd",
-    "hikvision_restart_container",
     "hikvision_isapi_health",
     "hikvision_pipeline_diagnose",
 ]
