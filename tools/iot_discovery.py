@@ -12,13 +12,10 @@ import json
 import os
 import re
 import shutil
-import socket
 import subprocess
 import threading
 import time
 from typing import Any
-
-import requests
 
 from tools.constants import (
     DEFAULT_NETWORK_RANGE,
@@ -29,33 +26,37 @@ from tools.constants import (
     inject_tool_risk_prefix,
     start_tool_context,
 )
+from tools.device_http_socket import DirectHttpSocket
+from tools.http_session import DeviceConnectionError, _DeviceHttpSession
 from tools.validators import validate_cidr
 
 # =============================================================================
 # CACHE CONFIGURATION
 # =============================================================================
 
-DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
+DATA_DIR = os.getenv("IOT_DATA_PATH") or os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data"
+)
 CACHE_FILE = os.path.join(DATA_DIR, "discovered_devices.json")
 CACHE_TTL_SECONDS = 3600  # 1 hour
 _cache_lock = threading.Lock()
 
 __all__ = [
-    "register_iot_discovery_tools",
     "_detect_device_type",
-    "_probe_device_info",
-    "_scan_network",
-    "_load_cache",
-    "_save_cache",
-    "_get_cached_devices",
     "_find_device_by_identifier",
+    "_get_cached_devices",
+    "_load_cache",
+    "_probe_device_info",
     "_resolve_ip",
+    "_save_cache",
+    "_scan_network",
+    "register_iot_discovery_tools",
 ]
 
 
 def _ensure_data_dir() -> None:
-    """Create data directory if it does not exist."""
-    os.makedirs(DATA_DIR, exist_ok=True)
+    """Create the cache file's parent directory if it does not exist."""
+    os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)
 
 
 def _load_cache() -> dict[str, Any]:
@@ -184,7 +185,13 @@ def _resolve_ip(identifier: str) -> str | None:
 # =============================================================================
 
 
-def _detect_device_type(ip: str, timeout: int = 5) -> str | None:
+def _detect_device_type(
+    ip: str,
+    timeout: int = 5,
+    *,
+    operation_deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+) -> str | None:
     """Detect if device is OpenBK, Tasmota, or Tuya by probing endpoints.
 
     New probe order (2026-06-07): OpenBK first, then Tasmota, then Tuya, then OpenHASP.
@@ -198,92 +205,83 @@ def _detect_device_type(ip: str, timeout: int = 5) -> str | None:
     Returns:
         "openbk", "tasmota", "tuya", "openhasp" or None.
     """
-    # === PROBE 1: OpenBK via /api/info (unique JSON endpoint) ===
-    try:
-        resp = requests.get(
-            f"http://{ip}/api/info",
-            timeout=timeout,
-            allow_redirects=False,
-        )
-        if resp.status_code == 200:
-            try:
-                data = resp.json()
-                if isinstance(data, dict) and "build" in data:
-                    return "openbk"
-            except Exception:
-                pass
-    except Exception:
-        pass
+    from local_home_devices_mcp.policy import current_context
 
-    # === PROBE 2: OpenBK via /index HTML ===
+    invocation = current_context()
+    if invocation is not None:
+        if operation_deadline is None:
+            operation_deadline = invocation.deadline
+        if cancel_event is None:
+            cancel_event = invocation.cancel_event
+
+    session = _DeviceHttpSession(
+        f"http://{ip}",
+        default_timeout=timeout,
+        operation_deadline=operation_deadline,
+        cancel_event=cancel_event,
+    )
+    socket_transport = DirectHttpSocket(cancel_event)
     try:
-        resp = requests.get(
-            f"http://{ip}/index",
-            timeout=timeout,
-            allow_redirects=False,
-        )
-        if resp.status_code == 200:
-            text = resp.text.lower()
-            if "openbeken" in text or "openshwprojects" in text:
+        status, body = session.get_text("/api/info", allow_redirects=False)
+        if status == 200:
+            data = json.loads(body)
+            if isinstance(data, dict) and "build" in data:
                 return "openbk"
-    except Exception:
+    except (DeviceConnectionError, json.JSONDecodeError):
         pass
 
-    # === PROBE 3: Tasmota via /cm?cmnd=Status ===
     try:
-        resp = requests.get(
-            f"http://{ip}/cm?cmnd=Status",
-            timeout=timeout,
-            allow_redirects=False,
-        )
-        if resp.status_code == 200 and '"Status"' in resp.text:
+        status, text = session.get_text("/index", allow_redirects=False)
+        if status == 200 and ("openbeken" in text.lower() or "openshwprojects" in text.lower()):
+            return "openbk"
+    except DeviceConnectionError:
+        pass
+
+    try:
+        status, text = session.get_text("/cm?cmnd=Status", allow_redirects=False)
+        if status == 200 and '"Status"' in text:
             return "tasmota"
-    except Exception:
+    except DeviceConnectionError:
         pass
 
-    # === PROBE 4: Tuya TCP port 6668 ===
-    try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(2)
-        result = sock.connect_ex((ip, 6668))
-        sock.close()
-        if result == 0:
+    for port in (6668, 6667):
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        remaining = 2.0
+        if operation_deadline is not None:
+            remaining = min(remaining, operation_deadline - time.monotonic())
+        if remaining <= 0:
+            return None
+        probe_timeout = remaining
+        try:
+            socket_transport.connect_probe(ip, port, probe_timeout, operation_deadline)
             return "tuya"
-    except Exception:
-        pass
+        except DeviceConnectionError:
+            if cancel_event is not None and cancel_event.is_set():
+                return None
+            if operation_deadline is not None and time.monotonic() >= operation_deadline:
+                return None
+        except OSError:
+            continue
 
-    # === PROBE 5: Tuya TCP port 6667 ===
     try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(2)
-        result = sock.connect_ex((ip, 6667))
-        sock.close()
-        if result == 0:
-            return "tuya"
-    except Exception:
-        pass
-
-    # === PROBE 6: OpenHASP via /config.json ===
-    try:
-        resp = requests.get(
-            f"http://{ip}/config.json",
-            timeout=timeout,
-            allow_redirects=False,
-        )
-        if resp.status_code == 200:
-            try:
-                data = resp.json()
-                if "hasp" in data:
-                    return "openhasp"
-            except Exception:
-                pass
-    except Exception:
+        status, body = session.get_text("/config.json", allow_redirects=False)
+        if status == 200 and "hasp" in json.loads(body):
+            return "openhasp"
+    except (DeviceConnectionError, json.JSONDecodeError, TypeError):
         pass
 
     return None
 
 
-def _probe_device_info(ip: str, device_type: str, timeout: int = 5) -> dict[str, Any]:
+def _probe_device_info(
+    ip: str,
+    device_type: str,
+    timeout: int = 5,
+    *,
+    operation_deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
     """Get basic info from a device.
 
     Args:
@@ -303,12 +301,25 @@ def _probe_device_info(ip: str, device_type: str, timeout: int = 5) -> dict[str,
         "rssi": None,
         "mac": None,
     }
+    from local_home_devices_mcp.policy import current_context
+
+    invocation = current_context()
+    if invocation is not None:
+        if operation_deadline is None:
+            operation_deadline = invocation.deadline
+        if cancel_event is None:
+            cancel_event = invocation.cancel_event
+    session = _DeviceHttpSession(
+        f"http://{ip}",
+        default_timeout=timeout,
+        operation_deadline=operation_deadline,
+        cancel_event=cancel_event,
+    )
 
     if device_type == "tasmota":
         try:
-            resp = requests.get(f"http://{ip}/cm?cmnd=Status%200", timeout=timeout)
-            if resp.status_code == 200:
-                data = resp.json()
+            data = session.get_json("/cm?cmnd=Status%200")
+            if isinstance(data, dict):
                 status = data.get("Status", {})
                 info["reachable"] = True
                 info["name"] = status.get("FriendlyName", ["Unknown"])[0]
@@ -326,27 +337,24 @@ def _probe_device_info(ip: str, device_type: str, timeout: int = 5) -> dict[str,
                     info["type"] = "openbk"
 
                 try:
-                    wifi_resp = requests.get(f"http://{ip}/cm?cmnd=Status%205", timeout=timeout)
-                    if wifi_resp.status_code == 200:
-                        wifi_data = wifi_resp.json()
-                        wifi = wifi_data.get("StatusSTS", {}).get("Wifi", {})
-                        if wifi.get("RSSI") is not None:
-                            info["rssi"] = wifi.get("RSSI")
-                        if wifi.get("Mac"):
-                            info["mac"] = wifi.get("Mac")
-                        if wifi.get("SSId"):
-                            info["ssid"] = wifi.get("SSId")
-                except Exception:
+                    wifi_data = session.get_json("/cm?cmnd=Status%205")
+                    wifi = wifi_data.get("StatusSTS", {}).get("Wifi", {})
+                    if wifi.get("RSSI") is not None:
+                        info["rssi"] = wifi.get("RSSI")
+                    if wifi.get("Mac"):
+                        info["mac"] = wifi.get("Mac")
+                    if wifi.get("SSId"):
+                        info["ssid"] = wifi.get("SSId")
+                except DeviceConnectionError:
                     pass
-        except Exception:
+        except DeviceConnectionError:
             pass
 
     elif device_type == "openbk":
         try:
-            resp = requests.get(f"http://{ip}/index", timeout=timeout)
-            if resp.status_code == 200:
+            status, text = session.get_text("/index")
+            if status == 200:
                 info["reachable"] = True
-                text = resp.text
                 title_match = re.search(r"<title>([^<]+)</title>", text)
                 if title_match:
                     info["name"] = title_match.group(1).strip()
@@ -366,7 +374,7 @@ def _probe_device_info(ip: str, device_type: str, timeout: int = 5) -> dict[str,
 
                 channels = re.findall(r"Channel\s+(\d+)\s+=\s+([\d.]+)", text)
                 info["channels"] = [{"channel": int(c[0]), "value": float(c[1])} for c in channels]
-        except Exception:
+        except DeviceConnectionError:
             pass
 
     elif device_type == "tuya":

@@ -23,9 +23,11 @@ def _hikvision_configured():
 
 
 pytestmark = pytest.mark.skipif(
-    not (_hikvision_configured() and _doorbell_reachable()),
+    os.getenv("RUN_REAL_SYSTEM_TESTS") != "1"
+    or not (_hikvision_configured() and _doorbell_reachable()),
     reason="Hikvision doorbell not reachable or credentials not configured",
 )
+pytestmark = [pytest.mark.integration, pytest.mark.real_system, pytestmark]
 
 
 def _get_result(mcp_client, tool_name, **kwargs):
@@ -67,9 +69,10 @@ class TestHikvisionIntegration:
         assert data["data"]["format"] == "jpeg"
         assert data["data"]["size_bytes"] > 1000
 
-    def test_restart_container_write_guard(self, mcp_client):
-        data = _get_result(mcp_client, "hikvision_restart_container")
-        assert data["success"] is True
+    def test_restart_container_tool_is_unavailable(self, mcp_client):
+        with pytest.raises(ValueError) as failure:
+            mcp_client.call_tool("hikvision_restart_container")
+        assert "not found" in str(failure.value)
 
     def test_open_gate_write_guard(self, mcp_client):
         data = _get_result(mcp_client, "hikvision_open_gate")

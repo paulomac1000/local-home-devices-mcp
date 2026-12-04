@@ -32,12 +32,12 @@ def _device_reachable(ip: str, port: int = 80) -> bool:
 
 
 openbk_skip = pytest.mark.skipif(
-    not _device_reachable(OPENBK_IP),
+    os.getenv("RUN_REAL_SYSTEM_TESTS") != "1" or not _device_reachable(OPENBK_IP),
     reason=f"OpenBK device not reachable at {OPENBK_IP}",
 )
 
 tasmota_skip = pytest.mark.skipif(
-    not _device_reachable(TASMOTA_IP),
+    os.getenv("RUN_REAL_SYSTEM_TESTS") != "1" or not _device_reachable(TASMOTA_IP),
     reason=f"Tasmota device not reachable at {TASMOTA_IP}",
 )
 
@@ -53,6 +53,8 @@ def _get_data(mcp_client, tool_name, **kwargs):
     return _call(mcp_client, tool_name, **kwargs).get("data", {})
 
 
+@pytest.mark.integration
+@pytest.mark.real_system
 class TestOpenBKLive:
     """Read-only tests against the live OpenBK device at OPENBK_IP."""
 
@@ -119,6 +121,8 @@ class TestOpenBKLive:
             assert "ssid" in wifi, f"Missing ssid in wifi block: {list(wifi.keys())}"
 
 
+@pytest.mark.integration
+@pytest.mark.real_system
 class TestTasmotaLive:
     """Read-only tests against the live Tasmota device at TASMOTA_IP."""
 
