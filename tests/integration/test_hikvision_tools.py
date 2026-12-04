@@ -23,9 +23,11 @@ def _hikvision_configured():
 
 
 pytestmark = pytest.mark.skipif(
-    not (_hikvision_configured() and _doorbell_reachable()),
+    os.getenv("RUN_REAL_SYSTEM_TESTS") != "1"
+    or not (_hikvision_configured() and _doorbell_reachable()),
     reason="Hikvision doorbell not reachable or credentials not configured",
 )
+pytestmark = [pytest.mark.integration, pytest.mark.real_system, pytestmark]
 
 
 def _get_result(mcp_client, tool_name, **kwargs):
