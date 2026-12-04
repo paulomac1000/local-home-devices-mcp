@@ -30,8 +30,6 @@ OPENHASP_TELNET_TIMEOUT = int(os.getenv("OPENHASP_TELNET_TIMEOUT", "5"))
 HIKVISION_DOORBELL_HOST = os.getenv("HIKVISION_DOORBELL_HOST", "192.168.1.101")
 HIKVISION_DOORBELL_USER = os.getenv("HIKVISION_DOORBELL_USER", "")
 HIKVISION_DOORBELL_PASSWORD = os.getenv("HIKVISION_DOORBELL_PASSWORD", "")
-HIKVISION_CONTAINER_NAME = os.getenv("HIKVISION_CONTAINER_NAME", "hikvision-doorbell")
-DOCKER_SOCKET = os.getenv("DOCKER_SOCKET", "/var/run/docker.sock")
 DOCKER_TOOL_NAMES: list[str] = [
     "hikvision_container_status",
     "hikvision_container_logs",
