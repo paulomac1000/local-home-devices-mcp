@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any
@@ -171,6 +172,13 @@ _PRIVILEGED_NAMES = {
     "hikvision_container_logs",
     "hikvision_check_vmd",
     "hikvision_restart_container",
+    "hikvision_isapi_health",
+    "hikvision_pipeline_diagnose",
+}
+_SIDECAR_GATED_NAMES = {
+    "hikvision_container_status",
+    "hikvision_container_logs",
+    "hikvision_check_vmd",
     "hikvision_isapi_health",
     "hikvision_pipeline_diagnose",
 }
@@ -391,10 +399,15 @@ def _legacy_lifecycle(name: str, raw: Mapping[str, Any], operation_kind: str) ->
     legacy_mutation = operation_kind != "read" and not name.startswith("mock_")
     forced_inactive = (
         name in _DANGEROUS_NAMES
-        or name in _PRIVILEGED_NAMES
+        or (name in _PRIVILEGED_NAMES and name not in _SIDECAR_GATED_NAMES)
         or name.startswith("openhasp_")
         or legacy_mutation
     )
+    if name in _SIDECAR_GATED_NAMES and not (
+        os.getenv("HIKVISION_DOCKER_SIDECAR_ENABLED") == "1"
+        and bool(os.environ.get("HIKVISION_DOCKER_SIDECAR_TOKEN", ""))
+    ):
+        forced_inactive = True
     if raw_state in {"disabled", "inactive"} or forced_inactive:
         lifecycle = "inactive"
     return lifecycle, availability

@@ -130,3 +130,29 @@ def test_changed_legacy_safety_classification_fails_registration():
     legacy["risk"] = "WRITE"
     with pytest.raises(ManifestError, match="classification changed"):
         normalize_manifest("iot_get_device_power", legacy)
+
+
+def test_hikvision_sidecar_capabilities_activate_only_with_enabled_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("HIKVISION_DOCKER_SIDECAR_ENABLED", raising=False)
+    monkeypatch.delenv("HIKVISION_DOCKER_SIDECAR_TOKEN", raising=False)
+
+    inactive = normalize_manifest("hikvision_container_status", raw("hikvision_container_status"))
+    assert inactive["active_state"] == "inactive"
+
+    monkeypatch.setenv("HIKVISION_DOCKER_SIDECAR_ENABLED", "1")
+    monkeypatch.setenv("HIKVISION_DOCKER_SIDECAR_TOKEN", "test-token")
+    active = normalize_manifest("hikvision_container_status", raw("hikvision_container_status"))
+    assert active["active_state"] == "active"
+
+
+def test_hikvision_restart_stays_inactive_when_sidecar_is_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HIKVISION_DOCKER_SIDECAR_ENABLED", "1")
+    monkeypatch.setenv("HIKVISION_DOCKER_SIDECAR_TOKEN", "test-token")
+
+    manifest = normalize_manifest("hikvision_restart_container", raw("hikvision_restart_container"))
+
+    assert manifest["active_state"] == "inactive"
