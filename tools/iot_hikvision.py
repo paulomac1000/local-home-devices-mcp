@@ -3,12 +3,12 @@
 Hikvision Doorbell Tools
 
 Debugging and control tools for Hikvision DS-KV6113-WPE1(C) video doorbell.
-Integrates Docker CLI, ISAPI HTTP API, and MQTT health monitoring.
+Integrates a confined Docker sidecar, ISAPI HTTP API, and MQTT health monitoring.
 """
 
 import base64
 import os
-from typing import Any
+from typing import Any, assert_never
 
 from tools.constants import (
     CAMERA_GATE_SNAPSHOTS_DIR,
@@ -20,69 +20,76 @@ from tools.constants import (
     start_tool_context,
 )
 from tools.hikvision.docker_client import (
+    SidecarError,
     _docker_available,
     count_call_events,
     count_vmd_events,
     get_container_logs,
     get_container_status,
-    restart_container,
 )
 from tools.hikvision.isapi_client import create_isapi_client
 from tools.validators import ValidationError, validate_required_string
 
 __all__ = [
-    "register_hikvision_tools",
-    "_hikvision_container_status",
-    "_hikvision_container_logs",
     "_hikvision_check_vmd",
-    "_hikvision_restart_container",
-    "_hikvision_take_snapshot",
-    "_hikvision_open_gate",
+    "_hikvision_container_logs",
+    "_hikvision_container_status",
     "_hikvision_device_info",
-    "_hikvision_get_motion_config",
-    "_hikvision_set_motion_detection",
-    "_hikvision_get_event_config",
     "_hikvision_get_alarm_server",
-    "_hikvision_snapshot_to_file",
+    "_hikvision_get_event_config",
+    "_hikvision_get_motion_config",
     "_hikvision_isapi_health",
+    "_hikvision_open_gate",
     "_hikvision_pipeline_diagnose",
+    "_hikvision_set_motion_detection",
+    "_hikvision_snapshot_to_file",
+    "_hikvision_take_snapshot",
+    "register_hikvision_tools",
 ]
 
 
 def _hikvision_container_status() -> str:
     """Get hikvision-doorbell Docker container running status and health."""
-    status = get_container_status()
-    return _success_response(status)
+    try:
+        return _success_response(get_container_status())
+    except SidecarError as exc:
+        return _sidecar_error(exc)
 
 
 def _hikvision_container_logs(since: str = "1h", tail: int = 100) -> str:
     """Fetch logs from the hikvision-doorbell container."""
-    logs = get_container_logs(since=since, tail=tail)
-    return _success_response(
-        {
-            "since": since,
-            "tail": tail,
-            "log_size_chars": len(logs),
-            "logs": logs,
-        }
-    )
+    try:
+        logs = get_container_logs(since=since, tail=tail)
+        return _success_response(
+            {
+                "since": since,
+                "tail": min(max(tail, 1), 200),
+                "log_size_chars": len(logs),
+                "logs": logs,
+            }
+        )
+    except SidecarError as exc:
+        return _sidecar_error(exc)
 
 
 def _hikvision_check_vmd(since: str = "4h") -> str:
     """Check if VMD events are flowing from the doorbell."""
-    result = count_vmd_events(since=since)
-    return _success_response(result)
+    try:
+        return _success_response(count_vmd_events(since=since))
+    except SidecarError as exc:
+        return _sidecar_error(exc)
 
 
-def _hikvision_restart_container() -> str:
-    """Restart the hikvision-doorbell Docker container."""
-    result = restart_container()
-    if result["success"]:
-        return _success_response(result)
-    return _error_response_extended(
-        code="DOCKER_ERROR",
-        message=result["message"],
-    )
+def _sidecar_error(error: SidecarError) -> str:
+    match error:
+        case SidecarError() as sidecar_error:
+            return _error_response_extended(
+                code=sidecar_error.code,
+                message=str(sidecar_error),
+                retryable=False,
+            )
+        case unreachable:
+            assert_never(unreachable)
 
 
 def _hikvision_take_snapshot() -> str:
@@ -253,7 +260,7 @@ def _hikvision_isapi_health(since: str = "4h") -> str:
 
     Combines Docker container status, VMD events, and call events
     into a single health assessment. Does not call ISAPI directly --
-    uses Docker client functions that inspect container logs.
+    uses confined sidecar operations that inspect bounded container logs.
 
     Args:
         since: Time window for event counting (default "4h").
@@ -291,6 +298,8 @@ def _hikvision_isapi_health(since: str = "4h") -> str:
                 "issues": issues,
             }
         )
+    except SidecarError as exc:
+        return _sidecar_error(exc)
     except ValueError as exc:
         return _error_response_extended(code="MISSING_CREDENTIALS", message=str(exc))
     except Exception as exc:
@@ -357,6 +366,8 @@ def _hikvision_pipeline_diagnose() -> str:
                 "issues": issues,
             }
         )
+    except SidecarError as exc:
+        return _sidecar_error(exc)
     except ValueError as exc:
         return _error_response_extended(code="MISSING_CREDENTIALS", message=str(exc))
     except Exception as exc:
@@ -367,10 +378,10 @@ def register_hikvision_tools(mcp: Any) -> None:
     """Register Hikvision doorbell tools with the MCP server.
 
     ISAPI tools (direct device communication) always register.
-    Docker-dependent tools require /var/run/docker.sock.
+    Docker-dependent tools require the opted-in, loopback-only sidecar.
     """
 
-    # Docker-dependent tools — only when Docker socket is available
+    # Container tools remain hidden until the sidecar is explicitly enabled.
     if _docker_available():
 
         @mcp.tool()
@@ -451,39 +462,6 @@ def register_hikvision_tools(mcp: Any) -> None:
                 start_tool_context()
                 increment_tool_count("hikvision_check_vmd")
                 return _hikvision_check_vmd(since)
-            except Exception as exc:
-                return _error_response_extended(code="INTERNAL_ERROR", message=str(exc))
-
-        @mcp.tool()
-        @inject_tool_risk_prefix
-        def hikvision_restart_container() -> str:
-            """Restart the hikvision-doorbell Docker container.
-
-            WARNING: Write operation - drops the ISAPI connection to the doorbell
-            and re-authenticates. The doorbell is unmonitored for ~10-15 seconds
-            during restart. Use only when hikvision_check_vmd() confirms ISAPI is
-            dead (isapi_healthy=false for 4+ hours).
-
-            After restart, verify recovery with:
-            1. hikvision_container_logs(since="30s") - look for "Connected to doorbell"
-            2. hikvision_check_vmd(since="30s") - VMD should resume within seconds
-
-            Returns:
-                JSON with success (bool) and message (str).
-
-            @since v1.4.0
-            """
-            try:
-                start_tool_context()
-                check_write_enabled()
-                increment_tool_count("hikvision_restart_container")
-                return _hikvision_restart_container()
-            except ValidationError as exc:
-                return _error_response_extended(
-                    code="WRITE_DISABLED",
-                    message=str(exc),
-                    suggestion="Ask the server operator to set ENABLE_WRITE_OPERATIONS=1.",
-                )
             except Exception as exc:
                 return _error_response_extended(code="INTERNAL_ERROR", message=str(exc))
 
@@ -697,7 +675,7 @@ def register_hikvision_tools(mcp: Any) -> None:
         except Exception as exc:
             return _error_response_extended(code="INTERNAL_ERROR", message=str(exc))
 
-    # Docker-dependent composite tools — only when Docker socket is available
+    # Composite container diagnostics use the same explicitly enabled sidecar.
     if _docker_available():
 
         @mcp.tool()

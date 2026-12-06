@@ -1,11 +1,64 @@
 services:
   local-home-devices-mcp:
-    image: ghcr.io/paulomac1000/local-home-devices-mcp:latest
+    image: ghcr.io/paulomac1000/local-home-devices-mcp@sha256:REPLACE_WITH_VERIFIED_DIGEST
     env_file: .env
+    environment:
+      MCP_TRANSPORT: http
+      BIND_HOST: 127.0.0.1
+      MCP_PORT: 9102
+      MCP_PATH: /mcp
+      MCP_ARTIFACT_ROOT: /app/data/artifacts
+      HIKVISION_DOCKER_SIDECAR_ENABLED: ${HIKVISION_DOCKER_SIDECAR_ENABLED:-0}
+      HIKVISION_DOCKER_SIDECAR_TOKEN: ${HIKVISION_DOCKER_SIDECAR_TOKEN:-}
     network_mode: host
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
     volumes:
       - local-home-devices-mcp-data:/app/data
+      - docker-sidecar-http:/run/hikvision-sidecar
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  hikvision-docker-sidecar:
+    image: ghcr.io/paulomac1000/local-home-devices-mcp@sha256:REPLACE_WITH_VERIFIED_DIGEST
+    profiles: [hikvision-docker-sidecar]
+    entrypoint: ["python", "-m", "docker_sidecar.server"]
+    environment:
+      HIKVISION_DOCKER_SIDECAR_TOKEN: ${HIKVISION_DOCKER_SIDECAR_TOKEN:-}
+      DOCKER_ENGINE_SOCKET: /var/run/docker.sock
+      DOCKER_SIDECAR_HTTP_SOCKET: /run/hikvision-sidecar/sidecar.sock
+    networks:
+      - hikvision-sidecar-internal
+    group_add:
+      - "0"
+    volumes:
+      - ${DOCKER_ENGINE_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock:ro
+      - docker-sidecar-http:/run/hikvision-sidecar
+    read_only: true
+    tmpfs:
+      - /tmp:size=4m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import socket; client=socket.socket(socket.AF_UNIX); client.settimeout(1); client.connect('/run/hikvision-sidecar/sidecar.sock'); client.close()
+      interval: 5s
+      timeout: 2s
+      retries: 3
+      start_period: 5s
     restart: unless-stopped
 
 volumes:
   local-home-devices-mcp-data:
+  docker-sidecar-http:
+
+networks:
+  hikvision-sidecar-internal:
+    internal: true

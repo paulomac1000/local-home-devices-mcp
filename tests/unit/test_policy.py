@@ -1,0 +1,822 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from local_home_devices_mcp.config import Settings
+from local_home_devices_mcp.mock_runtime import MOCK_MANIFESTS, MockTargetResolver
+from local_home_devices_mcp.policy import (
+    AsyncSlidingWindowLimiter,
+    OperationGate,
+    PolicyError,
+    Principal,
+    RateLimitExceeded,
+    current_context,
+)
+from local_home_devices_mcp.targeting import TargetError
+
+pytestmark = pytest.mark.unit
+
+READ = Principal("reader", frozenset({"devices:read"}), "test")
+POWER_WRITER = Principal("writer", frozenset({"devices:power:write"}), "test")
+GENERIC_WRITER = Principal("writer", frozenset({"devices:write"}), "test")
+ADMIN = Principal("admin", frozenset({"devices:admin"}), "test")
+
+
+def gate(*, write_enabled: bool = True, rate_limit: int = 60) -> OperationGate:
+    base = Settings.for_mock()
+    settings = Settings(
+        **{
+            **{field: getattr(base, field) for field in base.__dataclass_fields__},
+            "write_enabled": write_enabled,
+        }
+    )
+    return OperationGate(
+        settings,
+        MOCK_MANIFESTS,
+        target_resolver=MockTargetResolver(),
+        rate_limit_per_minute=rate_limit,
+    )
+
+
+@pytest.mark.asyncio
+async def test_read_scope_can_read():
+    runtime = gate()
+    result = await runtime.invoke_async(
+        "mock_get_state",
+        lambda identifier: identifier,
+        {"identifier": "dev_mock_light"},
+        READ,
+    )
+    assert result == "dev_mock_light"
+
+
+@pytest.mark.asyncio
+async def test_generic_write_scope_does_not_authorize_power_write():
+    runtime = gate()
+    with pytest.raises(PolicyError, match="devices:power:write"):
+        await runtime.invoke_async(
+            "mock_set_power",
+            lambda identifier, power: power,
+            {"identifier": "dev_mock_light", "power": True},
+            GENERIC_WRITER,
+        )
+
+
+@pytest.mark.asyncio
+async def test_exact_write_scope_can_write_when_operator_enabled():
+    runtime = gate()
+    result = await runtime.invoke_async(
+        "mock_set_power",
+        lambda identifier, power: power,
+        {"identifier": "dev_mock_light", "power": True},
+        POWER_WRITER,
+    )
+    assert result is True
+
+
+@pytest.mark.asyncio
+async def test_write_requires_operator_enablement():
+    runtime = gate(write_enabled=False)
+    with pytest.raises(PolicyError, match="disabled"):
+        await runtime.invoke_async(
+            "mock_set_power",
+            lambda identifier, power: power,
+            {"identifier": "dev_mock_light", "power": True},
+            POWER_WRITER,
+        )
+
+
+@pytest.mark.asyncio
+async def test_request_context_is_scoped():
+    runtime = gate()
+    observed = await runtime.invoke_async(
+        "mock_set_power",
+        lambda identifier, power: current_context(),
+        {"identifier": "dev_mock_light", "power": True},
+        POWER_WRITER,
+    )
+    assert observed is not None and observed.principal.subject == "writer"
+    assert current_context() is None
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_is_per_principal():
+    runtime = gate(rate_limit=1)
+    await runtime.invoke_async(
+        "mock_get_state",
+        lambda identifier: identifier,
+        {"identifier": "dev_mock_light"},
+        READ,
+    )
+    with pytest.raises(RateLimitExceeded):
+        await runtime.invoke_async(
+            "mock_get_state",
+            lambda identifier: identifier,
+            {"identifier": "dev_mock_light"},
+            READ,
+        )
+
+
+def test_model_force_argument_is_rejected():
+    raw = {
+        "iot_execute_command": {
+            **MOCK_MANIFESTS["mock_set_power"],
+            "name": "iot_execute_command",
+            "risk": "DESTRUCTIVE",
+            "side_effects": "destructive",
+        }
+    }
+    runtime = OperationGate(Settings.for_mock(), raw)
+    with pytest.raises(PolicyError, match="cannot override"):
+        runtime.authorize("iot_execute_command", {"force": True}, ADMIN)
+
+
+@pytest.mark.asyncio
+async def test_target_concurrency_honors_limit_one():
+    runtime = gate()
+    active = 0
+    max_active = 0
+
+    async def operation(identifier: str, power: bool) -> bool:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        await asyncio.sleep(0.02)
+        active -= 1
+        return power
+
+    await asyncio.gather(
+        runtime.invoke_async(
+            "mock_set_power",
+            operation,
+            {"identifier": "Mock Light", "power": True},
+            POWER_WRITER,
+        ),
+        runtime.invoke_async(
+            "mock_set_power",
+            operation,
+            {"identifier": "dev_mock_light", "power": False},
+            POWER_WRITER,
+        ),
+    )
+    assert max_active == 1
+
+
+@pytest.mark.asyncio
+async def test_unstarted_write_deadline_is_not_reported_unknown_and_keeps_permit() -> None:
+    from local_home_devices_mcp.composition import PublicInvocationError, _invoke_public_component
+    from local_home_devices_mcp.policy import register_backend_completion
+
+    runtime = gate()
+    runtime.catalog["mock_set_power"]["extensions"]["timeout_ms"] = 1000
+    runtime.catalog["mock_set_power"]["concurrency"]["queue_limit"] = 0
+    release_worker = asyncio.Event()
+
+    async def callback() -> None:
+        context = current_context()
+        assert context is not None
+        context.mutation_dispatch_tracked = True
+        completion = asyncio.create_task(release_worker.wait())
+        register_backend_completion(completion)
+        await asyncio.Event().wait()
+
+    with pytest.raises(PublicInvocationError) as raised:
+        await _invoke_public_component(
+            runtime,
+            runtime.settings,
+            "mock_set_power",
+            {"identifier": "dev_mock_light", "power": True},
+            POWER_WRITER,
+            callback,
+        )
+    assert raised.value.code == "DEADLINE_EXCEEDED"
+    assert raised.value.unknown_outcome is False
+    assert runtime.concurrency.entry_count == 1
+    with pytest.raises(PolicyError, match="queue is full"):
+        await runtime.invoke_async(
+            "mock_set_power",
+            lambda identifier, power: power,
+            {"identifier": "dev_mock_light", "power": False},
+            POWER_WRITER,
+        )
+    release_worker.set()
+    await asyncio.gather(*tuple(runtime._supervisors))
+    assert runtime.concurrency.entry_count == 0
+
+
+@pytest.mark.asyncio
+async def test_dispatched_write_deadline_is_reported_unknown() -> None:
+    from local_home_devices_mcp.composition import PublicInvocationError, _invoke_public_component
+    from local_home_devices_mcp.policy import register_backend_completion
+
+    runtime = gate()
+    runtime.catalog["mock_set_power"]["extensions"]["timeout_ms"] = 1000
+    release_worker = asyncio.Event()
+
+    async def callback() -> None:
+        context = current_context()
+        assert context is not None
+        context.mutation_dispatch_tracked = True
+        context.mutation_dispatched = True
+        completion = asyncio.create_task(release_worker.wait())
+        register_backend_completion(completion)
+        await asyncio.Event().wait()
+
+    with pytest.raises(PublicInvocationError) as raised:
+        await _invoke_public_component(
+            runtime,
+            runtime.settings,
+            "mock_set_power",
+            {"identifier": "dev_mock_light", "power": True},
+            POWER_WRITER,
+            callback,
+        )
+    assert raised.value.code == "UNKNOWN_OUTCOME"
+    assert raised.value.unknown_outcome is True
+    release_worker.set()
+    await asyncio.gather(*tuple(runtime._supervisors))
+
+
+def test_timeout_above_manifest_budget_is_rejected():
+    runtime = gate()
+    with pytest.raises(PolicyError, match="timeout_seconds"):
+        runtime.authorize("mock_get_state", {"timeout_seconds": 2}, READ)
+
+
+def test_hostname_in_ip_parameter_is_rejected():
+    runtime = gate()
+    with pytest.raises(TargetError, match="invalid IP address"):
+        runtime.authorize("mock_get_state", {"ip_address": "localhost"}, READ)
+
+
+def real_gate(tmp_path, **overrides) -> OperationGate:
+    from tools.constants import TOOL_MANIFESTS
+
+    base = Settings.for_mock()
+    fields = {field: getattr(base, field) for field in base.__dataclass_fields__}
+    fields.update(overrides)
+    if not fields.get("pilot_grant_ledger_path"):
+        fields["pilot_grant_ledger_path"] = tmp_path / "pilot-ledger.json"
+    settings = Settings(**fields)
+    return OperationGate(settings, TOOL_MANIFESTS, target_resolver=None)
+
+
+PILOT_WRITER = Principal("pilot", frozenset({"devices:pilot-startup-command:write"}), "test")
+
+
+class TestPilotMutationAuthorization:
+    """Typed bound pilot grants (MCP-04): identity, operation, state, budget."""
+
+    GRANT_TOKEN = "p" * 32
+    tmp_path: object = None
+
+    @staticmethod
+    def _grant_json(**overrides) -> str:
+        import json
+
+        base = {
+            "token": "p" * 32,
+            "target_id": "dev_pilot",
+            "mac": "aa:bb:cc:dd:ee:ff",
+            "firmware_build": "1.17.482",
+            "operation": "iot_set_startup_command",
+            "expected_before_sha256": "a" * 64,
+            "max_operations": 1,
+            "issued_at": "2026-01-01T00:00:00+00:00",
+            "expires_at": "2099-01-01T00:00:00+00:00",
+        }
+        base.update(overrides)
+        return json.dumps(base)
+
+    @pytest.fixture(autouse=True)
+    def _reset_grant(self):
+        from local_home_devices_mcp.pilot_grant import set_active_grant
+
+        set_active_grant(None)
+        yield
+        set_active_grant(None)
+
+    def _activate_grant(self, tmp_path, **overrides):
+        import json
+
+        from local_home_devices_mcp.pilot_grant import parse_grant, set_active_grant
+
+        base = {
+            "token": "p" * 32,
+            "target_id": "dev_pilot",
+            "mac": "aa:bb:cc:dd:ee:ff",
+            "firmware_build": "1.17.482",
+            "operation": "iot_set_startup_command",
+            "expected_before_sha256": "a" * 64,
+            "max_operations": 1,
+            "issued_at": datetime.now(UTC).isoformat(),
+            "expires_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+        }
+        base.update(overrides)
+        grant = parse_grant(json.dumps(base), "test")
+        set_active_grant(grant)
+        self.tmp_path = tmp_path
+        return grant
+
+    def test_pilot_write_rejected_when_pilot_disabled(self, tmp_path):
+        runtime = real_gate(tmp_path, write_enabled=True, pilot_mutations_enabled=False)
+        with pytest.raises(PolicyError, match="pilot mutation is disabled"):
+            runtime.authorize(
+                "iot_set_startup_command",
+                {"identifier": "dev_x", "expected_current_sha256": "a" * 64},
+                PILOT_WRITER,
+            )
+
+    def test_pilot_write_requires_grant_when_enabled(self, tmp_path):
+        runtime = real_gate(tmp_path, pilot_mutations_enabled=True)
+        with pytest.raises(PolicyError, match="no operator grant is configured"):
+            runtime.authorize(
+                "iot_set_startup_command",
+                {"identifier": "dev_x", "expected_current_sha256": "a" * 64},
+                PILOT_WRITER,
+            )
+
+    def test_pilot_write_refuses_wrong_token(self, tmp_path):
+        self._activate_grant(
+            tmp_path,
+        )
+        runtime = real_gate(tmp_path, pilot_mutations_enabled=True)
+        with pytest.raises(PolicyError, match="token does not match"):
+            runtime.authorize(
+                "iot_set_startup_command",
+                {
+                    "identifier": "dev_x",
+                    "expected_current_sha256": "a" * 64,
+                    "pilot_grant_token": "w" * 32,
+                },
+                PILOT_WRITER,
+            )
+
+    def test_pilot_write_authorized_with_matching_grant(self, tmp_path):
+        payload_sha = hashlib.sha256(b"new command").hexdigest()
+        self._activate_grant(tmp_path, payload_sha256=payload_sha)
+        runtime = real_gate(tmp_path, pilot_mutations_enabled=True)
+        runtime.authorize(
+            "iot_set_startup_command",
+            {
+                "identifier": "dev_x",
+                "expected_current_sha256": "a" * 64,
+                "command": "new command",
+                "pilot_grant_token": self.GRANT_TOKEN,
+            },
+            PILOT_WRITER,
+        )
+
+    def test_payload_capable_grant_without_payload_bind_refused_before_budget(self, tmp_path):
+        """MCP-04 hardening: applicable payload SHA must be bound and match."""
+        self._activate_grant(tmp_path)
+        runtime = real_gate(tmp_path, pilot_mutations_enabled=True)
+        with pytest.raises(PolicyError, match="must bind payload_sha256"):
+            runtime.authorize(
+                "iot_set_startup_command",
+                {
+                    "identifier": "dev_x",
+                    "expected_current_sha256": "a" * 64,
+                    "command": "new command",
+                    "pilot_grant_token": self.GRANT_TOKEN,
+                },
+                PILOT_WRITER,
+            )
+
+    def test_pilot_write_does_not_require_global_write_enabled(self, tmp_path):
+        payload_sha = hashlib.sha256(b"new command").hexdigest()
+        self._activate_grant(tmp_path, payload_sha256=payload_sha)
+        runtime = real_gate(tmp_path, write_enabled=False, pilot_mutations_enabled=True)
+        runtime.authorize(
+            "iot_set_startup_command",
+            {
+                "identifier": "dev_x",
+                "expected_current_sha256": "a" * 64,
+                "command": "new command",
+                "pilot_grant_token": self.GRANT_TOKEN,
+            },
+            PILOT_WRITER,
+        )
+
+    def test_pilot_write_requires_pilot_scope(self, tmp_path):
+        payload_sha = hashlib.sha256(b"new command").hexdigest()
+        self._activate_grant(tmp_path, payload_sha256=payload_sha)
+        runtime = real_gate(tmp_path, pilot_mutations_enabled=True)
+        with pytest.raises(PolicyError, match="devices:pilot-startup-command:write"):
+            runtime.authorize(
+                "iot_set_startup_command",
+                {
+                    "identifier": "dev_x",
+                    "expected_current_sha256": "a" * 64,
+                    "command": "new command",
+                    "pilot_grant_token": self.GRANT_TOKEN,
+                },
+                GENERIC_WRITER,
+            )
+
+    def test_pilot_write_refuses_operation_mismatch(self, tmp_path):
+        self._activate_grant(tmp_path, operation="iot_set_flashvars_channel")
+        runtime = real_gate(tmp_path, pilot_mutations_enabled=True)
+        with pytest.raises(PolicyError, match="binds operation"):
+            runtime.authorize(
+                "iot_set_startup_command",
+                {
+                    "identifier": "dev_x",
+                    "expected_current_sha256": "a" * 64,
+                    "pilot_grant_token": self.GRANT_TOKEN,
+                },
+                PILOT_WRITER,
+            )
+
+    def test_pilot_write_refuses_expected_before_mismatch(self, tmp_path):
+        self._activate_grant(tmp_path, expected_before_sha256="b" * 64)
+        runtime = real_gate(tmp_path, pilot_mutations_enabled=True)
+        with pytest.raises(PolicyError, match="expected-before bind"):
+            runtime.authorize(
+                "iot_set_startup_command",
+                {
+                    "identifier": "dev_x",
+                    "expected_current_sha256": "a" * 64,
+                    "pilot_grant_token": self.GRANT_TOKEN,
+                },
+                PILOT_WRITER,
+            )
+
+    def test_pilot_write_refuses_payload_mismatch(self, tmp_path):
+        payload_sha = hashlib.sha256(b"new command").hexdigest()
+        self._activate_grant(tmp_path, payload_sha256=payload_sha)
+        runtime = real_gate(tmp_path, pilot_mutations_enabled=True)
+        with pytest.raises(PolicyError, match="payload bind"):
+            runtime.authorize(
+                "iot_set_startup_command",
+                {
+                    "identifier": "dev_x",
+                    "expected_current_sha256": "a" * 64,
+                    "command": "other command",
+                    "pilot_grant_token": self.GRANT_TOKEN,
+                },
+                PILOT_WRITER,
+            )
+
+    def test_pilot_write_accepts_matching_payload_bind(self, tmp_path):
+        payload_sha = hashlib.sha256(b"new command").hexdigest()
+        self._activate_grant(tmp_path, payload_sha256=payload_sha)
+
+        runtime = real_gate(tmp_path, pilot_mutations_enabled=True)
+        runtime.authorize(
+            "iot_set_startup_command",
+            {
+                "identifier": "dev_x",
+                "expected_current_sha256": "a" * 64,
+                "command": "new command",
+                "pilot_grant_token": self.GRANT_TOKEN,
+            },
+            PILOT_WRITER,
+        )
+
+    def test_pilot_grant_single_operation_then_exhausted(self, tmp_path):
+        """One grant = one operation; the consumed state is durable in the ledger."""
+        import json
+
+        from local_home_devices_mcp.pilot_grant import get_active_grant
+
+        payload_sha = hashlib.sha256(b"new command").hexdigest()
+        fixed_binds = {
+            "payload_sha256": payload_sha,
+            "issued_at": "2026-01-01T00:00:00+00:00",
+            "expires_at": "2099-01-01T00:00:00+00:00",
+        }
+        grant = self._activate_grant(tmp_path, **fixed_binds)
+        runtime = real_gate(tmp_path, pilot_mutations_enabled=True)
+        arguments = {
+            "identifier": "dev_x",
+            "expected_current_sha256": "a" * 64,
+            "command": "new command",
+            "pilot_grant_token": self.GRANT_TOKEN,
+        }
+        runtime.authorize("iot_set_startup_command", dict(arguments), PILOT_WRITER)
+        with pytest.raises(PolicyError, match="already consumed"):
+            runtime.authorize("iot_set_startup_command", dict(arguments), PILOT_WRITER)
+
+        ledger_path = tmp_path / "pilot-ledger.json"
+        ledger = json.loads(ledger_path.read_text())
+        assert ledger["grants"][grant.fingerprint]["consumed"] == 1
+        assert grant.token not in ledger_path.read_text()
+
+        # Restart simulation: drop all in-memory state, rebuild the gate from
+        # fresh settings — the ledger still refuses the consumed grant.
+        from local_home_devices_mcp.pilot_grant import set_active_grant
+
+        set_active_grant(None)
+        self._activate_grant(tmp_path, **fixed_binds)
+        restarted = real_gate(tmp_path, pilot_mutations_enabled=True)
+        with pytest.raises(PolicyError, match="already consumed"):
+            restarted.authorize("iot_set_startup_command", dict(arguments), PILOT_WRITER)
+        assert get_active_grant() is not None
+
+    def test_pilot_target_refuses_stale_identity(self, tmp_path):
+        from local_home_devices_mcp.targeting import BoundTarget
+
+        self._activate_grant(tmp_path, target_id="dev_pilot")
+        runtime = real_gate(tmp_path, pilot_mutations_enabled=True)
+        target = BoundTarget(
+            target_id="dev_other", address="192.0.2.50", display_name="other", fingerprint="f" * 64
+        )
+        with pytest.raises(PolicyError, match="different target identity"):
+            runtime._authorize_pilot_target("iot_set_startup_command", target)
+
+    def test_pilot_target_accepts_bound_identity(self, tmp_path):
+        from local_home_devices_mcp.targeting import BoundTarget
+
+        self._activate_grant(tmp_path, target_id="dev_pilot")
+        runtime = real_gate(tmp_path, pilot_mutations_enabled=True)
+        target = BoundTarget(
+            target_id="dev_pilot",
+            address="192.0.2.50",
+            display_name="pilot",
+            fingerprint="f" * 64,
+        )
+        runtime._authorize_pilot_target("iot_set_startup_command", target)
+
+    def test_pilot_target_allowlist_rejects_unlisted_target(self, tmp_path):
+        from local_home_devices_mcp.targeting import BoundTarget
+
+        runtime = real_gate(
+            tmp_path, pilot_mutations_enabled=True, pilot_mutation_targets=("dev_allowed",)
+        )
+        target = BoundTarget(
+            target_id="dev_other", address="192.0.2.50", display_name="other", fingerprint="f" * 64
+        )
+        with pytest.raises(PolicyError, match="restricted to explicit targets"):
+            runtime._authorize_pilot_target("iot_set_startup_command", target)
+
+    def test_pilot_target_allowlist_permits_listed_target(self, tmp_path):
+        from local_home_devices_mcp.targeting import BoundTarget
+
+        runtime = real_gate(
+            tmp_path, pilot_mutations_enabled=True, pilot_mutation_targets=("dev_allowed",)
+        )
+        target = BoundTarget(
+            target_id="dev_allowed",
+            address="192.0.2.50",
+            display_name="allowed",
+            fingerprint="f" * 64,
+        )
+        runtime._authorize_pilot_target("iot_set_startup_command", target)
+
+    def test_non_pilot_write_still_requires_global_flag(self, tmp_path):
+        runtime = gate(write_enabled=False)
+        with pytest.raises(PolicyError, match="write operations are disabled"):
+            runtime.authorize(
+                "mock_set_power",
+                {"identifier": "dev_mock_light", "power": "ON"},
+                POWER_WRITER,
+            )
+
+    def test_pilot_read_tool_is_active_and_readable_without_pilot_mode(self, tmp_path):
+        from local_home_devices_mcp.manifests import is_runtime_active
+        from tools.constants import TOOL_MANIFESTS
+
+        assert is_runtime_active(TOOL_MANIFESTS["iot_get_startup_config"])
+        runtime = real_gate(tmp_path, pilot_mutations_enabled=False, write_enabled=False)
+        runtime.authorize("iot_get_startup_config", {"identifier": "dev_x"}, READ)
+
+
+@pytest.mark.asyncio
+async def test_rate_limiter_principal_registry_is_bounded_and_expires() -> None:
+    limiter = AsyncSlidingWindowLimiter(limit=2, window_seconds=1.0, max_principals=2)
+    await limiter.check("alice", now=0.0)
+    await limiter.check("bob", now=0.0)
+    assert limiter.entry_count == 2
+    with pytest.raises(RateLimitExceeded, match="capacity"):
+        await limiter.check("charlie", now=0.1)
+    await limiter.check("charlie", now=2.0)
+    assert limiter.entry_count == 1
+
+
+class TestPilotPayloadBindingPerCapability:
+    """Payload digest binds follow each capability's declared payload argument."""
+
+    @pytest.fixture(autouse=True)
+    def _reset_grant(self):
+        from local_home_devices_mcp.pilot_grant import set_active_grant
+
+        set_active_grant(None)
+        yield
+        set_active_grant(None)
+
+    def _activate(self, operation: str, payload_sha256: str | None = None, **overrides):
+        import json
+        from datetime import datetime, timedelta
+
+        from local_home_devices_mcp.pilot_grant import parse_grant, set_active_grant
+
+        base = {
+            "token": "t" * 32,
+            "target_id": "dev_pilot",
+            "mac": "aa:bb:cc:dd:ee:ff",
+            "firmware_build": "1.17.482",
+            "operation": operation,
+            "expected_before_sha256": "a" * 64,
+            "max_operations": 1,
+            "issued_at": datetime.now(UTC).isoformat(),
+            "expires_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+        }
+        if payload_sha256 is not None:
+            base["payload_sha256"] = payload_sha256
+        base.update(overrides)
+        grant = parse_grant(json.dumps(base), "TEST")
+        set_active_grant(grant)
+        return grant
+
+    @staticmethod
+    def _real_gate(tmp_path, **overrides) -> OperationGate:
+        from tools.constants import TOOL_MANIFESTS
+
+        base = Settings.for_mock()
+        fields = {field: getattr(base, field) for field in base.__dataclass_fields__}
+        fields.update(overrides)
+        if not fields.get("pilot_grant_ledger_path"):
+            fields["pilot_grant_ledger_path"] = tmp_path / "pilot-ledger.json"
+        return OperationGate(Settings(**fields), TOOL_MANIFESTS, target_resolver=None)
+
+    PILOT = Principal("pilot", frozenset({"devices:admin"}), "test")
+    TOKEN = "t" * 32
+
+    def test_startup_command_payload_bind_accepted(self, tmp_path):
+        payload_sha = hashlib.sha256(b"new command").hexdigest()
+        self._activate("iot_set_startup_command", payload_sha256=payload_sha)
+        runtime = self._real_gate(tmp_path, pilot_mutations_enabled=True)
+        runtime.authorize(
+            "iot_set_startup_command",
+            {
+                "identifier": "dev_x",
+                "expected_current_sha256": "a" * 64,
+                "command": "new command",
+                "pilot_grant_token": self.TOKEN,
+            },
+            self.PILOT,
+        )
+
+    def test_startup_command_payload_bind_mismatch_refused_without_budget(self, tmp_path):
+        payload_sha = hashlib.sha256(b"new command").hexdigest()
+        self._activate("iot_set_startup_command", payload_sha256=payload_sha, max_operations=1)
+        runtime = self._real_gate(tmp_path, pilot_mutations_enabled=True)
+        arguments = {
+            "identifier": "dev_x",
+            "expected_current_sha256": "a" * 64,
+            "command": "different",
+            "pilot_grant_token": self.TOKEN,
+        }
+        with pytest.raises(PolicyError, match="payload bind"):
+            runtime.authorize("iot_set_startup_command", arguments, self.PILOT)
+        from local_home_devices_mcp.pilot_grant import get_active_grant
+
+        runtime.authorize(
+            "iot_set_startup_command",
+            {**arguments, "command": "new command"},
+            self.PILOT,
+        )
+        assert get_active_grant() is not None
+
+    def test_flashvars_value_payload_bind_accepted(self, tmp_path):
+        from hashlib import sha256 as _sha
+
+        self._activate(
+            "iot_set_flashvars_channel",
+            payload_sha256=_sha(b"1").hexdigest(),
+            expected_before_sha256=_sha(b"7").hexdigest(),
+        )
+        runtime = self._real_gate(tmp_path, pilot_mutations_enabled=True)
+        runtime.authorize(
+            "iot_set_flashvars_channel",
+            {
+                "identifier": "dev_x",
+                "channel": 207,
+                "value": 1,
+                "expected_current_value": 7,
+                "pilot_grant_token": self.TOKEN,
+            },
+            self.PILOT,
+        )
+
+    def test_flashvars_value_payload_bind_mismatch_refused(self, tmp_path):
+        from hashlib import sha256 as _sha
+
+        self._activate(
+            "iot_set_flashvars_channel",
+            payload_sha256=_sha(b"1").hexdigest(),
+            expected_before_sha256=_sha(b"7").hexdigest(),
+        )
+        runtime = self._real_gate(tmp_path, pilot_mutations_enabled=True)
+        with pytest.raises(PolicyError, match="payload bind"):
+            runtime.authorize(
+                "iot_set_flashvars_channel",
+                {
+                    "identifier": "dev_x",
+                    "channel": 207,
+                    "value": 0,
+                    "expected_current_value": 7,
+                    "pilot_grant_token": self.TOKEN,
+                },
+                self.PILOT,
+            )
+
+    def test_restart_grant_with_payload_bind_is_unsupported(self, tmp_path):
+        self._activate(
+            "iot_pilot_restart",
+            payload_sha256=hashlib.sha256(b"whatever").hexdigest(),
+        )
+        runtime = self._real_gate(tmp_path, pilot_mutations_enabled=True)
+        with pytest.raises(PolicyError, match="no payload argument"):
+            runtime.authorize(
+                "iot_pilot_restart",
+                {
+                    "identifier": "dev_x",
+                    "expected_current_sha256": "a" * 64,
+                    "pilot_grant_token": self.TOKEN,
+                },
+                self.PILOT,
+            )
+
+    def test_restart_grant_without_payload_bind_accepted(self, tmp_path):
+        self._activate("iot_pilot_restart")
+        runtime = self._real_gate(tmp_path, pilot_mutations_enabled=True)
+        runtime.authorize(
+            "iot_pilot_restart",
+            {
+                "identifier": "dev_x",
+                "expected_current_sha256": "a" * 64,
+                "pilot_grant_token": self.TOKEN,
+            },
+            self.PILOT,
+        )
+
+    def test_wrong_token_consumes_no_budget(self, tmp_path):
+        self._activate(
+            "iot_set_startup_command", payload_sha256=hashlib.sha256(b"new command").hexdigest()
+        )
+        runtime = self._real_gate(tmp_path, pilot_mutations_enabled=True)
+        arguments = {
+            "identifier": "dev_x",
+            "expected_current_sha256": "a" * 64,
+            "pilot_grant_token": "w" * 32,
+        }
+        with pytest.raises(PolicyError, match="token does not match"):
+            runtime.authorize("iot_set_startup_command", arguments, self.PILOT)
+        runtime.authorize(
+            "iot_set_startup_command",
+            {**arguments, "command": "new command", "pilot_grant_token": self.TOKEN},
+            self.PILOT,
+        )
+
+
+class TestPilotChannelBindInGate:
+    """The CH207 bind is enforced by the gate before grant consumption."""
+
+    def test_wrong_channel_refused_without_burning_grant(self, tmp_path):
+        import hashlib
+        import json
+        from datetime import datetime, timedelta
+
+        from local_home_devices_mcp.pilot_grant import parse_grant, set_active_grant
+
+        set_active_grant(None)
+        base = {
+            "token": "t" * 32,
+            "target_id": "dev_pilot",
+            "mac": "aa:bb:cc:dd:ee:ff",
+            "firmware_build": "1.17.482",
+            "operation": "iot_set_flashvars_channel",
+            "expected_before_sha256": hashlib.sha256(b"7").hexdigest(),
+            "payload_sha256": hashlib.sha256(b"1").hexdigest(),
+            "max_operations": 1,
+            "issued_at": datetime.now(UTC).isoformat(),
+            "expires_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+        }
+        set_active_grant(parse_grant(json.dumps(base), "TEST"))
+        runtime = real_gate(tmp_path, pilot_mutations_enabled=True)
+        arguments = {
+            "identifier": "dev_x",
+            "channel": 200,
+            "value": 1,
+            "expected_current_value": 7,
+            "pilot_grant_token": "t" * 32,
+        }
+        flashvars_writer = Principal("pilot", frozenset({"devices:pilot-flashvars:write"}), "test")
+        with pytest.raises(PolicyError, match="binds this capability"):
+            runtime.authorize("iot_set_flashvars_channel", arguments, flashvars_writer)
+
+        ledger_path = tmp_path / "pilot-ledger.json"
+        assert not ledger_path.exists() or json.loads(ledger_path.read_text())["grants"] == {}
+
+        arguments["channel"] = 207
+        runtime.authorize("iot_set_flashvars_channel", arguments, flashvars_writer)
+        ledger = json.loads(ledger_path.read_text())
+        assert len(ledger["grants"]) == 1
+
+        set_active_grant(None)

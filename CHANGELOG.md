@@ -1,5 +1,58 @@
 # Changelog
 
+## [Unreleased]
+
+Startup-config capability port plus pilot operation-set audit (MCP-01..05) and operator-review safety hardening (phase-4 WP1).
+
+### Added
+- **Persistent grant consumption ledger**: consumed pilot grants stay refused across MCP process/container restarts. The ledger (`MCP_PILOT_GRANT_LEDGER`, default `MCP_ARTIFACT_ROOT/pilot-grant-ledger.json`) stores only a non-secret grant fingerprint (binds hash; the bearer token is never persisted) plus consumed state, written atomically under an exclusive flock with 0600 permissions; an unavailable or corrupt ledger fails closed.
+- **FlashVars durability semantics**: `iot_get_flashvars_channel` is documented and receipted as the firmware's currently reported value, not durable proof; durable persistence is proven only by a read after a verified restart.
+- **`iot_get_startup_config` (READ, active by default)**: byte-exact OpenBK startup-command read via the `/startup_command` device page; the `/api/info` `startcmd` field is truncated at 255 characters and is deliberately not used. Also reports firmware identification, LittleFS autoexec.bat presence, ping-watchdog settings, and firmware-derived write limits.
+- **`iot_get_flashvars_channel` (READ, active)**: currently reported channel value for CH200..CH207 (CH207 = FlashVars slot 7; the firmware's live `GetChannel` answer, not proof of a persisted FlashVars value) via `GET /cm?cmnd=GetChannel <ch>`; bounds follow the firmware's `MAX_RETAIN_CHANNELS 12` with LED-reserved slots 8..11 excluded (new_pins.h:963-965, hal_flashVars.h:8, hal_flashVars_bk7231.c:524,544-547, json_interface.c:985-991).
+- **`iot_set_flashvars_channel` (WRITE, pilot-gated)**: persistence-testing write with pre-read optimistic concurrency (`EXPECTED_VALUE_MISMATCH`), the firmware's own post-write readback carried in the SetChannel reply, single request, no retry, no redirects, no restart; rollback is a second verified write.
+- **`iot_pilot_restart` (WRITE, pilot-gated)**: bounded authorized restart (firmware delayed module reset, default 3 s, cmd_main.c:211-226); refuses on drifted/unreadable startup-command state so an ambiguous write can never authorize a reboot; receipt outcome `ACK_SCHEDULED` (success:false, verified:false); the reboot clears RAM-resident handlers and repeating events (cmd_eventHandlers.c:284, malloc-backed lists).
+- **Typed bound pilot grants (MCP-04)**: `MCP_PILOT_MUTATION_GRANT` JSON binds each mutation to exact target id, device MAC, firmware build, operation, expected-before state, payload digest, expiry and an operation budget; token compared constant-time; stale identity/state/budget refused (`IDENTITY_MISMATCH`, `PolicyError`); explicitly not an atomic CAS. FlashVars binds use the integer expected-before value; startup binds use the SHA-256.
+- **Canonical outcome vocabulary (MCP-03)**: `NO_CHANGE_VERIFIED`, `APPLIED_VERIFIED`, `REFUSED_NO_MUTATION`, `APPLIED_UNVERIFIED`, `MUTATION_OUTCOME_UNKNOWN`, `READBACK_MISMATCH` (+ restart-specific `ACK_SCHEDULED`). `success:true` is only returned for the two verified outcomes; lost-ack writes surface `MUTATION_OUTCOME_UNKNOWN`.
+- **Authorized empty-command clear (MCP-02)**: `iot_set_startup_command(command="", allow_empty_clear=true)` restores the original empty startup command with the full expected-before hash gate, byte-exact readback and receipt (`restored_empty`), keeping rollback usable via the receipt's before-hash.
+- **Encoded-request gate extended to FlashVars writes**; observation-artifact boundary tests pin the exact approved 504-byte Bedroom IR observation payload (validated end-to-end, SHA-256 pinned) plus 510 accepted and 511+512 rejected at the tokenizer boundary.
+
+### Changed
+- **Canonical pilot outcome normalization (live WP2 defect)**: `normalize_legacy_result` no longer converts structured pilot receipts (`success:false` with a recognized `outcome` — `ACK_SCHEDULED`, `REFUSED_NO_MUTATION`, `APPLIED_UNVERIFIED`, `MUTATION_OUTCOME_UNKNOWN`, `READBACK_MISMATCH`, plus the verified pair) into `LegacyToolFailure`. Live evidence: a restart that physically succeeded returned `LegacyToolFailure: legacy tool failed` and burned the grant. Canonical receipts now flow as structured results; `success:true` is reserved for the two verified outcomes; a success/outcome contradiction raises an internal contract error; plain legacy errors still fail.
+- **Tolerant OpenBK identity read (live WP2 blocker)**: after a long startup command the device emits `/api/info` as invalid JSON (body truncated mid-`startcmd`), which broke identity checks and therefore rollback/restart. The identity read now tries JSON first and, only on a JSON parse failure, fetches the raw body and extracts exact quoted `mac`/`build` values with a strict anchored parser (substring/unquoted lookalikes are never accepted). Absent fields still fail closed (`IDENTITY_MISMATCH`); transport failures remain `IDENTITY_UNAVAILABLE`. Wired into `_verify_pilot_identity` and `iot_get_startup_config` so readback and rollback work after a long command; reads never mutate.
+- **`pilot_grant_token` is part of the public tool schemas** for the three pilot mutations (optional argument, default empty): FastMCP validation no longer rejects calls carrying the token the policy gate requires; the token is consumed by the gate from the raw call arguments, never forwarded to device handlers, receipts, logs, or responses.
+- **Operator-review hardening**: one grant authorizes exactly one operation (`max_operations != 1` rejected at parse); the pilot FlashVars write is bound to exactly CH207 (other channels refused even with a matching expected-before value) and its values are restricted to 0/1; grants must carry a non-empty expected-before bind and — for payload-carrying capabilities — a matching payload digest before any budget is consumed; the general FlashVars value envelope is the signed 16-bit range; the tokenizer boundary (510) is now separated from the HTTP form boundary (511), both accepting the exact 504-byte observation artifact.
+- **`iot_set_startup_command` is now a verified write**: requires the SHA-256 of the currently stored command (optimistic concurrency, `EXPECTED_HASH_MISMATCH` on drift), fails closed without a parseable pre-read, validates firmware limits before I/O (511-character HTTP form boundary, 510-character tokenizer boundary, 127-byte backlog items, printable ASCII, no double quotes/control characters), sends exactly once (`max_retries=0`, no automatic retry), verifies by byte-exact read-back (length + SHA-256 + byte comparison), and emits an explicit mutation receipt. The device is never restarted. The previous unverified form write (silent truncation, blind overwrite) is gone.
+- **Authorization model**: the capabilities are declared as canonical `schema_version: 1` manifests (the deployed fail-closed catalogue would otherwise force every legacy mutation inactive via `legacy_mutation`). The write carries the narrow scope `devices:pilot-startup-command:write` and is gated by typed pilot authorization (`MCP_PILOT_MUTATIONS_ENABLED` plus a bound `MCP_PILOT_MUTATION_GRANT`, optional `MCP_PILOT_MUTATION_TARGETS` target allowlist) instead of the global `ENABLE_WRITE_OPERATIONS` flag. Non-pilot capabilities keep the existing global-flag gating unchanged; everything defaults to read-only.
+- **Firmware boundary constants corrected (MCP-01)**: all copy paths (`strcpy_safe`, `http_copyCarg`) stop at buffer-1 characters, so the effective HTTP-form boundary is **511 characters** (was 512), the operator-approved effective tokenizer boundary is **510 characters**, and config storage is 1567 (was 1568); each constant now cites the exact upstream source lines.
+- **Redirect refusal (MCP-05)**: `_DeviceHttpSession.get_json/get_form` gained `allow_redirects` (default true); every mutating call passes False and a 3xx answer raises `REDIRECT_REFUSED` instead of silently becoming a repeated or cross-target write.
+- **Pilot grant payload binding is per-capability**: the payload digest bind follows each capability's declared payload argument (startup command text, FlashVars integer value); a grant binding a payload for a capability without one is refused without consuming budget.
+- **Pilot authorization now requires a configured grant whenever pilot mode is enabled (fail-closed)**; the earlier coarse `MCP_PILOT_MUTATION_TARGETS` allowlist remains as an additional control.
+- **URL-credential sanitization**: connection/error messages and broker strings run through a shared URL-credential redactor so credential-bearing URLs never reach tool output.
+
+## [2.0.0] — 2026-08-09
+
+### Breaking
+- Removed legacy SSE and custom REST/JSON-RPC execution surfaces; supported transports are stdio and Streamable HTTP.
+- Public legacy JSON-string success/error semantics are replaced by typed data and MCP tool errors.
+- Target selection is exact and authorization-bound with no silent fallback; retry/timeout behavior is now fail-closed with explicit unknown outcomes. These semantic changes require a major version.
+
+### Added
+- Application-owned policy kernel with stable target authorization/revalidation, bounded concurrency, principal ACLs, governed artifacts, and dependency-aware readiness.
+- Bounded HTTP connection admission, queue wait, ingress read, headers/body limits, Host/Origin checks, and bounded final response capture.
+- Stable public error codes with `retryable` and `unknown_outcome` fields.
+- Isolated-quarantine registry release flow that promotes only a smoke-tested registry digest in the protected publisher.
+
+### Fixed
+- Rate-limiter principal registry now has bounded cardinality and expiry cleanup.
+- Public MCP calls use the invocation's immutable Settings for the legacy write guard and safety target wrappers rather than stale first-import/first-install server state.
+- Release publishing no longer loads or executes candidate image bytes in the privileged job.
+- Repository diagnostic validation is pinned to ai-skills revision `b54fc6b27ea80b36a70d5de73445970e17f55789`.
+
+### Verification status
+- Candidate-local quality, tests, exact wheel, and container CI must pass on the final 2.0.0 SHA after these changes.
+- Previous real-device observations were made on an earlier candidate and are not acceptance evidence for the new SHA. Re-run `tests/real_system_todos.py` on the final deployed image.
+- Provider-backed external acceptance and independent review remain required before claiming ai-skills adoption approval.
+
 ## [1.6.0] — 2026-06-07
 
 ### Added
