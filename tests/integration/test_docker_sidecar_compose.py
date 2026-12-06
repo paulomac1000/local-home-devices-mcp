@@ -5,23 +5,25 @@ import os
 import socketserver
 import subprocess
 import threading
+import time
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import ClassVar
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-pytestmark = [pytest.mark.integration, pytest.mark.e2e]
+pytestmark = [pytest.mark.integration, pytest.mark.e2e, pytest.mark.real_system]
 
 _IMAGE = "local-home-devices-mcp:agent-refactor"
 _TEST_TOKEN = "e2e-sidecar-token"
 _INSPECT_PATH = "/v1.41/containers/hikvision-doorbell/json"
-_LOG_LINE = b"2026-12-04T10:00:00Z Doorbell ringing\n"
-_LOG_FRAME = b"\x01\x00\x00\x00" + len(_LOG_LINE).to_bytes(4, "big") + _LOG_LINE
 
 
 class _FakeDockerHandler(BaseHTTPRequestHandler):
     calls: ClassVar[list[tuple[str, str]]] = []
+    log_frames: ClassVar[tuple[tuple[int, bytes], ...]] = ()
 
     def do_GET(self) -> None:
         self.calls.append(("GET", self.path))
@@ -42,10 +44,12 @@ class _FakeDockerHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         if self.path.startswith("/v1.41/containers/hikvision-doorbell/logs?"):
+            since = int(parse_qs(urlsplit(self.path).query)["since"][0])
+            body = b"".join(frame for timestamp, frame in self.log_frames if timestamp >= since)
             self.send_response(200)
-            self.send_header("Content-Length", str(len(_LOG_FRAME)))
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(_LOG_FRAME)
+            self.wfile.write(body)
             return
         self.send_error(404)
 
@@ -105,9 +109,10 @@ def _app_request(
     payload.update(fields)
     encoded_payload = json.dumps(json.dumps(payload))
     script = (
-        "import json, os; from docker_sidecar.server import UnixHTTPConnection; "
-        f"payload=json.loads({encoded_payload}); "
-        "connection=UnixHTTPConnection('/run/hikvision-sidecar/sidecar.sock', timeout=5); "
+        "import json, os, time; from docker_sidecar.engine import UnixHTTPConnection; "
+        f"payload=json.loads({encoded_payload}); payload['deadline']=time.monotonic()+5; "
+        "connection=UnixHTTPConnection('/run/hikvision-sidecar/sidecar.sock', "
+        "deadline=payload['deadline']); "
         "connection.request('POST', '/v1/operation', body=json.dumps(payload), headers={"
         "'Authorization': 'Bearer '+os.environ['HIKVISION_DOCKER_SIDECAR_TOKEN'], "
         "'Content-Type': 'application/json'}); "
@@ -132,6 +137,8 @@ def _app_request(
 
 
 def test_disposable_compose_sidecar_enforces_docker_boundary(tmp_path: Path) -> None:
+    if os.getenv("RUN_REAL_SYSTEM_TESTS") != "1":
+        pytest.skip("docker compose probes are opt-in via RUN_REAL_SYSTEM_TESTS=1")
     root = Path(__file__).parents[2]
     image = subprocess.run(
         ["docker", "image", "inspect", _IMAGE],
@@ -147,6 +154,14 @@ def test_disposable_compose_sidecar_enforces_docker_boundary(tmp_path: Path) -> 
     http_socket_dir.mkdir()
     os.chmod(http_socket_dir, 0o777)
     _FakeDockerHandler.calls = []
+    now = int(time.time())
+    old_timestamp = datetime.fromtimestamp(now - 60, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    recent_timestamp = datetime.fromtimestamp(now - 5, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    old_line = f"{old_timestamp} Motion detected from Gate\n".encode()
+    recent_line = f"{recent_timestamp} Doorbell ringing\n".encode()
+    old_frame = b"\x01\x00\x00\x00" + len(old_line).to_bytes(4, "big") + old_line
+    recent_frame = b"\x02\x00\x00\x00" + len(recent_line).to_bytes(4, "big") + recent_line
+    _FakeDockerHandler.log_frames = ((now - 60, old_frame), (now - 5, recent_frame))
     fake_docker = _FakeDockerServer(str(socket_path), _FakeDockerHandler)
     os.chmod(socket_path, 0o666)
     worker = threading.Thread(target=fake_docker.serve_forever, daemon=True)
@@ -160,19 +175,13 @@ def test_disposable_compose_sidecar_enforces_docker_boundary(tmp_path: Path) -> 
         "    env_file: !override\n"
         "      - ${SOURCE_ROOT}/.env.example\n"
         "    entrypoint: [python]\n"
-        "    environment:\n"
-        "      PYTHONPATH: /workspace\n"
         "    volumes: !override\n"
         "      - ${SIDECAR_HTTP_DIR}:/run/hikvision-sidecar\n"
-        "      - ${SOURCE_ROOT}:/workspace:ro\n"
         "  hikvision-docker-sidecar:\n"
         f"    image: {_IMAGE}\n"
         "    entrypoint: [python, -m, docker_sidecar.server]\n"
-        "    environment:\n"
-        "      PYTHONPATH: /workspace\n"
         "    volumes: !override\n"
         "      - ${DOCKER_ENGINE_SOCKET}:/var/run/docker.sock:ro\n"
-        "      - ${SOURCE_ROOT}:/workspace:ro\n"
         "      - ${SIDECAR_HTTP_DIR}:/run/hikvision-sidecar\n",
         encoding="utf-8",
     )
@@ -205,14 +214,13 @@ def test_disposable_compose_sidecar_enforces_docker_boundary(tmp_path: Path) -> 
         )
         assert started.returncode == 0, "Compose sidecar did not start; error output was captured"
         status = _app_request(root, overlay, project, env, "status")
-        logs = _app_request(root, overlay, project, env, "logs", since="1h", tail=100)
+        logs = _app_request(root, overlay, project, env, "logs", since="30s", tail=100)
         assert status["status"] == 200
         assert json.loads(status["body"])["running"] is True
         assert json.loads(logs["body"])["events"] == [
             {
-                "stream": "stdout",
-                "timestamp": "2026-12-04T10:00:00Z",
-                "message": "Doorbell ringing",
+                "event": "Doorbell ringing",
+                "timestamp": recent_timestamp,
             }
         ]
         assert all(method == "GET" for method, _path in _FakeDockerHandler.calls)

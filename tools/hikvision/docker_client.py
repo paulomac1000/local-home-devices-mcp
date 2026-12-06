@@ -5,19 +5,23 @@ from typing import Final
 
 from tools.hikvision.sidecar_client import (
     CallEvents,
-    SidecarAuthorizationError,
-    SidecarError,
-    SidecarProtocolError,
-    SidecarUnavailable,
-    SidecarUnknownOutcome,
     VmdEvents,
     get_container_logs,
     get_container_status,
     restart_container,
 )
+from tools.hikvision.sidecar_transport import (
+    SidecarAuthorizationError,
+    SidecarDeadlineExceeded,
+    SidecarError,
+    SidecarProtocolError,
+    SidecarUnavailable,
+    SidecarUnknownOutcome,
+)
 
 __all__ = [
     "SidecarAuthorizationError",
+    "SidecarDeadlineExceeded",
     "SidecarError",
     "SidecarProtocolError",
     "SidecarUnavailable",

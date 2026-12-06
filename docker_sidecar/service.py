@@ -4,10 +4,15 @@ import json
 import re
 from typing import Final, Literal, Protocol, TypedDict, assert_never
 
-from docker_sidecar.contract import TARGET_ID, SidecarRequest
+from docker_sidecar.contract import (
+    TARGET_ID,
+    MonotonicDeadline,
+    RelativeSeconds,
+    SidecarRequest,
+    remaining_seconds,
+)
 
-_SECRET_PATTERN = re.compile(r"(?i)(bearer\s+|password[=:]\s*|token[=:]\s*)\S+")
-_SAFE_LOG_MARKERS = (
+_APPROVED_EVENT_LABELS: Final = (
     "Motion detected from Gate",
     "Doorbell ringing",
     "Connected to doorbell",
@@ -16,6 +21,7 @@ _SAFE_LOG_MARKERS = (
     "Invoking device trigger automation",
 )
 _DOOR_UNLOCK_PATTERN: Final = re.compile(r"\bDoor [0-9]+ unlocked\b")
+_DOOR_UNLOCK_LABEL: Final = "Door unlocked"
 _MAX_LOG_BYTES = 65536
 
 
@@ -39,17 +45,29 @@ class LogEvent(TypedDict):
     message: str
 
 
+class ApprovedEvent(TypedDict):
+    event: str
+    timestamp: str
+
+
 class LogsResult(TypedDict):
-    events: list[LogEvent]
+    events: list[ApprovedEvent]
 
 
 SidecarResult = StatusResult | LogsResult
 
 
 class DockerApi(Protocol):
-    def inspect(self, container: str, *, timeout: float) -> ContainerState: ...
+    def inspect(self, container: str, *, deadline: MonotonicDeadline) -> ContainerState: ...
 
-    def logs(self, container: str, since: str, tail: int, *, timeout: float) -> list[LogEvent]: ...
+    def logs(
+        self,
+        container: str,
+        duration_seconds: RelativeSeconds,
+        tail: int,
+        *,
+        deadline: MonotonicDeadline,
+    ) -> list[LogEvent]: ...
 
 
 class DockerOperations:
@@ -57,11 +75,13 @@ class DockerOperations:
         self._client = client
 
     def execute(self, request: SidecarRequest) -> SidecarResult:
+        remaining_seconds(request.deadline)
         if request.target != TARGET_ID:
             raise ValueError("unknown target")
         match request.operation:
             case "status":
-                state = self._client.inspect(TARGET_ID, timeout=1.5)
+                state = self._client.inspect(TARGET_ID, deadline=request.deadline)
+                remaining_seconds(request.deadline)
                 return {
                     "running": bool(state.get("running", False)),
                     "status": str(state.get("status", "unknown"))[:32],
@@ -69,32 +89,39 @@ class DockerOperations:
                     "health": str(state.get("health", "no_healthcheck"))[:32],
                 }
             case "logs":
-                events = self._client.logs(TARGET_ID, request.since, request.tail, timeout=1.5)
-                safe_events: list[LogEvent] = []
-                for event in events:
-                    if not (
-                        any(marker in event["message"] for marker in _SAFE_LOG_MARKERS)
-                        or _DOOR_UNLOCK_PATTERN.search(event["message"])
-                    ):
-                        continue
-                    safe_event: LogEvent = {
-                        "stream": event["stream"],
-                        "timestamp": event["timestamp"],
-                        "message": _SECRET_PATTERN.sub(r"\1<REDACTED>", event["message"])[
-                            :_MAX_LOG_BYTES
-                        ],
-                    }
-                    safe_events.append(safe_event)
-                encoded_events: list[LogEvent] = []
+                events = self._client.logs(
+                    TARGET_ID,
+                    request.since_seconds,
+                    request.tail,
+                    deadline=request.deadline,
+                )
+                remaining_seconds(request.deadline)
+                approved_events: list[ApprovedEvent] = []
                 remaining = _MAX_LOG_BYTES - len(b'{"events":[]}')
-                for event in safe_events:
-                    size = len(json.dumps(event, separators=(",", ":")).encode("utf-8"))
-                    if encoded_events:
+                for event in events:
+                    label = _approved_label(event["message"])
+                    if label is None:
+                        continue
+                    approved_event: ApprovedEvent = {
+                        "event": label,
+                        "timestamp": event["timestamp"],
+                    }
+                    size = len(json.dumps(approved_event, separators=(",", ":")).encode("utf-8"))
+                    if approved_events:
                         size += 1
                     if size > remaining:
                         break
-                    encoded_events.append(event)
+                    approved_events.append(approved_event)
                     remaining -= size
-                return {"events": encoded_events}
+                return {"events": approved_events}
             case unreachable:
                 assert_never(unreachable)
+
+
+def _approved_label(message: str) -> str | None:
+    for label in _APPROVED_EVENT_LABELS:
+        if label in message:
+            return label
+    if _DOOR_UNLOCK_PATTERN.search(message):
+        return _DOOR_UNLOCK_LABEL
+    return None

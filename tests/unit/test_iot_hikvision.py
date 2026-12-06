@@ -140,11 +140,7 @@ class TestHikvisionDockerClient:
     def test_get_container_logs_success(self):
         from tools.hikvision.docker_client import get_container_logs
 
-        event = {
-            "stream": "stdout",
-            "timestamp": "2026-12-04T10:00:00Z",
-            "message": "Doorbell ringing",
-        }
+        event = {"event": "Doorbell ringing", "timestamp": "2026-12-04T10:00:00Z"}
         with patch("tools.hikvision.sidecar_client._call", return_value={"events": [event]}):
             result = get_container_logs(since="1h", tail=50)
             assert "Doorbell ringing" in result
@@ -773,7 +769,7 @@ class TestHikvisionDockerClientDeep:
         from tools.hikvision.docker_client import SidecarAuthorizationError, restart_container
 
         with (
-            patch("tools.hikvision.sidecar_client.UnixHTTPConnection") as connection,
+            patch("tools.hikvision.sidecar_transport.UnixHTTPConnection") as connection,
             pytest.raises(SidecarAuthorizationError),
         ):
             restart_container()
