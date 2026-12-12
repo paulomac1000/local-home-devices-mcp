@@ -430,9 +430,7 @@ def _tuya_cloud_list() -> str:
     local_rows, restricted = _project_devices(_load_cache().get("devices", []))
     if restricted:
         linked_ids = {
-            str(row.get("device_id", "")).strip()
-            for row in local_rows
-            if row.get("device_id")
+            str(row.get("device_id", "")).strip() for row in local_rows if row.get("device_id")
         }
         devices = [dev for dev in devices if str(dev.get("id", "")).strip() in linked_ids]
 
