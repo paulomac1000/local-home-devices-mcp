@@ -64,15 +64,30 @@ def _canonical_outcome_of(payload: dict[str, Any]) -> str | None:
     return None
 
 
+def _egress_sanitizer() -> tuple[Callable[[Any], Any], Callable[[str], str]]:
+    """Return the legacy response sanitizer functions (lazy import).
+
+    Defense-in-depth boundary for issue #26: every model-visible legacy tool
+    result passes through these helpers regardless of whether the backend
+    adapter sanitized its own payload.
+    """
+    from tools import constants as legacy_constants
+
+    return legacy_constants.sanitize_response_data, legacy_constants._sanitize_error_text
+
+
 def normalize_legacy_result(value: Any) -> Any:
     if not isinstance(value, str):
         return value
+    sanitize_payload, sanitize_error_text = _egress_sanitizer()
     try:
         payload = json.loads(value)
     except json.JSONDecodeError:
-        return value
+        # Raw (non-JSON) adapter text is still model-visible: redact
+        # credential strings before it can cross the public boundary.
+        return sanitize_payload(value)
     if not isinstance(payload, dict) or "success" not in payload:
-        return payload
+        return sanitize_payload(payload)
 
     # Canonical pilot receipts carry a recognized outcome and are returned
     # as structured results: an ACK/refusal/ambiguous receipt is never
@@ -85,15 +100,15 @@ def normalize_legacy_result(value: Any) -> Any:
                 "INTERNAL_CONTRACT_ERROR",
                 f"canonical outcome {outcome} contradicts success={payload.get('success')}",
             )
-        return payload
+        return sanitize_payload(payload)
 
     if payload.get("success") is False:
         error = payload.get("error") or {}
         raise LegacyToolFailure(
             str(error.get("code", "LEGACY_ERROR")),
-            str(error.get("message", "legacy tool failed")),
+            sanitize_error_text(str(error.get("message", "legacy tool failed"))),
         )
-    return payload.get("data", payload)
+    return sanitize_payload(payload.get("data", payload))
 
 
 _thread_limiter = anyio.CapacityLimiter(8)

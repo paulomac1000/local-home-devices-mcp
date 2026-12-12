@@ -184,21 +184,51 @@ _LOGGER_INITIALIZED = False
 _CREDENTIAL_PATTERNS = [
     (r"Bearer\s+[A-Za-z0-9\-._~+/]+=*", "Bearer <REDACTED>"),
     (r"Authorization:\s*[^\s]+", "Authorization: <REDACTED>"),
-    (r"password[=:]\s*[^\s&]+", "password=<REDACTED>"),
+    # Compact credential aliases (pass/pwd/passwd) in addition to the long
+    # form; the password alternative must stay first so it wins the match.
+    (r"(?:password|passwd|pass|pwd)[=:]\s*[^\s&]+", "<CREDENTIAL>=<REDACTED>"),
+    (r"(?:password|passwd|pass|pwd)\"?\s*[:=]\s*\"[^\"]*\"", '<CREDENTIAL>: "<REDACTED>"'),
 ]
 
 _SENSITIVE_RESPONSE_FIELDS = {
     "access_key",
     "access_secret",
+    "access_token",
     "api_key",
     "apikey",
+    "auth",
     "authorization",
     "bearer",
+    "client_secret",
+    "credentials",
     "local_key",
+    "pass",
+    "passwd",
+    "passcode",
     "password",
+    "private_key",
+    "pwd",
+    "refresh_token",
     "secret",
+    "secret_key",
     "token",
 }
+
+# Key suffixes that mark a credential carrier regardless of prefix, including
+# compact aliases such as mqtt_pass, wifi_pwd or broker_passwd.
+_SENSITIVE_KEY_SUFFIXES = (
+    "_key",
+    "_password",
+    "_pass",
+    "_pwd",
+    "_passwd",
+    "_passcode",
+    "_secret",
+    "_token",
+    "_credentials",
+)
+
+_SENSITIVE_KEY_SUBSTRINGS = ("password", "passwd")
 
 # IP redaction applies to LOG output only. Device IP addresses are functional
 # payload for an IoT discovery server - an agent needs them to address devices in
@@ -230,6 +260,16 @@ def _sanitize_secrets(text: str) -> str:
     return text
 
 
+def _sanitize_error_text(text: str) -> str:
+    """Redact credential material from error text before it reaches a model.
+
+    Exception messages can embed raw URLs, request bodies or response
+    snippets. Apply both URL-credential redaction and the credential-string
+    patterns so no secret survives error shaping.
+    """
+    return _sanitize_secrets(sanitize_url_credentials(text))
+
+
 _URL_CREDENTIAL_RE = re.compile(r"(?P<scheme>[a-zA-Z][a-zA-Z0-9+.-]*://)(?P<userinfo>[^/?#\s]*@)")
 _QUERY_SECRET_RE = re.compile(
     r"(?P<param>(?:password|passwd|pwd|token|secret|api_key|apikey|access_token|"
@@ -251,12 +291,36 @@ def sanitize_url_credentials(text: str) -> str:
     return redacted
 
 
+def _normalize_response_key(key: Any) -> str:
+    """Normalize a payload key for sensitive-key matching.
+
+    Lowercases and maps common separators (-, ., space, :) to underscores so
+    variants such as ``mqtt-password``, ``Pass.Word`` or ``wifi pwd`` are
+    matched by the canonical sensitive-field names.
+    """
+    normalized = str(key).strip().lower()
+    for separator in ("-", ".", " ", ":"):
+        normalized = normalized.replace(separator, "_")
+    return normalized
+
+
+def _is_sensitive_key(normalized_key: str) -> bool:
+    """Decide whether a normalized key name carries credential material."""
+    if normalized_key in _SENSITIVE_RESPONSE_FIELDS:
+        return True
+    if any(normalized_key.endswith(suffix) for suffix in _SENSITIVE_KEY_SUFFIXES):
+        return True
+    return any(marker in normalized_key for marker in _SENSITIVE_KEY_SUBSTRINGS)
+
+
 def sanitize_response_data(data: Any) -> Any:
     """Recursively redact credentials from a response payload before returning it.
 
-    Applied at the `_success_response()` boundary so a tool that forgets to
-    sanitize cannot leak a token or password to the agent. Device IP addresses
-    are preserved - they are functional data, not secrets.
+    Applied at the `_success_response()` boundary and again at the canonical
+    legacy-adapter egress boundary (`normalize_legacy_result`) so a tool that
+    forgets to sanitize cannot leak a token, password or compact credential
+    alias (pass/pwd/passwd) to the agent. Device IP addresses are preserved -
+    they are functional data, not secrets.
 
     Args:
         data: Arbitrary response payload (str, dict, list, or scalar).
@@ -269,15 +333,10 @@ def sanitize_response_data(data: Any) -> Any:
     if isinstance(data, dict):
         sanitized = {}
         for k, v in data.items():
-            normalized_key = str(k).lower().replace("-", "_")
-            is_sensitive_key = (
-                normalized_key in _SENSITIVE_RESPONSE_FIELDS
-                or normalized_key.endswith("_key")
-                or normalized_key.endswith("_password")
-                or normalized_key.endswith("_secret")
-                or normalized_key.endswith("_token")
+            normalized_key = _normalize_response_key(k)
+            sanitized[k] = (
+                "<REDACTED>" if _is_sensitive_key(normalized_key) else sanitize_response_data(v)
             )
-            sanitized[k] = "<REDACTED>" if is_sensitive_key else sanitize_response_data(v)
         return sanitized
     if isinstance(data, list):
         return [sanitize_response_data(item) for item in data]
@@ -516,7 +575,7 @@ def _error_response(
     return json.dumps(
         {
             "success": False,
-            "error": error,
+            "error": _sanitize_error_text(error),
             "_meta": _build_meta(
                 duration_ms=duration_ms, cached=cached, retry_safe=retry_safe, **meta_extra
             ),
@@ -557,9 +616,10 @@ def _error_response_extended(
     Returns:
         JSON string with structured error response and _meta envelope.
     """
-    err: dict[str, Any] = {"code": code, "message": message, "retryable": retryable}
+    safe_message = _sanitize_error_text(message)
+    err: dict[str, Any] = {"code": code, "message": safe_message, "retryable": retryable}
     if suggestion:
-        err["suggestion"] = suggestion
+        err["suggestion"] = _sanitize_error_text(suggestion)
     if available_names:
         err["available_names"] = available_names[:50]
     if outcome is not None:
@@ -603,9 +663,13 @@ def _error_dict_extended(
     Returns:
         Dict with success=False and error details.
     """
-    error: dict[str, Any] = {"code": code, "message": message, "retryable": retryable}
+    error: dict[str, Any] = {
+        "code": code,
+        "message": _sanitize_error_text(message),
+        "retryable": retryable,
+    }
     if suggestion:
-        error["suggestion"] = suggestion
+        error["suggestion"] = _sanitize_error_text(suggestion)
     if available_names:
         error["available_names"] = available_names[:50]
     return {"success": False, "error": error}

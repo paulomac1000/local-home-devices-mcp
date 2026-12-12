@@ -14,6 +14,7 @@ from tools.constants import (
     OPENHASP_HTTP_PORT,
     OPENHASP_TIMEOUT,
     _error_response_extended,
+    _sanitize_secrets,
     _success_response,
     check_write_enabled,
     increment_tool_count,
@@ -52,6 +53,56 @@ CONFIG_FILES = [
     "online.cmd",
     "offline.cmd",
 ]
+
+# Allowlisted non-secret projection of an OpenHASP panel configuration
+# (issue #26). Only explicitly enumerated leaf fields are returned to a
+# model; every other section or field is omitted (fail closed) and reported
+# by NAME only. Raw config.json content is never returned to a model.
+_OPENHASP_CONFIG_SAFE_FIELDS: dict[str, set[str]] = {
+    "gui": {"bckl", "bcklinv", "idle1", "idle2"},
+    "mqtt": {"name"},
+}
+# Functional sections whose presence is reported without any of their
+# contents (bounded health/status evidence required by issue #26).
+_OPENHASP_CONFIG_PRESENCE_SECTIONS = ("hasp", "gui", "mqtt", "pages")
+
+
+def _project_safe_config(config: Any) -> dict[str, Any] | None:
+    """Project an allowlisted, non-secret view of an OpenHASP configuration.
+
+    Args:
+        config: Parsed config.json payload from the panel.
+
+    Returns:
+        Projection dict with allowlisted fields, presence flags and the
+        NAMES of omitted keys, or None when the payload is not an object
+        (unknown schema fails closed without leaking content).
+    """
+    if not isinstance(config, dict):
+        return None
+    fields: dict[str, Any] = {}
+    omitted: list[str] = []
+    sections_present: list[str] = []
+    for key, value in config.items():
+        normalized = str(key).strip().lower()
+        if normalized in _OPENHASP_CONFIG_PRESENCE_SECTIONS:
+            sections_present.append(normalized)
+        if normalized not in _OPENHASP_CONFIG_SAFE_FIELDS:
+            omitted.append(normalized)
+            continue
+        section = value if isinstance(value, dict) else {}
+        for sub_key, sub_value in section.items():
+            sub_normalized = str(sub_key).strip().lower()
+            if sub_normalized in _OPENHASP_CONFIG_SAFE_FIELDS[normalized]:
+                fields.setdefault(normalized, {})[sub_key] = sub_value
+            else:
+                omitted.append(f"{normalized}.{sub_normalized}")
+    return {
+        "mode": "allowlist",
+        "fields": fields,
+        "sections_present": sections_present,
+        "omitted_keys": omitted,
+    }
 
 
 def _get_http_client(host: str) -> Any:
@@ -212,13 +263,18 @@ def _openhasp_check_backlight(ip: str) -> str:
 
 
 def _openhasp_get_config(ip: str) -> str:
-    """Get full config.json from OpenHASP panel.
+    """Get an allowlisted, non-secret projection of the OpenHASP config.
+
+    The raw panel configuration contains credential-bearing fields (for
+    example mqtt.pass), so only explicitly allowlisted non-secret fields are
+    returned, plus section-presence flags and the names of omitted keys.
+    The raw configuration content is never returned to a model (issue #26).
 
     Args:
         ip: Panel IP address.
 
     Returns:
-        JSON with parsed config.
+        JSON with the projected safe configuration view.
     """
     client = _get_http_client(ip)
     config = client.get_json("/config.json")
@@ -227,7 +283,20 @@ def _openhasp_get_config(ip: str) -> str:
             code="NOT_OPENHASP",
             message=f"Could not fetch config from {ip}",
         )
-    return _success_response({"ip": ip, "config": config})
+    projection = _project_safe_config(config)
+    if projection is None:
+        return _error_response_extended(
+            code="CONFIG_SCHEMA_UNSUPPORTED",
+            message="Panel configuration schema is not recognized; raw content is not exposed.",
+            suggestion="Use openhasp_health or openhasp_status for bounded diagnostics.",
+        )
+    return _success_response(
+        {
+            "ip": ip,
+            "config_projection": projection,
+            "note": "Credential-bearing configuration fields are excluded by allowlist.",
+        }
+    )
 
 
 def _openhasp_get_pages(ip: str) -> str:
@@ -251,12 +320,13 @@ def _openhasp_get_pages(ip: str) -> str:
         for line in text.strip().split("\n")
         if line.strip() and not line.strip().startswith("//")
     ]
+    sanitized_lines = [_sanitize_secrets(line) for line in raw_lines]
     objects_count = client.count_objects()
     pages_count = client.count_pages()
     return _success_response(
         {
             "ip": ip,
-            "pages_jsonl": raw_lines,
+            "pages_jsonl": sanitized_lines,
             "objects_count": objects_count,
             "pages_count": pages_count,
             "total_lines": len(text.strip().split("\n")),
@@ -265,19 +335,32 @@ def _openhasp_get_pages(ip: str) -> str:
 
 
 def _openhasp_download_file(ip: str, filename: str) -> str:
-    """Download a file from the OpenHASP panel.
+    """Download a non-secret file from the OpenHASP panel.
+
+    config.json is refused: it contains credential-bearing fields and raw
+    content must never reach a model (issue #26). Other files are returned
+    with credential-pattern redaction applied to their content.
 
     Args:
         ip: Panel IP address.
-        filename: File to download (e.g. "config.json", "boot.cmd").
+        filename: File to download (e.g. "pages.jsonl", "boot.cmd").
 
     Returns:
-        JSON with file content.
+        JSON with sanitized file content.
     """
     if filename not in CONFIG_FILES:
         return _error_response_extended(
             code="INVALID_PARAM",
             message=f"Unknown file: {filename}. Available: {CONFIG_FILES}",
+        )
+    if filename == "config.json":
+        return _error_response_extended(
+            code="SECRET_EGRESS_BLOCKED",
+            message=(
+                "config.json contains credential-bearing fields and is not "
+                "downloadable as raw content."
+            ),
+            suggestion="Use openhasp_get_config for the allowlisted non-secret projection.",
         )
     client = _get_http_client(ip)
     content = client.get_text(f"/{filename}")
@@ -286,12 +369,13 @@ def _openhasp_download_file(ip: str, filename: str) -> str:
             code="HTTP_ERROR",
             message=f"Failed to download {filename} from {ip}",
         )
+    sanitized = _sanitize_secrets(content)
     return _success_response(
         {
             "ip": ip,
             "filename": filename,
-            "content": content,
-            "size": len(content),
+            "content": sanitized,
+            "size": len(sanitized),
         }
     )
 
@@ -529,13 +613,16 @@ def register_openhasp_tools(mcp: Any) -> None:
     @mcp.tool()
     @inject_tool_risk_prefix
     def openhasp_get_config(identifier: str) -> str:
-        """Get the full config.json from an OpenHASP panel.
+        """Get an allowlisted non-secret projection of an OpenHASP panel config.
+
+        Raw config.json is never returned; credential-bearing fields are
+        excluded by allowlist and omitted keys are reported by name only.
 
         Args:
             identifier: IP address of the panel.
 
         Returns:
-            JSON with the complete configuration.
+            JSON with the projected safe configuration view.
 
         @since v1.4.0
         """
@@ -628,16 +715,17 @@ def register_openhasp_tools(mcp: Any) -> None:
     @mcp.tool()
     @inject_tool_risk_prefix
     def openhasp_download_file(identifier: str, filename: str) -> str:
-        """Download a file from an OpenHASP panel.
+        """Download a non-secret file from an OpenHASP panel.
 
-        Available files: config.json, pages.jsonl, boot.cmd, online.cmd, offline.cmd.
+        config.json is refused because it contains credential-bearing
+        fields; use openhasp_get_config for the allowlisted projection.
 
         Args:
             identifier: IP address of the panel.
-            filename: File to download.
+            filename: File to download (pages.jsonl, boot.cmd, online.cmd, offline.cmd).
 
         Returns:
-            JSON with file content.
+            JSON with sanitized file content.
 
         @since v1.4.0
         """

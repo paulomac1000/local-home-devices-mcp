@@ -331,6 +331,26 @@ async def _invoke_public_component[T](
         raise PublicInvocationError("INTERNAL", "internal component failure") from exc
 
 
+def _unwrap_legacy_failure(exc: BaseException) -> LegacyToolFailure | None:
+    """Recover a typed LegacyToolFailure wrapped by FastMCP's ToolError.
+
+    FastMCP re-raises tool-function exceptions as ``ToolError(...) from e``,
+    so the original adapter failure survives as the exception cause. Walk a
+    bounded cause/context chain to find it; generic ToolErrors with no typed
+    legacy origin return None and keep their public masking semantics.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    for _ in range(5):
+        if current is None or id(current) in seen:
+            return None
+        seen.add(id(current))
+        if isinstance(current, LegacyToolFailure):
+            return current
+        current = current.__cause__ or current.__context__
+    return None
+
+
 def _install_policy_middleware(
     mcp: Any,
     gate: OperationGate,
@@ -356,6 +376,17 @@ def _install_policy_middleware(
                     return await call_next(context)
                 except ValidationError as exc:
                     raise PublicInvocationError("INVALID_ARGUMENT", str(exc)) from exc
+                except ToolError as exc:
+                    # FastMCP wraps every tool-function exception into a
+                    # generic ToolError before middleware sees it, which
+                    # would strip the legacy adapter's stable error code
+                    # (review thread PRRT_kwDOSSqfeM6-GH-_). Recover the
+                    # typed LegacyToolFailure from the exception chain so
+                    # the gate can map the machine-readable code through.
+                    legacy = _unwrap_legacy_failure(exc)
+                    if legacy is not None:
+                        raise legacy from exc
+                    raise
 
             try:
                 return await _invoke_public_component(
