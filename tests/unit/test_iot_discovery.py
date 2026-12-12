@@ -6,6 +6,7 @@ Tests the dynamic discovery system with nmap scanning and persistent cache.
 
 import json
 import time
+from typing import ClassVar
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -909,3 +910,222 @@ class TestDiscoveryRegistrationWrappers:
         result = fn("TestLight")
         data = json.loads(result)
         assert data["success"] is True
+
+
+class TestInventoryProjection:
+    """Inventory tools project through the principal target ACL (XoYux)."""
+
+    DEVICES: ClassVar[list[dict[str, str]]] = [
+        {
+            "ip": "192.168.1.100",
+            "name": "Tasmota_Test",
+            "type": "tasmota",
+            "mac": "AA:BB:CC:DD:EE:FF",
+        },
+        {
+            "ip": "192.168.1.101",
+            "name": "OpenBK_Test",
+            "type": "openbk",
+            "mac": "AA:BB:CC:DD:EE:02",
+        },
+        {
+            "ip": "192.168.1.102",
+            "name": "Secret_Panel",
+            "type": "openhasp",
+            "mac": "AA:BB:CC:DD:EE:03",
+        },
+    ]
+
+    def _bound_context(self, target_ids, scopes=frozenset({"devices:read"})):
+        import time as _time
+        from dataclasses import replace as dc_replace
+
+        from local_home_devices_mcp.config import Settings
+        from local_home_devices_mcp.policy import (
+            InvocationContext,
+            Principal,
+            _current_context,
+        )
+
+        principal = Principal("inv", scopes, "test", target_ids=frozenset(target_ids))
+        context = InvocationContext(
+            principal=principal,
+            request_id="req_inv",
+            deadline=_time.monotonic() + 30,
+            settings=dc_replace(Settings.for_mock()),
+            operation_kind="read",
+            target=None,
+        )
+        return _current_context, context
+
+    def _cache(self):
+        return {
+            "version": 1,
+            "last_scan": "2026-01-01T00:00:00Z",
+            "devices": [dict(d) for d in self.DEVICES],
+        }
+
+    def test_unrestricted_caller_sees_full_inventory(self):
+        with patch("tools.iot_discovery._load_cache", return_value=self._cache()):
+            data = json.loads(_iot_list_devices())
+        assert data["success"] is True
+        assert data["data"]["device_count"] == 3
+        assert data["data"]["principal_projected"] is False
+
+    def test_restricted_caller_by_name_sees_projected_inventory(self):
+        var, context = self._bound_context(target_ids=["Tasmota_Test"])
+        token = var.set(context)
+        try:
+            with patch("tools.iot_discovery._load_cache", return_value=self._cache()):
+                data = json.loads(_iot_list_devices())
+            assert data["success"] is True
+            assert data["data"]["device_count"] == 1
+            assert data["data"]["principal_projected"] is True
+            names = [d["name"] for d in data["data"]["devices"]]
+            assert names == ["Tasmota_Test"]
+            assert "Secret_Panel" not in str(data)
+        finally:
+            var.reset(token)
+
+    def test_restricted_caller_by_generated_target_id(self):
+        from local_home_devices_mcp.targeting import target_id_for
+
+        allowed_id = target_id_for(self.DEVICES[1])
+        var, context = self._bound_context(target_ids=[allowed_id])
+        token = var.set(context)
+        try:
+            with patch("tools.iot_discovery._load_cache", return_value=self._cache()):
+                data = json.loads(_iot_list_devices())
+            assert data["data"]["device_count"] == 1
+            assert data["data"]["devices"][0]["name"] == "OpenBK_Test"
+        finally:
+            var.reset(token)
+
+    def test_restricted_empty_projection_reports_zero(self):
+        var, context = self._bound_context(target_ids=["Unrelated_Device"])
+        token = var.set(context)
+        try:
+            with patch("tools.iot_discovery._load_cache", return_value=self._cache()):
+                data = json.loads(_iot_list_devices())
+            assert data["data"]["device_count"] == 0
+            assert data["data"]["devices"] == []
+            assert data["data"]["principal_projected"] is True
+        finally:
+            var.reset(token)
+
+    def test_find_by_name_hidden_record_is_identical_to_absent(self):
+        var, context = self._bound_context(target_ids=["Tasmota_Test"])
+        token = var.set(context)
+        try:
+            with patch("tools.iot_discovery._load_cache", return_value=self._cache()):
+                hidden = json.loads(_iot_find_device_by_name("Secret_Panel"))
+                absent = json.loads(_iot_find_device_by_name("Totally_Missing"))
+            # Same code and shape; the only difference is the caller-supplied
+            # search term echoed back - never the hidden record's metadata.
+            assert hidden["error"]["code"] == absent["error"]["code"] == "NAME_NOT_RESOLVED"
+            assert hidden["success"] == absent["success"] is False
+            for key in ("retryable", "suggestion"):
+                assert hidden["error"][key] == absent["error"][key]
+            assert "192.168.1.102" not in json.dumps(hidden)
+            assert "openhasp" not in json.dumps(hidden)
+        finally:
+            var.reset(token)
+
+    def test_find_by_name_authorized_record_found(self):
+        var, context = self._bound_context(target_ids=["Tasmota_Test"])
+        token = var.set(context)
+        try:
+            with patch("tools.iot_discovery._load_cache", return_value=self._cache()):
+                data = json.loads(_iot_find_device_by_name("Tasmota_Test"))
+            assert data["success"] is True
+            assert data["data"]["device"]["name"] == "Tasmota_Test"
+        finally:
+            var.reset(token)
+
+    def test_admin_scope_sees_full_inventory(self):
+        var, context = self._bound_context(
+            target_ids=["Tasmota_Test"], scopes=frozenset({"devices:admin"})
+        )
+        token = var.set(context)
+        try:
+            with patch("tools.iot_discovery._load_cache", return_value=self._cache()):
+                data = json.loads(_iot_list_devices())
+            assert data["data"]["device_count"] == 3
+            assert data["data"]["principal_projected"] is False
+        finally:
+            var.reset(token)
+
+
+class TestTuyaCloudProjection:
+    """Cloud inventory rows are link-filtered for restricted principals (XoYux)."""
+
+    def test_restricted_caller_sees_only_linked_cloud_rows(self):
+        from tools.iot_tuya import _tuya_cloud_list
+
+        local_cache = {
+            "version": 1,
+            "last_scan": "2026-01-01T00:00:00Z",
+            "devices": [
+                {
+                    "ip": "192.168.1.100",
+                    "name": "Tasmota_Test",
+                    "type": "tasmota",
+                    "device_id": "linked_device_id",
+                },
+                {
+                    "ip": "192.168.1.101",
+                    "name": "OpenBK_Test",
+                    "type": "openbk",
+                    "mac": "AA:BB:CC:DD:EE:02",
+                },
+            ],
+        }
+        cloud_devices = [
+            {"id": "linked_device_id", "name": "Tasmota_Test"},
+            {"id": "unlinked_device_id", "name": "Other_Place"},
+        ]
+
+        class _FakeCloud:
+            def getdevices(self):
+                return [dict(d) for d in cloud_devices]
+
+            def getconnectstatus(self, did):
+                return False
+
+        import time as _time
+        from dataclasses import replace as dc_replace
+
+        from local_home_devices_mcp.config import Settings
+        from local_home_devices_mcp.policy import (
+            InvocationContext,
+            Principal,
+            _current_context,
+        )
+
+        principal = Principal(
+            "inv", frozenset({"tuya:read"}), "test", target_ids=frozenset(["Tasmota_Test"])
+        )
+        context = InvocationContext(
+            principal=principal,
+            request_id="req_tuya",
+            deadline=_time.monotonic() + 30,
+            settings=dc_replace(Settings.for_mock()),
+            operation_kind="read",
+            target=None,
+        )
+        token = _current_context.set(context)
+        try:
+            with (
+                patch("tools.iot_tuya.TUYA_ACCESS_ID", "id"),
+                patch("tools.iot_tuya.TUYA_ACCESS_SECRET", "secret"),
+                patch("tools.iot_tuya._get_tuya_cloud", return_value=_FakeCloud()),
+                patch("tools.iot_tuya._load_tuya_devices", return_value={"devices": {}}),
+                patch("tools.iot_discovery._load_cache", return_value=local_cache),
+            ):
+                data = json.loads(_tuya_cloud_list())
+            assert data["success"] is True
+            ids = [d["device_id"] for d in data["data"]["devices"]]
+            assert ids == ["linked_device_id"]
+            assert data["data"]["devices_found"] == 1
+        finally:
+            _current_context.reset(token)

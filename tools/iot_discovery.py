@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import threading
 import time
+from collections.abc import Mapping
 from typing import Any
 
 from tools.constants import (
@@ -57,6 +58,73 @@ __all__ = [
 def _ensure_data_dir() -> None:
     """Create the cache file's parent directory if it does not exist."""
     os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)
+
+
+def _principal_target_allowlist() -> frozenset[str] | None:
+    """Return the caller's authorized selector set, or None when unrestricted.
+
+    Review thread PRRT_kwDOSSqfeM6XoYux: inventory tools are non-target-bound
+    by classification, so they must project their results through the
+    principal's target ACL themselves. Unrestricted claims (absent
+    target_ids) and the devices:admin scope see the full inventory.
+    """
+    from local_home_devices_mcp.policy import current_context
+    from local_home_devices_mcp.targeting import normalize_selector
+
+    context = current_context()
+    if context is None:
+        return None
+    principal = context.principal
+    if principal.target_ids is None or "devices:admin" in principal.scopes:
+        return None
+    allowed: set[str] = set()
+    for item in principal.target_ids:
+        try:
+            allowed.add(normalize_selector(str(item)))
+        except Exception:
+            continue
+    return frozenset(allowed)
+
+
+def _record_matches_allowlist(record: Mapping[str, Any], allowed: frozenset[str]) -> bool:
+    """Match a discovery record against the authorized selector set.
+
+    Exact matching only: generated stable target ids and normalized record
+    names are compared casefold-exact; no partial matching authorizes a
+    record into the visible projection.
+    """
+    from local_home_devices_mcp.targeting import target_id_for
+
+    try:
+        if target_id_for(record) in allowed:
+            return True
+    except Exception:
+        # Unidentifiable records never enter a restricted projection.
+        return False
+    name = str(record.get("name", "")).strip()
+    if name:
+        try:
+            from local_home_devices_mcp.targeting import normalize_selector as _ns
+
+            if _ns(name) in allowed:
+                return True
+        except Exception:
+            return False
+    return False
+
+
+def _project_devices(devices: list[Mapping[str, Any]]) -> tuple[list[Mapping[str, Any]], bool]:
+    """Project cached records to the caller's authorized namespace.
+
+    Returns (visible records, restricted) — restricted is False when the
+    caller is unrestricted (no invocation context, absent target_ids claim,
+    or devices:admin scope).
+    """
+    allowed = _principal_target_allowlist()
+    if allowed is None:
+        return devices, False
+    visible = [record for record in devices if _record_matches_allowlist(record, allowed)]
+    return visible, True
 
 
 def _load_cache() -> dict[str, Any]:
@@ -568,18 +636,23 @@ def _iot_discover_devices(network_range: str | None = None, timeout_seconds: int
 def _iot_list_devices() -> str:
     """List all discovered IoT devices from the local cache.
 
+    Restricted principals see only records inside their authorized target
+    namespace (review thread PRRT_kwDOSSqfeM6XoYux); counts describe the
+    visible set only.
+
     Returns:
         JSON string with cached devices or suggestion to run discovery.
     """
     try:
         cache = _load_cache()
-        devices = cache.get("devices", [])
+        devices, restricted = _project_devices(cache.get("devices", []))
 
         if not devices:
             return _success_response(
                 {
                     "device_count": 0,
                     "cached": False,
+                    "principal_projected": restricted,
                     "suggestion": (
                         "No devices in cache. Run iot_discover_devices() to scan the network."
                     ),
@@ -605,6 +678,7 @@ def _iot_list_devices() -> str:
                 "last_scan": cache.get("last_scan"),
                 "cache_file": CACHE_FILE,
                 "cache_fresh": _is_cache_fresh(),
+                "principal_projected": restricted,
                 "devices": summary,
             }
         )
@@ -646,6 +720,10 @@ def _iot_check_device(ip_address: str, timeout_seconds: int = 10) -> str:
 def _iot_find_device_by_name(name: str) -> str:
     """Find a device in the cache by its friendly name (partial match supported).
 
+    Restricted principals search only their authorized namespace; a hidden
+    record and an absent record produce the identical NAME_NOT_RESOLVED
+    response (review thread PRRT_kwDOSSqfeM6XoYux).
+
     Args:
         name: Device name or part of it (case-insensitive).
 
@@ -656,6 +734,19 @@ def _iot_find_device_by_name(name: str) -> str:
         device = _find_device_by_identifier(name)
 
         if not device:
+            return _error_response_extended(
+                code="NAME_NOT_RESOLVED",
+                message=f"Device '{name}' not found in cache",
+                suggestion=(
+                    "Run iot_discover_devices() first, or check "
+                    "iot_list_devices() for available names"
+                ),
+            )
+
+        allowed = _principal_target_allowlist()
+        if allowed is not None and not _record_matches_allowlist(device, allowed):
+            # Hidden by the principal's target ACL: report exactly the
+            # same not-found response as an absent name.
             return _error_response_extended(
                 code="NAME_NOT_RESOLVED",
                 message=f"Device '{name}' not found in cache",

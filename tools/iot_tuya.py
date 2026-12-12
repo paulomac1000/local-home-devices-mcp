@@ -393,6 +393,9 @@ def _tuya_cloud_refresh_keys() -> str:
 def _tuya_cloud_list() -> str:
     """List Tuya cloud devices without modifying the local credential cache.
 
+    Restricted principals see only cloud rows linked to an authorized local
+    record (review thread PRRT_kwDOSSqfeM6XoYux).
+
     Returns:
         JSON with sanitized cloud device metadata only.
     """
@@ -418,6 +421,20 @@ def _tuya_cloud_list() -> str:
             message=f"Failed to fetch devices from Tuya cloud: {exc}",
             retryable=True,
         )
+
+    # Restricted principals see only cloud rows linked to an authorized
+    # local record by exact device id (review thread PRRT_kwDOSSqfeM6XoYux);
+    # unlinked rows are omitted fail-closed.
+    from tools.iot_discovery import _load_cache, _project_devices
+
+    local_rows, restricted = _project_devices(_load_cache().get("devices", []))
+    if restricted:
+        linked_ids = {
+            str(row.get("device_id", "")).strip()
+            for row in local_rows
+            if row.get("device_id")
+        }
+        devices = [dev for dev in devices if str(dev.get("id", "")).strip() in linked_ids]
 
     cache = _load_tuya_devices()
     cached_ids = set(cache.get("devices", {}))
