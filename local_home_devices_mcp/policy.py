@@ -406,7 +406,6 @@ class OperationGate:
             check_argument_bind,
             check_not_expired,
             check_token,
-            consume_operation,
         )
 
         if not self.settings.pilot_mutations_enabled:
@@ -457,10 +456,41 @@ class OperationGate:
                         f"{channel_argument}={channel_value!r}; refusing "
                         f"{supplied!r} without consuming the grant"
                     )
-            consume_operation(grant, self.settings.pilot_grant_ledger_path)
+            # Consumption intentionally does NOT happen here (review thread
+            # PRRT_kwDOSSqfeM6-GH_Y): the grant is consumed only after
+            # target resolution, target authorization, grant-target binding
+            # and revalidation all succeed, so a refused call never burns
+            # the one-shot grant. See _consume_pilot_grant().
         except GrantConsumedError as exc:
             raise PolicyError(str(exc)) from exc
         except (LedgerUnavailableError, ValueError, ToolsValidationError) as exc:
+            raise PolicyError(str(exc)) from exc
+
+    def _consume_pilot_grant(self) -> None:
+        """Consume the active pilot grant at the authorized execution boundary.
+
+        Called only after the full authorization chain (token, expiry,
+        operation, argument binds, target resolution, ACL, grant-target
+        binding, concurrency permits, revalidation) has succeeded, exactly
+        once per invocation. The ledger's flock keeps concurrent consumers
+        race-safe: the loser receives GrantConsumedError -> PolicyError.
+        """
+        from local_home_devices_mcp.pilot_grant import (
+            GrantConsumedError,
+            LedgerUnavailableError,
+            consume_operation,
+        )
+
+        grant = pilot_grant.get_active_grant()
+        if grant is None:
+            # Validated moments ago in authorize(); a vanished grant is an
+            # internal sequencing error and fails closed.
+            raise PolicyError("pilot grant disappeared between validation and consumption")
+        try:
+            consume_operation(grant, self.settings.pilot_grant_ledger_path)
+        except GrantConsumedError as exc:
+            raise PolicyError(str(exc)) from exc
+        except (LedgerUnavailableError, ValueError) as exc:
             raise PolicyError(str(exc)) from exc
 
     @staticmethod
@@ -602,6 +632,14 @@ class OperationGate:
                 )
                 if target and self.target_resolver:
                     await self.target_resolver.revalidate(target)
+                # Consume the one-shot grant only now: every authorization
+                # and target-validation step has succeeded (GH_Y). The
+                # ledger flock makes concurrent consumption race-safe.
+                manifest_extensions = manifest.get("extensions")
+                if isinstance(manifest_extensions, Mapping) and bool(
+                    manifest_extensions.get("pilot_mutation")
+                ):
+                    self._consume_pilot_grant()
                 yield manifest
         finally:
             _current_context.reset(token)

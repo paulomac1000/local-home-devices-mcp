@@ -323,6 +323,18 @@ class TestAtomicCrossProcessConsumption:
             with pytest.raises(LedgerUnavailableError, match="non-integer"):
                 consume_operation(grant, ledger_path)
 
+    def test_negative_consumed_count_fails_closed(self, tmp_path):
+        """A negative ledger count must not let the grant run again (GH_J)."""
+        import json
+
+        grant = self._grant()
+        ledger_path = tmp_path / "ledger.json"
+        ledger_path.write_text(
+            json.dumps({"version": 1, "grants": {grant.fingerprint: {"consumed": -1}}})
+        )
+        with pytest.raises(LedgerUnavailableError, match="negative consumed count"):
+            consume_operation(grant, ledger_path)
+
     def test_unwritable_ledger_directory_fails_closed(self, tmp_path):
         """A ledger path that is a directory cannot be opened or replaced."""
         grant = self._grant()

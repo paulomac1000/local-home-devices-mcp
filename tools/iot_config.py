@@ -1529,9 +1529,23 @@ def _set_flashvars_channel(
 
     timestamp = datetime.now(UTC).isoformat()
 
+    # Governed-session context (review threads PRRT_kwDOSSqfeM6-GH_7 and
+    # PRRT_kwDOSSqfeM6_m1uM): the invocation deadline and cancellation event
+    # must reach the device session so a mutation can never dispatch after
+    # the caller's deadline or past a cancellation signal.
+    from local_home_devices_mcp.policy import current_context
+
+    invocation = current_context()
+    operation_deadline = invocation.deadline if invocation is not None else None
+    cancel_event = invocation.cancel_event if invocation is not None else None
+
     # max_retries=0: a write must never be retried automatically.
     session = _DeviceHttpSession(
-        f"http://{ip_address}", default_timeout=timeout_seconds, max_retries=0
+        f"http://{ip_address}",
+        default_timeout=timeout_seconds,
+        max_retries=0,
+        operation_deadline=operation_deadline,
+        cancel_event=cancel_event,
     )
 
     identity = _verify_pilot_identity(session)
@@ -1619,11 +1633,41 @@ def _set_flashvars_channel(
             after=current,
         )
 
+    # Enforce the invocation boundary immediately before mutation dispatch:
+    # a cancelled or expired call must never send SetChannel (GH_7/m1uM).
+    if cancel_event is not None and cancel_event.is_set():
+        return _receipt(
+            outcome="REFUSED_NO_MUTATION",
+            write_performed=False,
+            verified=False,
+            note="Invocation was cancelled before write dispatch; no mutation request sent.",
+            after=None,
+            success=False,
+        )
+    if operation_deadline is not None and time.monotonic() >= operation_deadline:
+        return _receipt(
+            outcome="REFUSED_NO_MUTATION",
+            write_performed=False,
+            verified=False,
+            note="Operation budget exhausted before write dispatch; no mutation request sent.",
+            after=None,
+            success=False,
+        )
+
     try:
         # The SetChannel JSON reply prints CHANNEL_Get after execution
         # (json_interface.c:985-991), so the write response IS the readback.
         after = session.get_json(write_url, allow_redirects=False)
     except DeviceConnectionError as exc:
+        if not exc.request_dispatched:
+            return _receipt(
+                outcome="REFUSED_NO_MUTATION",
+                write_performed=False,
+                verified=False,
+                note=(f"Write was refused before dispatch: {exc}. No mutation request was sent."),
+                after=None,
+                success=False,
+            )
         return _receipt(
             outcome="MUTATION_OUTCOME_UNKNOWN",
             write_performed=True,
@@ -1731,8 +1775,22 @@ def _pilot_restart(
 
     timestamp = datetime.now(UTC).isoformat()
 
+    # Governed-session context (review threads PRRT_kwDOSSqfeM6-GH_7 and
+    # PRRT_kwDOSSqfeM6_m1uM): the invocation deadline and cancellation event
+    # must reach the device session so a restart can never dispatch after
+    # the caller's deadline or past a cancellation signal.
+    from local_home_devices_mcp.policy import current_context
+
+    invocation = current_context()
+    operation_deadline = invocation.deadline if invocation is not None else None
+    cancel_event = invocation.cancel_event if invocation is not None else None
+
     session = _DeviceHttpSession(
-        f"http://{ip_address}", default_timeout=timeout_seconds, max_retries=0
+        f"http://{ip_address}",
+        default_timeout=timeout_seconds,
+        max_retries=0,
+        operation_deadline=operation_deadline,
+        cancel_event=cancel_event,
     )
 
     identity = _verify_pilot_identity(session)
@@ -1778,8 +1836,51 @@ def _pilot_restart(
         )
 
     try:
+        # Enforce the invocation boundary immediately before mutation
+        # dispatch: a cancelled or expired call must never reboot the
+        # device (GH_7/m1uM). A reboot may not be retried automatically.
+        if cancel_event is not None and cancel_event.is_set():
+            return _error_response_extended(
+                code="RESTART_NOT_DISPATCHED",
+                outcome="REFUSED_NO_MUTATION",
+                message=(
+                    "Invocation was cancelled before restart dispatch; no restart request sent."
+                ),
+                retryable=False,
+                write_performed=False,
+                unknown_outcome=False,
+            )
+        if operation_deadline is not None and time.monotonic() >= operation_deadline:
+            return _error_response_extended(
+                code="RESTART_NOT_DISPATCHED",
+                outcome="REFUSED_NO_MUTATION",
+                message=(
+                    "Operation budget exhausted before restart dispatch; no restart request sent."
+                ),
+                retryable=False,
+                write_performed=False,
+                unknown_outcome=False,
+            )
         ack = session.get_json(restart_url, allow_redirects=False)
     except DeviceConnectionError as exc:
+        # Distinguish a pre-dispatch connection failure from a lost
+        # acknowledgement (review thread PRRT_kwDOSSqfeM6-GIAD): when the
+        # request never left, there is no reboot to wait for.
+        if not exc.request_dispatched:
+            return _error_response_extended(
+                code="RESTART_NOT_DISPATCHED",
+                outcome="REFUSED_NO_MUTATION",
+                message=(
+                    f"Restart was refused before dispatch: {exc}. No restart request was sent."
+                ),
+                retryable=False,
+                write_performed=False,
+                unknown_outcome=False,
+                suggestion=(
+                    "Verify connectivity and re-read state with iot_get_startup_config "
+                    "before retrying with a fresh expected hash."
+                ),
+            )
         # Receipt-shaped failure with the shared sanitizer applied (see the
         # startup-write receipt note for the envelope exception rationale).
         return json.dumps(

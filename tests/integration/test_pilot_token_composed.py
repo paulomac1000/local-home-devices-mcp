@@ -282,22 +282,26 @@ class TestComposedPilotTokenSurface:
             ),
         )
         # The policy gate accepted the token: the call proceeds past
-        # authorize (grant consumed) into exact target resolution / handler.
-        # The synthetic identifier fails resolution (TARGET_NOT_FOUND from
-        # the gate) or the handler's NAME_NOT_RESOLVED — either proves the
-        # token path works; a policy FORBIDDEN would not.
+        # authorize into exact target resolution. The synthetic identifier
+        # fails resolution (TARGET_NOT_FOUND from the gate) or the
+        # handler's NAME_NOT_RESOLVED — either proves the token path
+        # works; a policy FORBIDDEN would not.
         reached_beyond_policy = (
             "TARGET_NOT_FOUND" in payload["text"] or "NAME_NOT_RESOLVED" in payload["text"]
         )
         assert reached_beyond_policy, payload
         assert "FORBIDDEN" not in payload["text"]
 
+        # Refusal-before-target-validation must NOT consume the grant
+        # (review thread PRRT_kwDOSSqfeM6-GH_Y): consumption moved to the
+        # authorized execution boundary, so a TARGET_NOT_FOUND refusal
+        # leaves the ledger without a grant entry.
         ledger_files = list((tmp_path / "artifacts").glob("pilot-grant-ledger.json"))
-        assert len(ledger_files) == 1
-        ledger = json.loads(ledger_files[0].read_text())
-        assert len(ledger["grants"]) == 1
-        consumed = next(iter(ledger["grants"].values()))
-        assert consumed["consumed"] == 1
+        if ledger_files:
+            ledger = json.loads(ledger_files[0].read_text())
+            assert ledger.get("grants") == {}
+        # Consumption on a fully successful chain is proven by
+        # test_pilot_restart_returns_structured_ack_scheduled.
 
     def test_missing_token_refused_without_consumption(self, tmp_path):
         payload = _run_composed(
@@ -354,10 +358,12 @@ class TestComposedPilotTokenSurface:
             )
             assert reached_beyond_policy, payload
             assert "FORBIDDEN" not in payload["text"]
+            # Refusal before target validation must not consume the grant
+            # (GH_Y); a present ledger stays empty of grant entries.
             ledger_files = list((tool_tmp / "artifacts").glob("pilot-grant-ledger.json"))
-            assert len(ledger_files) == 1
-            ledger = json.loads(ledger_files[0].read_text())
-            assert len(ledger["grants"]) == 1
+            if ledger_files:
+                ledger = json.loads(ledger_files[0].read_text())
+                assert ledger.get("grants") == {}
 
     def test_token_never_appears_in_responses_or_receipts(self, tmp_path):
         payload = _run_composed(

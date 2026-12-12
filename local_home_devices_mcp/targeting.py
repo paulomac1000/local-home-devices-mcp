@@ -54,7 +54,13 @@ class TargetResolver(Protocol):
 def _normalized_identity_parts(device: Mapping[str, Any]) -> list[str]:
     parts: list[str] = []
     for key in ("device_id", "serial", "mac", "target_id"):
-        value = str(device.get(key, "")).strip()
+        raw = device.get(key)
+        if raw is None:
+            # Null identity attributes are absent, not the string "None"
+            # (review thread PRRT_kwDOSSqfeM6-FvUp): a Tuya record with a
+            # valid device_id and mac=None must not fail MAC normalization.
+            continue
+        value = str(raw).strip()
         if not value:
             continue
         if key == "mac":
@@ -138,6 +144,11 @@ def resolve_exact_target(
             if normalized
             in {
                 str(device.get("target_id", "")).strip().casefold(),
+                # Generated stable IDs (dev_<fingerprint>) must resolve the
+                # same device as the name that produced them (review thread
+                # PRRT_kwDOSSqfeM6-FvUh). Exact casefold comparison only -
+                # no partial-name matching ever authorizes a target.
+                target_id_for(device).casefold(),
                 str(device.get("name", "")).strip().casefold(),
             }
         ]

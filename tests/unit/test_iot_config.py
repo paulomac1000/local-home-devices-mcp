@@ -3603,13 +3603,34 @@ class TestFlashvarsChannel:
         ):
             mock_session = MagicMock()
             mock_session_cls.return_value = mock_session
-            mock_session.get_json.side_effect = [7, DeviceConnectionError("Connection timed out")]
+            mock_session.get_json.side_effect = [
+                7,
+                DeviceConnectionError("Connection timed out", request_dispatched=True),
+            ]
 
             result = _set_flashvars_channel("192.168.1.101", 207, 1, expected_current_value=7)
             data = json.loads(result)
             assert data["success"] is False
             assert data["error"]["outcome"] == "MUTATION_OUTCOME_UNKNOWN"
             assert data["error"]["write_performed"] is True
+
+    def test_set_flashvars_channel_predispatch_failure_is_refusal(self):
+        """A connection failure before dispatch must not claim a write (GIAD)."""
+        with (
+            patch("tools.iot_config._resolve_or_fail", return_value="192.168.1.101"),
+            patch("tools.iot_discovery._detect_device_type", return_value="openbk"),
+            patch("tools.iot_config._DeviceHttpSession") as mock_session_cls,
+        ):
+            mock_session = MagicMock()
+            mock_session_cls.return_value = mock_session
+            # request_dispatched defaults to False: the request never left.
+            mock_session.get_json.side_effect = [7, DeviceConnectionError("Connection refused")]
+
+            result = _set_flashvars_channel("192.168.1.101", 207, 1, expected_current_value=7)
+            data = json.loads(result)
+            assert data["success"] is False
+            assert data["error"]["outcome"] == "REFUSED_NO_MUTATION"
+            assert data["error"]["write_performed"] is False
 
     def test_set_flashvars_channel_rollback_restores_previous_value(self):
         with (

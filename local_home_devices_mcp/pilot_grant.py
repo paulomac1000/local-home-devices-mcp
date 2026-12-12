@@ -203,6 +203,14 @@ class GrantLedger:
                 f"pilot grant ledger entry for {fingerprint[:12]}... has a "
                 "non-integer consumed count"
             )
+        if consumed < 0:
+            # A negative count would let the next call record 0 and run
+            # again, defeating the one-shot budget (review thread
+            # PRRT_kwDOSSqfeM6-GH_J). A present invalid record fails
+            # closed; only a genuinely absent key allows first use.
+            raise LedgerUnavailableError(
+                f"pilot grant ledger entry for {fingerprint[:12]}... has a negative consumed count"
+            )
         return consumed
 
     def _load(self) -> dict[str, object]:

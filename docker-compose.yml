@@ -33,7 +33,10 @@ services:
     networks:
       - hikvision-sidecar-internal
     group_add:
-      - "0"
+      # GID of the host's /var/run/docker.sock group (varies by host, e.g.
+      # 999 on Debian). Override via DOCKER_SOCKET_GID so the sidecar can
+      # actually connect instead of assuming root group membership.
+      - "${DOCKER_SOCKET_GID:-0}"
     volumes:
       - ${DOCKER_ENGINE_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock:ro
       - docker-sidecar-http:/run/hikvision-sidecar

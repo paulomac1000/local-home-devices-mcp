@@ -33,7 +33,11 @@ def _availability_reason(name: str, manifest: Mapping[str, Any]) -> str:
         "hikvision_isapi_health",
         "hikvision_pipeline_diagnose",
     }:
-        return "privileged-sidecar-not-configured"
+        # Withdrawn surface (review thread PRRT_kwDOSSqfeM6_2YUb): inactive
+        # regardless of configuration until the sidecar's effective target
+        # binding and the compose-level Docker boundary are separately
+        # verified. No environment flag can activate these in 2.0.0.
+        return "sidecar-surface-withdrawn-unverified-target-binding"
     if manifest.get("operation_kind") in {"write", "destructive"}:
         return "mutation-evidence-not-yet-approved"
     return "runtime-disabled"

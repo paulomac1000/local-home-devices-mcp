@@ -499,8 +499,12 @@ class TestPilotMutationAuthorization:
             "pilot_grant_token": self.GRANT_TOKEN,
         }
         runtime.authorize("iot_set_startup_command", dict(arguments), PILOT_WRITER)
+        # authorize() validates but no longer consumes (GH_Y): consumption
+        # happens at the authorized execution boundary. Consume once here
+        # and expect the second consumption to be refused by the ledger.
+        runtime._consume_pilot_grant()
         with pytest.raises(PolicyError, match="already consumed"):
-            runtime.authorize("iot_set_startup_command", dict(arguments), PILOT_WRITER)
+            runtime._consume_pilot_grant()
 
         ledger_path = tmp_path / "pilot-ledger.json"
         ledger = json.loads(ledger_path.read_text())
@@ -514,8 +518,9 @@ class TestPilotMutationAuthorization:
         set_active_grant(None)
         self._activate_grant(tmp_path, **fixed_binds)
         restarted = real_gate(tmp_path, pilot_mutations_enabled=True)
+        restarted.authorize("iot_set_startup_command", dict(arguments), PILOT_WRITER)
         with pytest.raises(PolicyError, match="already consumed"):
-            restarted.authorize("iot_set_startup_command", dict(arguments), PILOT_WRITER)
+            restarted._consume_pilot_grant()
         assert get_active_grant() is not None
 
     def test_pilot_target_refuses_stale_identity(self, tmp_path):
@@ -815,7 +820,11 @@ class TestPilotChannelBindInGate:
         assert not ledger_path.exists() or json.loads(ledger_path.read_text())["grants"] == {}
 
         arguments["channel"] = 207
+        # authorize() validates the channel bind but consumption now lives
+        # at the authorized execution boundary (GH_Y) — consume explicitly
+        # to prove a correct call can still burn the grant after a refusal.
         runtime.authorize("iot_set_flashvars_channel", arguments, flashvars_writer)
+        runtime._consume_pilot_grant()
         ledger = json.loads(ledger_path.read_text())
         assert len(ledger["grants"]) == 1
 
