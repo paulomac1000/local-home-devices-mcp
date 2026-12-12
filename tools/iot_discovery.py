@@ -12,13 +12,11 @@ import json
 import os
 import re
 import shutil
-import socket
 import subprocess
 import threading
 import time
+from collections.abc import Mapping
 from typing import Any
-
-import requests
 
 from tools.constants import (
     DEFAULT_NETWORK_RANGE,
@@ -29,33 +27,104 @@ from tools.constants import (
     inject_tool_risk_prefix,
     start_tool_context,
 )
+from tools.device_http_socket import DirectHttpSocket
+from tools.http_session import DeviceConnectionError, _DeviceHttpSession
 from tools.validators import validate_cidr
 
 # =============================================================================
 # CACHE CONFIGURATION
 # =============================================================================
 
-DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
+DATA_DIR = os.getenv("IOT_DATA_PATH") or os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data"
+)
 CACHE_FILE = os.path.join(DATA_DIR, "discovered_devices.json")
 CACHE_TTL_SECONDS = 3600  # 1 hour
 _cache_lock = threading.Lock()
 
 __all__ = [
-    "register_iot_discovery_tools",
     "_detect_device_type",
-    "_probe_device_info",
-    "_scan_network",
-    "_load_cache",
-    "_save_cache",
-    "_get_cached_devices",
     "_find_device_by_identifier",
+    "_get_cached_devices",
+    "_load_cache",
+    "_probe_device_info",
     "_resolve_ip",
+    "_save_cache",
+    "_scan_network",
+    "register_iot_discovery_tools",
 ]
 
 
 def _ensure_data_dir() -> None:
-    """Create data directory if it does not exist."""
-    os.makedirs(DATA_DIR, exist_ok=True)
+    """Create the cache file's parent directory if it does not exist."""
+    os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)
+
+
+def _principal_target_allowlist() -> frozenset[str] | None:
+    """Return the caller's authorized selector set, or None when unrestricted.
+
+    Review thread PRRT_kwDOSSqfeM6XoYux: inventory tools are non-target-bound
+    by classification, so they must project their results through the
+    principal's target ACL themselves. Unrestricted claims (absent
+    target_ids) and the devices:admin scope see the full inventory.
+    """
+    from local_home_devices_mcp.policy import current_context
+    from local_home_devices_mcp.targeting import normalize_selector
+
+    context = current_context()
+    if context is None:
+        return None
+    principal = context.principal
+    if principal.target_ids is None or "devices:admin" in principal.scopes:
+        return None
+    allowed: set[str] = set()
+    for item in principal.target_ids:
+        try:
+            allowed.add(normalize_selector(str(item)))
+        except Exception:
+            continue
+    return frozenset(allowed)
+
+
+def _record_matches_allowlist(record: Mapping[str, Any], allowed: frozenset[str]) -> bool:
+    """Match a discovery record against the authorized selector set.
+
+    Exact matching only: generated stable target ids and normalized record
+    names are compared casefold-exact; no partial matching authorizes a
+    record into the visible projection.
+    """
+    from local_home_devices_mcp.targeting import target_id_for
+
+    try:
+        if target_id_for(record) in allowed:
+            return True
+    except Exception:
+        # Unidentifiable records never enter a restricted projection.
+        return False
+    name = str(record.get("name", "")).strip()
+    if name:
+        try:
+            from local_home_devices_mcp.targeting import normalize_selector as _ns
+
+            if _ns(name) in allowed:
+                return True
+        except Exception:
+            return False
+    return False
+
+
+def _project_devices(devices: list[Mapping[str, Any]]) -> tuple[list[Mapping[str, Any]], bool]:
+    """Project cached records to the caller's authorized namespace.
+
+    Returns (visible records, restricted) — restricted is False when the
+    caller is unrestricted (no invocation context, absent target_ids claim,
+    or devices:admin scope).
+    """
+    allowed = _principal_target_allowlist()
+    if allowed is None:
+        return devices, False
+    visible = [record for record in devices if _record_matches_allowlist(record, allowed)]
+    return visible, True
 
 
 def _load_cache() -> dict[str, Any]:
@@ -108,23 +177,54 @@ def _get_cached_devices() -> list[dict[str, Any]]:
     return devices
 
 
-def _is_cache_fresh() -> bool:
-    """Check if the cache is still fresh (within TTL).
-
-    Returns:
-        True if cache exists and is younger than CACHE_TTL_SECONDS.
-    """
-    cache = _load_cache()
-    last_scan = cache.get("last_scan")
-    if not last_scan:
-        return False
+def _cache_age_seconds(last_scan: str | None) -> int | None:
+    """Return nonnegative cache age or UNKNOWN for malformed/future timestamps."""
+    if not isinstance(last_scan, str):
+        return None
     try:
         scan_time = calendar.timegm(time.strptime(last_scan, "%Y-%m-%dT%H:%M:%SZ"))
-        return (time.time() - scan_time) < CACHE_TTL_SECONDS
-    except ValueError:
-        return False
-    except OverflowError:
-        return False
+        age_seconds = time.time() - scan_time
+        return int(age_seconds) if age_seconds >= 0 else None
+    except (ValueError, OverflowError, TypeError):
+        return None
+
+
+def _is_cache_fresh() -> bool:
+    """Check observed cache age, never treating future/invalid scan time as fresh."""
+    last_scan = _load_cache().get("last_scan")
+    age_seconds = _cache_age_seconds(last_scan)
+    return age_seconds is not None and age_seconds < CACHE_TTL_SECONDS
+
+
+def _project_cached_observation(device: dict[str, Any], last_scan: str | None) -> dict[str, Any]:
+    """Separate historical discovery observations from current reachability.
+
+    This helper performs no device I/O; even an hour-old discovery result
+    cannot prove that a device remains online right now (#24/#25).
+    """
+    result = dict(device)
+    age_seconds = _cache_age_seconds(last_scan)
+    if age_seconds is None:
+        freshness = "UNKNOWN"
+    elif age_seconds < CACHE_TTL_SECONDS:
+        freshness = "FRESH"
+    else:
+        freshness = "STALE"
+    old_reachable = result.pop("reachable", None)
+    old_rssi = result.pop("rssi", None)
+    result.update(
+        {
+            "last_known_reachable": (old_reachable if isinstance(old_reachable, bool) else None),
+            "last_known_rssi": old_rssi,
+            "last_discovery_scan_at": last_scan,
+            "cache_age_seconds": age_seconds,
+            "cache_freshness": freshness,
+            "current_reachability": "UNKNOWN",
+            "current_probe_at": None,
+            "observation_source": "discovery_cache",
+        }
+    )
+    return result
 
 
 def _find_device_by_identifier(identifier: str) -> dict[str, Any] | None:
@@ -184,7 +284,13 @@ def _resolve_ip(identifier: str) -> str | None:
 # =============================================================================
 
 
-def _detect_device_type(ip: str, timeout: int = 5) -> str | None:
+def _detect_device_type(
+    ip: str,
+    timeout: int = 5,
+    *,
+    operation_deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+) -> str | None:
     """Detect if device is OpenBK, Tasmota, or Tuya by probing endpoints.
 
     New probe order (2026-06-07): OpenBK first, then Tasmota, then Tuya, then OpenHASP.
@@ -198,92 +304,83 @@ def _detect_device_type(ip: str, timeout: int = 5) -> str | None:
     Returns:
         "openbk", "tasmota", "tuya", "openhasp" or None.
     """
-    # === PROBE 1: OpenBK via /api/info (unique JSON endpoint) ===
-    try:
-        resp = requests.get(
-            f"http://{ip}/api/info",
-            timeout=timeout,
-            allow_redirects=False,
-        )
-        if resp.status_code == 200:
-            try:
-                data = resp.json()
-                if isinstance(data, dict) and "build" in data:
-                    return "openbk"
-            except Exception:
-                pass
-    except Exception:
-        pass
+    from local_home_devices_mcp.policy import current_context
 
-    # === PROBE 2: OpenBK via /index HTML ===
+    invocation = current_context()
+    if invocation is not None:
+        if operation_deadline is None:
+            operation_deadline = invocation.deadline
+        if cancel_event is None:
+            cancel_event = invocation.cancel_event
+
+    session = _DeviceHttpSession(
+        f"http://{ip}",
+        default_timeout=timeout,
+        operation_deadline=operation_deadline,
+        cancel_event=cancel_event,
+    )
+    socket_transport = DirectHttpSocket(cancel_event)
     try:
-        resp = requests.get(
-            f"http://{ip}/index",
-            timeout=timeout,
-            allow_redirects=False,
-        )
-        if resp.status_code == 200:
-            text = resp.text.lower()
-            if "openbeken" in text or "openshwprojects" in text:
+        status, body = session.get_text("/api/info", allow_redirects=False)
+        if status == 200:
+            data = json.loads(body)
+            if isinstance(data, dict) and "build" in data:
                 return "openbk"
-    except Exception:
+    except (DeviceConnectionError, json.JSONDecodeError):
         pass
 
-    # === PROBE 3: Tasmota via /cm?cmnd=Status ===
     try:
-        resp = requests.get(
-            f"http://{ip}/cm?cmnd=Status",
-            timeout=timeout,
-            allow_redirects=False,
-        )
-        if resp.status_code == 200 and '"Status"' in resp.text:
+        status, text = session.get_text("/index", allow_redirects=False)
+        if status == 200 and ("openbeken" in text.lower() or "openshwprojects" in text.lower()):
+            return "openbk"
+    except DeviceConnectionError:
+        pass
+
+    try:
+        status, text = session.get_text("/cm?cmnd=Status", allow_redirects=False)
+        if status == 200 and '"Status"' in text:
             return "tasmota"
-    except Exception:
+    except DeviceConnectionError:
         pass
 
-    # === PROBE 4: Tuya TCP port 6668 ===
-    try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(2)
-        result = sock.connect_ex((ip, 6668))
-        sock.close()
-        if result == 0:
+    for port in (6668, 6667):
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        remaining = 2.0
+        if operation_deadline is not None:
+            remaining = min(remaining, operation_deadline - time.monotonic())
+        if remaining <= 0:
+            return None
+        probe_timeout = remaining
+        try:
+            socket_transport.connect_probe(ip, port, probe_timeout, operation_deadline)
             return "tuya"
-    except Exception:
-        pass
+        except DeviceConnectionError:
+            if cancel_event is not None and cancel_event.is_set():
+                return None
+            if operation_deadline is not None and time.monotonic() >= operation_deadline:
+                return None
+        except OSError:
+            continue
 
-    # === PROBE 5: Tuya TCP port 6667 ===
     try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(2)
-        result = sock.connect_ex((ip, 6667))
-        sock.close()
-        if result == 0:
-            return "tuya"
-    except Exception:
-        pass
-
-    # === PROBE 6: OpenHASP via /config.json ===
-    try:
-        resp = requests.get(
-            f"http://{ip}/config.json",
-            timeout=timeout,
-            allow_redirects=False,
-        )
-        if resp.status_code == 200:
-            try:
-                data = resp.json()
-                if "hasp" in data:
-                    return "openhasp"
-            except Exception:
-                pass
-    except Exception:
+        status, body = session.get_text("/config.json", allow_redirects=False)
+        if status == 200 and "hasp" in json.loads(body):
+            return "openhasp"
+    except (DeviceConnectionError, json.JSONDecodeError, TypeError):
         pass
 
     return None
 
 
-def _probe_device_info(ip: str, device_type: str, timeout: int = 5) -> dict[str, Any]:
+def _probe_device_info(
+    ip: str,
+    device_type: str,
+    timeout: int = 5,
+    *,
+    operation_deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
     """Get basic info from a device.
 
     Args:
@@ -303,12 +400,25 @@ def _probe_device_info(ip: str, device_type: str, timeout: int = 5) -> dict[str,
         "rssi": None,
         "mac": None,
     }
+    from local_home_devices_mcp.policy import current_context
+
+    invocation = current_context()
+    if invocation is not None:
+        if operation_deadline is None:
+            operation_deadline = invocation.deadline
+        if cancel_event is None:
+            cancel_event = invocation.cancel_event
+    session = _DeviceHttpSession(
+        f"http://{ip}",
+        default_timeout=timeout,
+        operation_deadline=operation_deadline,
+        cancel_event=cancel_event,
+    )
 
     if device_type == "tasmota":
         try:
-            resp = requests.get(f"http://{ip}/cm?cmnd=Status%200", timeout=timeout)
-            if resp.status_code == 200:
-                data = resp.json()
+            data = session.get_json("/cm?cmnd=Status%200")
+            if isinstance(data, dict):
                 status = data.get("Status", {})
                 info["reachable"] = True
                 info["name"] = status.get("FriendlyName", ["Unknown"])[0]
@@ -326,27 +436,24 @@ def _probe_device_info(ip: str, device_type: str, timeout: int = 5) -> dict[str,
                     info["type"] = "openbk"
 
                 try:
-                    wifi_resp = requests.get(f"http://{ip}/cm?cmnd=Status%205", timeout=timeout)
-                    if wifi_resp.status_code == 200:
-                        wifi_data = wifi_resp.json()
-                        wifi = wifi_data.get("StatusSTS", {}).get("Wifi", {})
-                        if wifi.get("RSSI") is not None:
-                            info["rssi"] = wifi.get("RSSI")
-                        if wifi.get("Mac"):
-                            info["mac"] = wifi.get("Mac")
-                        if wifi.get("SSId"):
-                            info["ssid"] = wifi.get("SSId")
-                except Exception:
+                    wifi_data = session.get_json("/cm?cmnd=Status%205")
+                    wifi = wifi_data.get("StatusSTS", {}).get("Wifi", {})
+                    if wifi.get("RSSI") is not None:
+                        info["rssi"] = wifi.get("RSSI")
+                    if wifi.get("Mac"):
+                        info["mac"] = wifi.get("Mac")
+                    if wifi.get("SSId"):
+                        info["ssid"] = wifi.get("SSId")
+                except DeviceConnectionError:
                     pass
-        except Exception:
+        except DeviceConnectionError:
             pass
 
     elif device_type == "openbk":
         try:
-            resp = requests.get(f"http://{ip}/index", timeout=timeout)
-            if resp.status_code == 200:
+            status, text = session.get_text("/index")
+            if status == 200:
                 info["reachable"] = True
-                text = resp.text
                 title_match = re.search(r"<title>([^<]+)</title>", text)
                 if title_match:
                     info["name"] = title_match.group(1).strip()
@@ -366,7 +473,7 @@ def _probe_device_info(ip: str, device_type: str, timeout: int = 5) -> dict[str,
 
                 channels = re.findall(r"Channel\s+(\d+)\s+=\s+([\d.]+)", text)
                 info["channels"] = [{"channel": int(c[0]), "value": float(c[1])} for c in channels]
-        except Exception:
+        except DeviceConnectionError:
             pass
 
     elif device_type == "tuya":
@@ -558,20 +665,26 @@ def _iot_discover_devices(network_range: str | None = None, timeout_seconds: int
 
 
 def _iot_list_devices() -> str:
-    """List all discovered IoT devices from the local cache.
+    """List historic discovery observations; never claim current reachability.
+
+    Restricted principals see only records inside their authorized target
+    namespace (review thread PRRT_kwDOSSqfeM6XoYux); counts describe the
+    visible set only. Historical reachability/RSSI evidence is reported as
+    last-known observations, never as current reachability (#24/#25).
 
     Returns:
         JSON string with cached devices or suggestion to run discovery.
     """
     try:
         cache = _load_cache()
-        devices = cache.get("devices", [])
+        devices, restricted = _project_devices(cache.get("devices", []))
 
         if not devices:
             return _success_response(
                 {
                     "device_count": 0,
                     "cached": False,
+                    "principal_projected": restricted,
                     "suggestion": (
                         "No devices in cache. Run iot_discover_devices() to scan the network."
                     ),
@@ -581,13 +694,24 @@ def _iot_list_devices() -> str:
 
         summary = [
             {
-                "ip": d.get("ip"),
-                "name": d.get("name", "Unknown"),
-                "type": d.get("type"),
-                "rssi": d.get("rssi"),
-                "reachable": d.get("reachable", False),
+                key: observation.get(key)
+                for key in (
+                    "ip",
+                    "name",
+                    "type",
+                    "last_known_rssi",
+                    "last_known_reachable",
+                    "last_discovery_scan_at",
+                    "cache_age_seconds",
+                    "cache_freshness",
+                    "current_reachability",
+                    "current_probe_at",
+                    "observation_source",
+                )
             }
             for d in devices
+            if isinstance(d, dict)
+            for observation in [_project_cached_observation(d, cache.get("last_scan"))]
         ]
 
         return _success_response(
@@ -597,6 +721,7 @@ def _iot_list_devices() -> str:
                 "last_scan": cache.get("last_scan"),
                 "cache_file": CACHE_FILE,
                 "cache_fresh": _is_cache_fresh(),
+                "principal_projected": restricted,
                 "devices": summary,
             }
         )
@@ -636,7 +761,13 @@ def _iot_check_device(ip_address: str, timeout_seconds: int = 10) -> str:
 
 
 def _iot_find_device_by_name(name: str) -> str:
-    """Find a device in the cache by its friendly name (partial match supported).
+    """Find cached identity by friendly name; reachability remains unverified.
+
+    Restricted principals search only their authorized namespace; a hidden
+    record and an absent record produce the identical NAME_NOT_RESOLVED
+    response (review thread PRRT_kwDOSSqfeM6XoYux). The returned identity
+    carries historical cache observations, never current reachability
+    (#24/#25).
 
     Args:
         name: Device name or part of it (case-insensitive).
@@ -657,7 +788,26 @@ def _iot_find_device_by_name(name: str) -> str:
                 ),
             )
 
-        return _success_response({"device": device})
+        allowed = _principal_target_allowlist()
+        if allowed is not None and not _record_matches_allowlist(device, allowed):
+            # Hidden by the principal's target ACL: report exactly the
+            # same not-found response as an absent name.
+            return _error_response_extended(
+                code="NAME_NOT_RESOLVED",
+                message=f"Device '{name}' not found in cache",
+                suggestion=(
+                    "Run iot_discover_devices() first, or check "
+                    "iot_list_devices() for available names"
+                ),
+            )
+
+        cache = _load_cache()
+        return _success_response(
+            {
+                "device": _project_cached_observation(device, cache.get("last_scan")),
+                "cache_fresh": _is_cache_fresh(),
+            }
+        )
 
     except Exception as exc:
         return _error_response_extended(code="INTERNAL_ERROR", message=str(exc))

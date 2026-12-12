@@ -58,7 +58,11 @@ _DEVICE_SKIP_REASON = (
 
 
 @pytest.mark.integration
-@pytest.mark.skipif(not _device_reachable(), reason=_DEVICE_SKIP_REASON)
+@pytest.mark.real_system
+@pytest.mark.skipif(
+    os.getenv("RUN_REAL_SYSTEM_TESTS") != "1" or not _device_reachable(),
+    reason=_DEVICE_SKIP_REASON,
+)
 class TestConfigToolsLive:
     """Read-only tests against the real OpenBK device.
 
@@ -142,7 +146,11 @@ class TestConfigToolsLive:
 
 
 @pytest.mark.integration
-@pytest.mark.skipif(not _device_reachable(), reason=_DEVICE_SKIP_REASON)
+@pytest.mark.real_system
+@pytest.mark.skipif(
+    os.getenv("RUN_REAL_SYSTEM_TESTS") != "1" or not _device_reachable(),
+    reason=_DEVICE_SKIP_REASON,
+)
 class TestConfigWriteCycle:
     """Read-modify-write-restore tests against the real OpenBK device.
 

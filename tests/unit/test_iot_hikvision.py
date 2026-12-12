@@ -29,8 +29,8 @@ FAKE_MOTION_XML = (
     "<enabled>true</enabled>"
     "<regionType>grid</regionType>"
     "<Grid>"
-    "<rowGranularity>18x18</rowGranularity>"
-    "<columnGranularity>22x22</columnGranularity>"
+    "<rowGranularity>18</rowGranularity>"
+    "<columnGranularity>22</columnGranularity>"
     "</Grid>"
     "<MotionDetectionLayout>"
     "<sensitivityLevel>70</sensitivityLevel>"
@@ -78,42 +78,26 @@ class TestHikvisionDockerClient:
     def test_container_running(self):
         from tools.hikvision.docker_client import get_container_status
 
-        with patch("tools.hikvision.docker_client._docker_request") as mock_req:
-            mock_req.return_value = (
-                200,
-                json.dumps(
-                    {
-                        "State": {
-                            "Running": True,
-                            "Status": "running",
-                            "StartedAt": "2026-06-01T18:43:11Z",
-                            "Health": {"Status": "healthy"},
-                        }
-                    }
-                ),
-            )
+        with patch("tools.hikvision.sidecar_client._call") as mock_call:
+            mock_call.return_value = {
+                "running": True,
+                "status": "running",
+                "started_at": "2026-06-01T18:43:11Z",
+                "health": "healthy",
+            }
             result = get_container_status()
             assert result["running"] is True
             assert result["status"] == "running"
             assert result["health"] == "healthy"
 
-    def test_container_not_found(self):
-        from tools.hikvision.docker_client import get_container_status
+    def test_invalid_sidecar_status_is_rejected(self):
+        from tools.hikvision.docker_client import SidecarProtocolError, get_container_status
 
-        with patch("tools.hikvision.docker_client._docker_request") as mock_req:
-            mock_req.return_value = (404, "")
-            result = get_container_status()
-            assert result["running"] is False
-            assert result["status"] == "not_found"
-
-    def test_container_error(self):
-        from tools.hikvision.docker_client import get_container_status
-
-        with patch("tools.hikvision.docker_client._docker_request") as mock_req:
-            mock_req.return_value = None
-            result = get_container_status()
-            assert result["running"] is False
-            assert result["status"] == "not_found"
+        with (
+            patch("tools.hikvision.sidecar_client._call", return_value={"State": {}}),
+            pytest.raises(SidecarProtocolError),
+        ):
+            get_container_status()
 
     def test_count_vmd_events_with_events(self):
         from tools.hikvision.docker_client import count_vmd_events
@@ -153,29 +137,13 @@ class TestHikvisionDockerClient:
             assert result["call_count"] == 0
             assert result["has_calls"] is False
 
-    def test_restart_container_success(self):
-        from tools.hikvision.docker_client import restart_container
-
-        with patch("tools.hikvision.docker_client._docker_request") as mock_req:
-            mock_req.return_value = (204, "")
-            result = restart_container()
-            assert result["success"] is True
-
-    def test_restart_container_failure(self):
-        from tools.hikvision.docker_client import restart_container
-
-        with patch("tools.hikvision.docker_client._docker_request") as mock_req:
-            mock_req.return_value = (500, "error")
-            result = restart_container()
-            assert result["success"] is False
-
     def test_get_container_logs_success(self):
         from tools.hikvision.docker_client import get_container_logs
 
-        with patch("tools.hikvision.docker_client._docker_request") as mock_req:
-            mock_req.return_value = (200, "log line 1\nlog line 2\n")
+        event = {"event": "Doorbell ringing", "timestamp": "2026-12-04T10:00:00Z"}
+        with patch("tools.hikvision.sidecar_client._call", return_value={"events": [event]}):
             result = get_container_logs(since="1h", tail=50)
-            assert "log line 1" in result
+            assert "Doorbell ringing" in result
 
 
 class TestHikvisionISAPIClient:
@@ -407,22 +375,6 @@ class TestHikvisionTools:
             result = _hikvision_check_vmd(since="4h")
             assert '"isapi_healthy": true' in result
 
-    def test_restart_container_success(self):
-        from tools.iot_hikvision import _hikvision_restart_container
-
-        with patch("tools.iot_hikvision.restart_container") as mock:
-            mock.return_value = {"success": True, "message": "restarted"}
-            result = _hikvision_restart_container()
-            assert '"success": true' in result
-
-    def test_restart_container_error(self):
-        from tools.iot_hikvision import _hikvision_restart_container
-
-        with patch("tools.iot_hikvision.restart_container") as mock:
-            mock.return_value = {"success": False, "message": "docker error"}
-            result = _hikvision_restart_container()
-            assert '"DOCKER_ERROR"' in result
-
     def test_device_info_success(self):
         from tools.iot_hikvision import _hikvision_device_info
 
@@ -433,7 +385,7 @@ class TestHikvisionTools:
                 "firmwareVersion": "V2.2.65",
             }
             mock_factory.return_value = mock_client
-            result = _hikvision_device_info()
+            result = _hikvision_device_info("192.168.1.101")
             assert '"DS-KV6113-WPE1(C)"' in result
 
     def test_device_info_missing_creds(self):
@@ -441,7 +393,7 @@ class TestHikvisionTools:
 
         with patch("tools.iot_hikvision.create_isapi_client") as mock_factory:
             mock_factory.side_effect = ValueError("missing creds")
-            result = _hikvision_device_info()
+            result = _hikvision_device_info("192.168.1.101")
             assert '"MISSING_CREDENTIALS"' in result
 
     def test_get_event_config_success(self):
@@ -454,7 +406,7 @@ class TestHikvisionTools:
                 {"event_type": "videoloss", "notifications": [{"recurrence": "beginning"}]},
             ]
             mock_factory.return_value = mock_client
-            result = _hikvision_get_event_config()
+            result = _hikvision_get_event_config("192.168.1.101")
             assert '"success": true' in result
             assert '"count": 2' in result
             assert '"VMD"' in result
@@ -464,7 +416,7 @@ class TestHikvisionTools:
 
         with patch("tools.iot_hikvision.create_isapi_client") as mock_factory:
             mock_factory.side_effect = ValueError("missing creds")
-            result = _hikvision_get_event_config()
+            result = _hikvision_get_event_config("192.168.1.101")
             assert '"MISSING_CREDENTIALS"' in result
 
     def test_get_alarm_server_success(self):
@@ -478,7 +430,7 @@ class TestHikvisionTools:
                 "ip": "192.0.2.1",
             }
             mock_factory.return_value = mock_client
-            result = _hikvision_get_alarm_server()
+            result = _hikvision_get_alarm_server("192.168.1.101")
             assert '"success": true' in result
             assert '"alarm_server"' in result
             assert '"port": 8123' in result
@@ -488,7 +440,7 @@ class TestHikvisionTools:
 
         with patch("tools.iot_hikvision.create_isapi_client") as mock_factory:
             mock_factory.side_effect = Exception("network error")
-            result = _hikvision_get_alarm_server()
+            result = _hikvision_get_alarm_server("192.168.1.101")
             assert '"INTERNAL_ERROR"' in result
 
     def test_snapshot_to_file_success(self, tmp_path):
@@ -528,7 +480,7 @@ class TestHikvisionTools:
                 "grid_cols": 22,
             }
             mock_factory.return_value = mock_client
-            result = _hikvision_get_motion_config()
+            result = _hikvision_get_motion_config("192.168.1.101")
             assert '"enabled": true' in result
             assert '"sensitivity": 70' in result
 
@@ -537,7 +489,7 @@ class TestHikvisionTools:
 
         with patch("tools.iot_hikvision.create_isapi_client") as mock_factory:
             mock_factory.side_effect = ValueError("Missing required env vars")
-            result = _hikvision_get_motion_config()
+            result = _hikvision_get_motion_config("192.168.1.101")
             assert '"MISSING_CREDENTIALS"' in result
 
     def test_set_motion_detection_success(self):
@@ -655,9 +607,10 @@ class TestHikvisionToolRegistration:
             register_hikvision_tools(mock_mcp)
         return mock_mcp
 
-    def test_all_fourteen_tools_registered(self, mcp):
+    def test_thirteen_tools_registered_without_container_restart(self, mcp):
         hik_tools = [n for n in mcp._tools if n.startswith("hikvision_")]
-        assert len(hik_tools) == 14
+        assert len(hik_tools) == 13
+        assert "hikvision_restart_container" not in mcp._tools
 
     def test_eight_isapi_tools_when_docker_unavailable(self):
         from tools.iot_hikvision import register_hikvision_tools
@@ -718,12 +671,8 @@ class TestHikvisionToolRegistration:
             result = mcp.get_tool("hikvision_check_vmd")()
             assert json.loads(result)["success"] is True
 
-    def test_restart_container_write_guard(self, mcp):
-        with patch(
-            "tools.iot_hikvision.check_write_enabled", side_effect=Exception("write disabled")
-        ):
-            result = mcp.get_tool("hikvision_restart_container")()
-            assert json.loads(result)["success"] is False
+    def test_restart_container_tool_is_not_registered(self, mcp):
+        assert mcp.get_tool("hikvision_restart_container") is None
 
     def test_open_gate_write_guard(self, mcp):
         with patch(
@@ -737,7 +686,7 @@ class TestHikvisionToolRegistration:
             "tools.iot_hikvision._hikvision_device_info",
             return_value=_json({"model": "DS-KV6113-WPE1(C)"}),
         ):
-            result = mcp.get_tool("hikvision_device_info")()
+            result = mcp.get_tool("hikvision_device_info")("192.168.1.101")
             assert json.loads(result)["success"] is True
 
     def test_get_event_config_tool(self, mcp):
@@ -745,7 +694,7 @@ class TestHikvisionToolRegistration:
             "tools.iot_hikvision._hikvision_get_event_config",
             return_value=_json({"triggers": [], "count": 0}),
         ):
-            result = mcp.get_tool("hikvision_get_event_config")()
+            result = mcp.get_tool("hikvision_get_event_config")("192.168.1.101")
             assert json.loads(result)["success"] is True
 
     def test_get_alarm_server_tool(self, mcp):
@@ -753,7 +702,7 @@ class TestHikvisionToolRegistration:
             "tools.iot_hikvision._hikvision_get_alarm_server",
             return_value=_json({"alarm_server": {"port": 8123}}),
         ):
-            result = mcp.get_tool("hikvision_get_alarm_server")()
+            result = mcp.get_tool("hikvision_get_alarm_server")("192.168.1.101")
             assert json.loads(result)["success"] is True
 
     def test_get_motion_config_tool(self, mcp):
@@ -761,7 +710,7 @@ class TestHikvisionToolRegistration:
             "tools.iot_hikvision._hikvision_get_motion_config",
             return_value=_json({"enabled": True, "sensitivity": 70}),
         ):
-            result = mcp.get_tool("hikvision_get_motion_config")()
+            result = mcp.get_tool("hikvision_get_motion_config")("192.168.1.101")
             assert json.loads(result)["success"] is True
 
     def test_snapshot_to_file_tool(self, mcp):
@@ -783,60 +732,71 @@ class TestHikvisionToolRegistration:
 
 
 class TestHikvisionDockerClientDeep:
-    def test_decode_chunked_normal(self):
-        from tools.hikvision.docker_client import _decode_chunked
+    def test_get_container_status_invalid_response(self):
+        from tools.hikvision.docker_client import SidecarProtocolError, get_container_status
 
-        assert _decode_chunked("5\r\nhello\r\n0\r\n\r\n") == "hello"
+        with (
+            patch("tools.hikvision.sidecar_client._call", return_value={"State": {}}),
+            pytest.raises(SidecarProtocolError),
+        ):
+            get_container_status()
 
-    def test_decode_chunked_empty(self):
-        from tools.hikvision.docker_client import _decode_chunked
+    def test_get_container_logs_sidecar_failure(self):
+        from tools.hikvision.docker_client import SidecarError, get_container_logs
 
-        assert _decode_chunked("") == ""
+        with (
+            patch(
+                "tools.hikvision.sidecar_client._call",
+                side_effect=SidecarError("upstream failure"),
+            ),
+            pytest.raises(SidecarError),
+        ):
+            get_container_logs(since="1h")
 
-    def test_decode_chunked_no_chunks(self):
-        from tools.hikvision.docker_client import _decode_chunked
+    def test_get_container_logs_sidecar_unavailable(self):
+        from tools.hikvision.docker_client import SidecarUnavailable, get_container_logs
 
-        assert _decode_chunked("plain text") == "plain text"
+        with (
+            patch(
+                "tools.hikvision.sidecar_client._call",
+                side_effect=SidecarUnavailable("unavailable"),
+            ),
+            pytest.raises(SidecarUnavailable),
+        ):
+            get_container_logs(since="1h")
 
-    def test_get_container_status_invalid_json(self):
-        from tools.hikvision.docker_client import get_container_status
+    def test_restart_client_is_denied_without_sidecar_io(self):
+        from tools.hikvision.docker_client import SidecarAuthorizationError, restart_container
 
-        with patch("tools.hikvision.docker_client._docker_request") as mock_req:
-            mock_req.return_value = (200, "not json")
-            result = get_container_status()
-            assert result["running"] is False
+        with (
+            patch("tools.hikvision.sidecar_transport.UnixHTTPConnection") as connection,
+            pytest.raises(SidecarAuthorizationError),
+        ):
+            restart_container()
+        connection.assert_not_called()
 
-    def test_get_container_logs_error(self):
-        from tools.hikvision.docker_client import get_container_logs
-
-        with patch("tools.hikvision.docker_client._docker_request") as mock_req:
-            mock_req.return_value = (500, "server error")
-            result = get_container_logs(since="1h")
-            assert "HTTP 500" in result
-
-    def test_get_container_logs_unreachable(self):
-        from tools.hikvision.docker_client import get_container_logs
-
-        with patch("tools.hikvision.docker_client._docker_request") as mock_req:
-            mock_req.return_value = None
-            result = get_container_logs(since="1h")
-            assert "unreachable" in result.lower()
-
-    def test_restart_container_unreachable(self):
-        from tools.hikvision.docker_client import restart_container
-
-        with patch("tools.hikvision.docker_client._docker_request") as mock_req:
-            mock_req.return_value = None
-            result = restart_container()
-            assert result["success"] is False
-
-    def test_count_vmd_events_direct(self):
+    def test_event_counts_read_bounded_logs(self):
         from tools.hikvision.docker_client import count_vmd_events
 
         with patch("tools.hikvision.docker_client.get_container_logs") as mock_logs:
             mock_logs.return_value = "2026-06-01 Motion detected from Gate\n"
             result = count_vmd_events(since="4h")
             assert result["vmd_count"] == 1
+
+    def test_non_event_status_is_not_rewritten_as_missing_container(self):
+        from tools.hikvision.docker_client import get_container_status
+
+        response = {"running": True, "status": "running", "started_at": "", "health": "healthy"}
+        with patch("tools.hikvision.sidecar_client._call", return_value=response):
+            assert get_container_status() == response
+
+    def test_log_tool_reports_the_enforced_tail_limit(self):
+        from tools.iot_hikvision import _hikvision_container_logs
+
+        with patch("tools.iot_hikvision.get_container_logs", return_value="Doorbell ringing"):
+            result = json.loads(_hikvision_container_logs(tail=1000))
+
+        assert result["data"]["tail"] == 200
 
 
 FAKE_ALARM_SERVER_XML = (
@@ -932,7 +892,7 @@ class TestHikvisionISAPIClientDeep:
         ):
             try:
                 create_isapi_client()
-                assert False, "Should raise ValueError"
+                raise AssertionError("Should raise ValueError")
             except ValueError as exc:
                 assert "HIKVISION_DOORBELL_USER" in str(exc)
 
@@ -974,7 +934,7 @@ class TestHikvisionErrorPaths:
             mock_client = MagicMock()
             mock_client.get_device_info.return_value = None
             mock_create.return_value = mock_client
-            result = _hikvision_device_info()
+            result = _hikvision_device_info("192.168.1.101")
         data = json.loads(result)
         assert data["success"] is False
         assert data["error"]["code"] == "ISAPI_ERROR"
@@ -984,7 +944,7 @@ class TestHikvisionErrorPaths:
 
         with patch("tools.iot_hikvision.create_isapi_client") as mock_create:
             mock_create.side_effect = Exception("network timeout")
-            result = _hikvision_device_info()
+            result = _hikvision_device_info("192.168.1.101")
         data = json.loads(result)
         assert data["success"] is False
         assert data["error"]["code"] == "INTERNAL_ERROR"
@@ -998,7 +958,7 @@ class TestHikvisionErrorPaths:
             mock_client = MagicMock()
             mock_client.get_snapshot.return_value = None
             mock_create.return_value = mock_client
-            result = _hikvision_take_snapshot()
+            result = _hikvision_take_snapshot("192.168.1.101")
         data = json.loads(result)
         assert data["success"] is False
         assert data["error"]["code"] == "ISAPI_ERROR"
@@ -1008,7 +968,7 @@ class TestHikvisionErrorPaths:
 
         with patch("tools.iot_hikvision.create_isapi_client") as mock_create:
             mock_create.side_effect = Exception("socket timeout")
-            result = _hikvision_take_snapshot()
+            result = _hikvision_take_snapshot("192.168.1.101")
         data = json.loads(result)
         assert data["success"] is False
         assert data["error"]["code"] == "INTERNAL_ERROR"
@@ -1056,7 +1016,7 @@ class TestHikvisionErrorPaths:
             mock_client = MagicMock()
             mock_client.get_motion_config.return_value = None
             mock_create.return_value = mock_client
-            result = _hikvision_get_motion_config()
+            result = _hikvision_get_motion_config("192.168.1.101")
         data = json.loads(result)
         assert data["success"] is False
         assert data["error"]["code"] == "ISAPI_ERROR"
@@ -1066,7 +1026,7 @@ class TestHikvisionErrorPaths:
 
         with patch("tools.iot_hikvision.create_isapi_client") as mock_create:
             mock_create.side_effect = Exception("ISAPI down")
-            result = _hikvision_get_motion_config()
+            result = _hikvision_get_motion_config("192.168.1.101")
         data = json.loads(result)
         assert data["success"] is False
         assert data["error"]["code"] == "INTERNAL_ERROR"
@@ -1120,7 +1080,7 @@ class TestHikvisionErrorPaths:
             mock_client = MagicMock()
             mock_client.get_event_triggers.return_value = None
             mock_create.return_value = mock_client
-            result = _hikvision_get_event_config()
+            result = _hikvision_get_event_config("192.168.1.101")
         data = json.loads(result)
         assert data["success"] is False
         assert data["error"]["code"] == "ISAPI_ERROR"
@@ -1130,7 +1090,7 @@ class TestHikvisionErrorPaths:
 
         with patch("tools.iot_hikvision.create_isapi_client") as mock_create:
             mock_create.side_effect = Exception("timeout")
-            result = _hikvision_get_event_config()
+            result = _hikvision_get_event_config("192.168.1.101")
         data = json.loads(result)
         assert data["success"] is False
         assert data["error"]["code"] == "INTERNAL_ERROR"
@@ -1144,7 +1104,7 @@ class TestHikvisionErrorPaths:
             mock_client = MagicMock()
             mock_client.get_alarm_server.return_value = None
             mock_create.return_value = mock_client
-            result = _hikvision_get_alarm_server()
+            result = _hikvision_get_alarm_server("192.168.1.101")
         data = json.loads(result)
         assert data["success"] is False
         assert data["error"]["code"] == "ISAPI_ERROR"
@@ -1154,7 +1114,7 @@ class TestHikvisionErrorPaths:
 
         with patch("tools.iot_hikvision.create_isapi_client") as mock_create:
             mock_create.side_effect = ValueError("Missing credentials")
-            result = _hikvision_get_alarm_server()
+            result = _hikvision_get_alarm_server("192.168.1.101")
         data = json.loads(result)
         assert data["success"] is False
         assert data["error"]["code"] == "MISSING_CREDENTIALS"
@@ -1319,7 +1279,7 @@ class TestHikvisionErrorPaths:
             mock_client = MagicMock()
             mock_client.get_snapshot.return_value = b"fake_jpeg_bytes"
             mock_create.return_value = mock_client
-            result = _hikvision_take_snapshot()
+            result = _hikvision_take_snapshot("192.168.1.101")
         data = json.loads(result)
         assert data["success"] is True
         assert data["data"]["format"] == "jpeg"
@@ -1330,7 +1290,7 @@ class TestHikvisionErrorPaths:
 
         with patch("tools.iot_hikvision.create_isapi_client") as mock_create:
             mock_create.side_effect = ValueError("Missing creds")
-            result = _hikvision_take_snapshot()
+            result = _hikvision_take_snapshot("192.168.1.101")
         data = json.loads(result)
         assert data["success"] is False
         assert data["error"]["code"] == "MISSING_CREDENTIALS"
@@ -1347,3 +1307,146 @@ class TestHikvisionErrorPaths:
         assert data["success"] is True
         assert data["data"]["opened"] is True
         assert data["data"]["door_id"] == 1
+
+
+class TestCameraTargetBinding:
+    """Camera reads honor the policy-bound stable target (finding FvUa)."""
+
+    def _bound_context(self, camera_target_id, target_id="dev_cam", address="192.168.1.101"):
+        import time as _time
+        from dataclasses import replace as dc_replace
+
+        from local_home_devices_mcp.config import Settings
+        from local_home_devices_mcp.policy import (
+            InvocationContext,
+            Principal,
+            _current_context,
+        )
+        from local_home_devices_mcp.targeting import BoundTarget
+
+        settings = dc_replace(Settings.for_mock(), camera_target_id=camera_target_id)
+        principal = Principal("cam", frozenset({"camera:snapshot:sensitive"}), "test")
+        target = BoundTarget(
+            target_id=target_id,
+            address=address,
+            display_name="Camera_Test",
+            fingerprint="b" * 20,
+        )
+        context = InvocationContext(
+            principal=principal,
+            request_id="req_cam",
+            deadline=_time.monotonic() + 30,
+            settings=settings,
+            operation_kind="read",
+            target=target,
+        )
+        return _current_context, context
+
+    def test_bound_snapshot_uses_authorized_endpoint(self):
+        """The ISAPI client factory receives the bound address, not env default."""
+        from tools.iot_hikvision import _hikvision_take_snapshot
+
+        var, context = self._bound_context(camera_target_id="dev_cam")
+        token = var.set(context)
+        try:
+            with patch("tools.iot_hikvision.create_isapi_client") as mock_create:
+                mock_client = MagicMock()
+                mock_client.get_snapshot.return_value = b"jpeg"
+                mock_create.return_value = mock_client
+                result = _hikvision_take_snapshot(context.target.address)
+            mock_create.assert_called_once_with(host="192.168.1.101")
+            data = json.loads(result)
+            assert data["success"] is True
+        finally:
+            var.reset(token)
+
+    def test_unconfigured_camera_binding_refused(self):
+        """CAMERA_TARGET_UNBOUND: no HIKVISION_CAMERA_TARGET_ID, no camera I/O."""
+        from tools.iot_hikvision import _hikvision_take_snapshot
+
+        var, context = self._bound_context(camera_target_id=None)
+        token = var.set(context)
+        try:
+            with patch("tools.iot_hikvision.create_isapi_client") as mock_create:
+                result = _hikvision_take_snapshot(context.target.address)
+            mock_create.assert_not_called()
+            data = json.loads(result)
+            assert data["success"] is False
+            assert data["error"]["code"] == "CAMERA_TARGET_UNBOUND"
+        finally:
+            var.reset(token)
+
+    def test_mismatched_camera_binding_refused(self):
+        """CAMERA_TARGET_MISMATCH: bound target is not the configured camera."""
+        from tools.iot_hikvision import _hikvision_device_info
+
+        var, context = self._bound_context(camera_target_id="dev_other_camera")
+        token = var.set(context)
+        try:
+            with patch("tools.iot_hikvision.create_isapi_client") as mock_create:
+                result = _hikvision_device_info(context.target.address)
+            mock_create.assert_not_called()
+            data = json.loads(result)
+            assert data["success"] is False
+            assert data["error"]["code"] == "CAMERA_TARGET_MISMATCH"
+        finally:
+            var.reset(token)
+
+    def test_gate_denies_unauthorized_principal_before_camera_io(self):
+        """Gate-level control: restricted principal never reaches the camera."""
+        import asyncio
+        import hashlib
+
+        from local_home_devices_mcp.config import Settings
+        from local_home_devices_mcp.policy import OperationGate, Principal
+        from local_home_devices_mcp.targeting import (
+            BoundTarget,
+            TargetNotAuthorized,
+        )
+        from tools.constants import TOOL_MANIFESTS
+
+        class _StubResolver:
+            async def resolve(self, selector, *, allowed_target_ids=None):
+                target = BoundTarget(
+                    target_id="dev_cam",
+                    address="192.168.1.101",
+                    display_name="Camera_Test",
+                    fingerprint=hashlib.sha256(b"dev_cam").hexdigest()[:20],
+                )
+                if allowed_target_ids is not None and target.target_id not in allowed_target_ids:
+                    raise TargetNotAuthorized(
+                        f"target {target.target_id} is outside the authorized namespace"
+                    )
+                return target
+
+            async def revalidate(self, target):
+                return None
+
+            async def readiness(self):
+                return {}
+
+        gate = OperationGate(Settings.for_mock(), TOOL_MANIFESTS, target_resolver=_StubResolver())
+        restricted = Principal(
+            "limited",
+            frozenset({"camera:snapshot:sensitive"}),
+            "test",
+            target_ids=frozenset({"dev_light"}),
+        )
+        camera_io = False
+
+        def fake_handler(**_kwargs):
+            nonlocal camera_io
+            camera_io = True
+            return {"success": True}
+
+        with pytest.raises(Exception) as excinfo:
+            asyncio.run(
+                gate.invoke_async(
+                    "hikvision_take_snapshot",
+                    fake_handler,
+                    {"target_id": "dev_cam"},
+                    restricted,
+                )
+            )
+        assert camera_io is False
+        assert "not authorized" in str(excinfo.value).lower()

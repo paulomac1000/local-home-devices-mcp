@@ -150,7 +150,15 @@ class TestOpenHASPConfig:
             result = _openhasp_get_config(FAKE_IP)
             parsed = json.loads(result)
             assert parsed["success"] is True
-            assert parsed["data"]["config"]["hasp"]["theme"] == "dark"
+            projection = parsed["data"]["config_projection"]
+            assert projection["mode"] == "allowlist"
+            # Allowlisted non-secret fields survive the projection.
+            assert projection["fields"]["gui"]["bckl"] == 45
+            assert projection["fields"]["mqtt"]["name"] == "plate"
+            # Raw configuration content is never returned (issue #26).
+            assert "config" not in parsed["data"]
+            # Unknown sections are omitted by name only.
+            assert "wifi" in projection["omitted_keys"]
 
 
 class TestOpenHASPPages:
@@ -177,10 +185,24 @@ class TestOpenHASPFileOps:
             mock_http = MagicMock()
             mock_http.get_text.return_value = '{"key":"value"}'
             mock_client.return_value = mock_http
-            result = _openhasp_download_file(FAKE_IP, "config.json")
+            result = _openhasp_download_file(FAKE_IP, "boot.cmd")
             parsed = json.loads(result)
             assert parsed["success"] is True
-            assert parsed["data"]["filename"] == "config.json"
+            assert parsed["data"]["filename"] == "boot.cmd"
+
+    def test_download_config_json_refused(self):
+        """config.json is never downloadable as raw content (issue #26)."""
+        from tools.iot_openhasp import _openhasp_download_file
+
+        with patch("tools.iot_openhasp._get_http_client") as mock_client:
+            mock_http = MagicMock()
+            mock_client.return_value = mock_http
+            result = _openhasp_download_file(FAKE_IP, "config.json")
+            parsed = json.loads(result)
+            assert parsed["success"] is False
+            assert parsed["error"]["code"] == "SECRET_EGRESS_BLOCKED"
+            # No HTTP request may be issued for the refused file.
+            mock_http.get_text.assert_not_called()
 
     def test_download_unknown_file(self):
         from tools.iot_openhasp import _openhasp_download_file
@@ -316,13 +338,13 @@ class TestOpenHASPDiagnostics:
         from tools.openhasp.diagnostics import validate_config
 
         config = {"hasp": {}, "gui": {"bckl": 255, "idle1": 30}, "mqtt": {}}
-        is_valid, warnings = validate_config(config, 10)
+        is_valid, _warnings = validate_config(config, 10)
         assert is_valid is True
 
     def test_health_score_healthy(self):
         from tools.openhasp.diagnostics import health_score
 
-        score, level, issues = health_score(
+        score, level, _issues = health_score(
             {"tftDriver": "ST7796", "heapFree": 80000},
             objects_count=10,
             mqtt_responding=True,
@@ -334,7 +356,7 @@ class TestOpenHASPDiagnostics:
     def test_health_score_critical_tft_other(self):
         from tools.openhasp.diagnostics import health_score
 
-        score, level, issues = health_score(
+        score, level, _issues = health_score(
             {"tftDriver": "Other"},
             objects_count=1,
             mqtt_responding=False,

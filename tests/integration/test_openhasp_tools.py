@@ -1,7 +1,7 @@
 """Integration tests - OpenHASP live panel at 192.168.1.100 + mocked Telnet."""
 
 import json
-import socket
+import os
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -10,22 +10,11 @@ PANEL_IP = "192.168.1.100"
 TUYA_PANEL_IP = "192.168.1.101"  # Tuya_Test
 
 
-def _panel_reachable():
-    try:
-        s = socket.create_connection((PANEL_IP, 80), timeout=1)
-        s.close()
-        return True
-    except OSError:
-        return False
-
-
-pytestmark = [
-    pytest.mark.integration,
-    pytest.mark.skipif(
-        not _panel_reachable(),
-        reason=f"OpenHASP panel not reachable at {PANEL_IP}",
-    ),
-]
+pytestmark = pytest.mark.integration
+_real_system_gate = pytest.mark.skipif(
+    os.getenv("RUN_REAL_SYSTEM_TESTS") != "1",
+    reason="OpenHASP physical-device tests require RUN_REAL_SYSTEM_TESTS=1",
+)
 
 
 def _get_result(mcp_client, tool_name, **kwargs):
@@ -38,6 +27,8 @@ def _get_result(mcp_client, tool_name, **kwargs):
 # =============================================================================
 
 
+@pytest.mark.real_system
+@_real_system_gate
 class TestOpenHASPLiveRead:
     def test_detect_live(self, mcp_client):
         data = _get_result(mcp_client, "openhasp_detect", ip_address=PANEL_IP)
@@ -366,7 +357,10 @@ class TestOpenHASPWriteTools:
             assert data["data"]["tft_driver"] == "ST7796"
 
     def test_iot_get_device_power_openhasp(self, mcp_client):
-        with patch("tools.openhasp.telnet.OpenHASPTelnet") as mock_tn_cls:
+        with (
+            patch("tools.iot_discovery._detect_device_type", return_value="openhasp"),
+            patch("tools.openhasp.telnet.OpenHASPTelnet") as mock_tn_cls,
+        ):
             mock_telnet = MagicMock()
             mock_telnet.connect.return_value = True
             mock_telnet.backlight_query.return_value = {"state": "on", "brightness": 255}
@@ -378,7 +372,10 @@ class TestOpenHASPWriteTools:
             assert data["data"]["state"] == "ON"
 
     def test_iot_set_power_openhasp(self, mcp_client):
-        with patch("tools.openhasp.telnet.OpenHASPTelnet") as mock_tn_cls:
+        with (
+            patch("tools.iot_discovery._detect_device_type", return_value="openhasp"),
+            patch("tools.openhasp.telnet.OpenHASPTelnet") as mock_tn_cls,
+        ):
             mock_telnet = MagicMock()
             mock_telnet.connect.return_value = True
             mock_tn_cls.return_value = mock_telnet
@@ -389,7 +386,10 @@ class TestOpenHASPWriteTools:
             mock_telnet.idle_off.assert_called_once()
 
     def test_iot_set_brightness_openhasp(self, mcp_client):
-        with patch("tools.openhasp.telnet.OpenHASPTelnet") as mock_tn_cls:
+        with (
+            patch("tools.iot_discovery._detect_device_type", return_value="openhasp"),
+            patch("tools.openhasp.telnet.OpenHASPTelnet") as mock_tn_cls,
+        ):
             mock_telnet = MagicMock()
             mock_telnet.connect.return_value = True
             mock_tn_cls.return_value = mock_telnet
@@ -401,7 +401,10 @@ class TestOpenHASPWriteTools:
             assert data["data"]["raw_brightness"] == 127
 
     def test_iot_get_wifi_config_openhasp(self, mcp_client):
-        with patch("tools.openhasp.http_client.OpenHASPHTTPClient") as mock_http_cls:
+        with (
+            patch("tools.iot_discovery._detect_device_type", return_value="openhasp"),
+            patch("tools.openhasp.http_client.OpenHASPHTTPClient") as mock_http_cls,
+        ):
             mock_client = MagicMock()
             mock_client.get_json.return_value = {"wifi": {"ssid": "TestWiFi"}, "hasp": {}}
             mock_http_cls.return_value = mock_client
@@ -412,7 +415,10 @@ class TestOpenHASPWriteTools:
             assert data["data"]["wifi"]["ssid"] == "TestWiFi"
 
     def test_iot_restart_device_openhasp(self, mcp_client):
-        with patch("tools.openhasp.telnet.OpenHASPTelnet") as mock_tn_cls:
+        with (
+            patch("tools.iot_discovery._detect_device_type", return_value="openhasp"),
+            patch("tools.openhasp.telnet.OpenHASPTelnet") as mock_tn_cls,
+        ):
             mock_telnet = MagicMock()
             mock_telnet.connect.return_value = True
             mock_tn_cls.return_value = mock_telnet

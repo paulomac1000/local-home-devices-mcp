@@ -6,10 +6,12 @@ Tests the dynamic discovery system with nmap scanning and persistent cache.
 
 import json
 import time
+from typing import ClassVar
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from tools.http_session import DeviceConnectionError
 from tools.iot_discovery import (
     _detect_device_type,
     _find_device_by_identifier,
@@ -30,50 +32,59 @@ from tools.iot_discovery import (
 pytestmark = pytest.mark.unit
 
 
+def _http_session(mock_session_class, *, get_text=(), get_json=()):
+    session = MagicMock()
+    mock_session_class.return_value = session
+    session.get_text.side_effect = list(get_text)
+    session.get_json.side_effect = list(get_json)
+    return session
+
+
 class TestDetectDeviceType:
     """Tests for device type detection."""
 
     def test_detect_tasmota(self):
-        with patch("tools.iot_discovery.requests.get") as mock_get:
-            mock_resp = MagicMock()
-            mock_resp.status_code = 200
-            mock_resp.text = '{"Status":{"Module":0}}'
-            mock_get.return_value = mock_resp
+        with patch("tools.iot_discovery._DeviceHttpSession") as mock_session_class:
+            _http_session(
+                mock_session_class,
+                get_text=[(404, ""), (404, ""), (200, '{"Status":{"Module":0}}')],
+            )
             result = _detect_device_type("192.168.1.100")
             assert result == "tasmota"
 
     def test_detect_openbk(self):
-        with patch("tools.iot_discovery.requests.get") as mock_get:
-            mock_resp = MagicMock()
-            mock_resp.status_code = 200
-            mock_resp.text = "<html><body>openbeken</body></html>"
-            mock_get.return_value = mock_resp
+        with patch("tools.iot_discovery._DeviceHttpSession") as mock_session_class:
+            _http_session(mock_session_class, get_text=[(404, ""), (200, "<html>openbeken</html>")])
             result = _detect_device_type("192.168.1.101")
             assert result == "openbk"
 
     def test_detect_openbk_openshw(self):
-        with patch("tools.iot_discovery.requests.get") as mock_get:
-            mock_resp = MagicMock()
-            mock_resp.status_code = 200
-            mock_resp.text = '<a href="https://github.com/openshwprojects/">Link</a>'
-            mock_get.return_value = mock_resp
+        with patch("tools.iot_discovery._DeviceHttpSession") as mock_session_class:
+            _http_session(
+                mock_session_class,
+                get_text=[(404, ""), (200, "<a>openshwprojects</a>")],
+            )
             result = _detect_device_type("192.168.1.102")
             assert result == "openbk"
 
     def test_detect_unknown(self):
-        with patch("tools.iot_discovery.requests.get") as mock_get:
-            mock_resp = MagicMock()
-            mock_resp.status_code = 200
-            mock_resp.text = "<html><body>Regular router</body></html>"
-            mock_get.return_value = mock_resp
+        with (
+            patch("tools.iot_discovery._DeviceHttpSession") as mock_session_class,
+            patch("tools.iot_discovery.DirectHttpSocket.connect_probe", side_effect=OSError),
+        ):
+            _http_session(mock_session_class, get_text=[(404, "")] * 4)
             result = _detect_device_type("192.168.1.1")
             assert result is None
 
     def test_detect_timeout(self):
-        with patch(
-            "tools.iot_discovery.requests.get",
-            side_effect=Exception("Timeout"),
+        with (
+            patch("tools.iot_discovery._DeviceHttpSession") as mock_session_class,
+            patch("tools.iot_discovery.DirectHttpSocket.connect_probe", side_effect=OSError),
         ):
+            _http_session(
+                mock_session_class,
+                get_text=[DeviceConnectionError("Timeout")] * 4,
+            )
             result = _detect_device_type("192.168.1.200")
             assert result is None
 
@@ -82,13 +93,11 @@ class TestProbeDeviceInfo:
     """Tests for device info probing."""
 
     def test_probe_tasmota(self):
-        with patch("tools.iot_discovery.requests.get") as mock_get:
-
-            def mock_response(url, **kwargs):
-                resp = MagicMock()
-                resp.status_code = 200
-                if "Status%200" in url:
-                    resp.json.return_value = {
+        with patch("tools.iot_discovery._DeviceHttpSession") as mock_session_class:
+            _http_session(
+                mock_session_class,
+                get_json=[
+                    {
                         "Status": {
                             "FriendlyName": ["TestDevice"],
                             "Version": "12.5.0",
@@ -97,9 +106,8 @@ class TestProbeDeviceInfo:
                             "Module": 0,
                             "PowerOnState": 3,
                         }
-                    }
-                elif "Status%205" in url:
-                    resp.json.return_value = {
+                    },
+                    {
                         "StatusSTS": {
                             "Wifi": {
                                 "RSSI": -65,
@@ -107,10 +115,9 @@ class TestProbeDeviceInfo:
                                 "SSId": "MyNetwork",
                             }
                         }
-                    }
-                return resp
-
-            mock_get.side_effect = mock_response
+                    },
+                ],
+            )
             info = _probe_device_info("192.168.1.100", "tasmota")
             assert info["type"] == "tasmota"
             assert info["name"] == "TestDevice"
@@ -120,31 +127,24 @@ class TestProbeDeviceInfo:
             assert info["ip"] == "192.168.1.100"
 
     def test_probe_tasmota_no_wifi_data(self):
-        with patch("tools.iot_discovery.requests.get") as mock_get:
-
-            def mock_response(url, **kwargs):
-                resp = MagicMock()
-                if "Status%200" in url:
-                    resp.status_code = 200
-                    resp.json.return_value = {
+        with patch("tools.iot_discovery._DeviceHttpSession") as mock_session_class:
+            _http_session(
+                mock_session_class,
+                get_json=[
+                    {
                         "Status": {
                             "FriendlyName": ["TestDevice"],
                             "Version": "12.5.0",
                         }
-                    }
-                else:
-                    resp.status_code = 404
-                return resp
-
-            mock_get.side_effect = mock_response
+                    },
+                    DeviceConnectionError("not available"),
+                ],
+            )
             info = _probe_device_info("192.168.1.100", "tasmota")
             assert info["ip"] == "192.168.1.100"
 
     def test_probe_openbk(self):
-        with patch("tools.iot_discovery.requests.get") as mock_get:
-            resp = MagicMock()
-            resp.status_code = 200
-            resp.text = """
+        body = """
             <html><head><title>My Light</title></head>
             <body>
             <h5>Wifi RSSI: Good (-55dBm)</h5>
@@ -152,7 +152,11 @@ class TestProbeDeviceInfo:
             version 1.17.273
             </body></html>
             """
-            mock_get.return_value = resp
+        with patch("tools.iot_discovery._DeviceHttpSession") as mock_session_class:
+            _http_session(
+                mock_session_class,
+                get_text=[(200, body)],
+            )
             info = _probe_device_info("192.168.1.101", "openbk")
             assert info["type"] == "openbk"
             assert info["name"] == "My Light"
@@ -161,10 +165,11 @@ class TestProbeDeviceInfo:
             assert info["ip"] == "192.168.1.101"
 
     def test_probe_unreachable(self):
-        with patch(
-            "tools.iot_discovery.requests.get",
-            side_effect=Exception("Connection refused"),
-        ):
+        with patch("tools.iot_discovery._DeviceHttpSession") as mock_session_class:
+            _http_session(
+                mock_session_class,
+                get_json=[DeviceConnectionError("Connection refused")],
+            )
             info = _probe_device_info("192.168.1.200", "tasmota")
             assert info["reachable"] is False
             assert info["type"] == "tasmota"
@@ -192,22 +197,26 @@ class TestScanNetwork:
             assert result == []
 
     def test_scan_nmap_not_installed(self):
-        with patch(
-            "tools.iot_discovery.subprocess.run",
-            side_effect=FileNotFoundError("nmap"),
+        with (
+            patch(
+                "tools.iot_discovery.subprocess.run",
+                side_effect=FileNotFoundError("nmap"),
+            ),
+            pytest.raises(RuntimeError, match="nmap is not installed"),
         ):
-            with pytest.raises(RuntimeError, match="nmap is not installed"):
-                _scan_network("192.168.1.0/24")
+            _scan_network("192.168.1.0/24")
 
     def test_scan_timeout(self):
         import subprocess
 
-        with patch(
-            "tools.iot_discovery.subprocess.run",
-            side_effect=subprocess.TimeoutExpired("nmap", 120),
+        with (
+            patch(
+                "tools.iot_discovery.subprocess.run",
+                side_effect=subprocess.TimeoutExpired("nmap", 120),
+            ),
+            pytest.raises(RuntimeError, match="timed out"),
         ):
-            with pytest.raises(RuntimeError, match="timed out"):
-                _scan_network("192.168.1.0/24")
+            _scan_network("192.168.1.0/24")
 
 
 class TestCacheOperations:
@@ -330,33 +339,35 @@ class TestDiscoveryToolImpls:
     """Tests for MCP discovery tool internal implementations."""
 
     def test_iot_discover_devices_success(self):
-        with patch(
-            "tools.iot_discovery._scan_network",
-            return_value=["192.168.1.100", "192.168.1.101"],
+        with (
+            patch(
+                "tools.iot_discovery._scan_network",
+                return_value=["192.168.1.100", "192.168.1.101"],
+            ),
+            patch("tools.iot_discovery._detect_device_type") as mock_detect,
+            patch("tools.iot_discovery._probe_device_info") as mock_probe,
+            patch("tools.iot_discovery._save_cache") as mock_save,
         ):
-            with patch("tools.iot_discovery._detect_device_type") as mock_detect:
-                with patch("tools.iot_discovery._probe_device_info") as mock_probe:
-                    with patch("tools.iot_discovery._save_cache") as mock_save:
-                        mock_detect.side_effect = ["tasmota", "openbk"]
-                        mock_probe.side_effect = [
-                            {
-                                "ip": "192.168.1.100",
-                                "type": "tasmota",
-                                "name": "Dev1",
-                                "reachable": True,
-                            },
-                            {
-                                "ip": "192.168.1.101",
-                                "type": "openbk",
-                                "name": "Dev2",
-                                "reachable": True,
-                            },
-                        ]
-                        result = _iot_discover_devices("192.168.1.0/24")
-                        data = json.loads(result)
-                        assert data["success"] is True
-                        assert data["data"]["total_found"] == 2
-                        assert mock_save.called
+            mock_detect.side_effect = ["tasmota", "openbk"]
+            mock_probe.side_effect = [
+                {
+                    "ip": "192.168.1.100",
+                    "type": "tasmota",
+                    "name": "Dev1",
+                    "reachable": True,
+                },
+                {
+                    "ip": "192.168.1.101",
+                    "type": "openbk",
+                    "name": "Dev2",
+                    "reachable": True,
+                },
+            ]
+            result = _iot_discover_devices("192.168.1.0/24")
+            data = json.loads(result)
+            assert data["success"] is True
+            assert data["data"]["total_found"] == 2
+            assert mock_save.called
 
     def test_iot_discover_no_alive_hosts(self):
         with patch("tools.iot_discovery._scan_network", return_value=[]):
@@ -391,23 +402,92 @@ class TestDiscoveryToolImpls:
         assert data["data"]["device_count"] == 1
         assert data["data"]["cached"] is True
         assert "cache_fresh" in data["data"]
+        assert data["data"]["devices"][0]["current_reachability"] == "UNKNOWN"
+        assert "reachable" not in data["data"]["devices"][0]
+
+    def test_stale_discovery_reports_historical_not_live_reachability(self, tmp_path, monkeypatch):
+        """Months-old reachable/RSSI values must never impersonate live probes."""
+        old_time = "2026-07-27T21:43:45Z"
+        fake_cache = tmp_path / "discovered_devices.json"
+        monkeypatch.setattr("tools.iot_discovery.CACHE_FILE", str(fake_cache))
+        fake_cache.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "last_scan": old_time,
+                    "devices": [
+                        {
+                            "ip": "192.168.1.100",
+                            "name": "offline-openbk",
+                            "type": "openbk",
+                            "reachable": True,
+                            "rssi": -84,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with patch("tools.iot_discovery._DeviceHttpSession") as network:
+            result = json.loads(_iot_list_devices())["data"]
+        network.assert_not_called()
+        row = result["devices"][0]
+        assert result["cache_fresh"] is False
+        assert result["last_scan"] == old_time
+        assert row["last_discovery_scan_at"] == old_time
+        assert row["cache_freshness"] == "STALE"
+        assert row["cache_age_seconds"] >= 3600
+        assert row["last_known_reachable"] is True
+        assert row["last_known_rssi"] == -84
+        assert row["current_reachability"] == "UNKNOWN"
+        assert row["current_probe_at"] is None
+        assert row["observation_source"] == "discovery_cache"
+        assert "reachable" not in row
+        assert "rssi" not in row
+
+    def test_future_cache_timestamp_never_reports_fresh_or_reachable(self, tmp_path, monkeypatch):
+        fake_cache = tmp_path / "discovered_devices.json"
+        monkeypatch.setattr("tools.iot_discovery.CACHE_FILE", str(fake_cache))
+        future_time = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 7200))
+        fake_cache.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "last_scan": future_time,
+                    "devices": [{"ip": "192.0.2.10", "name": "future-test", "reachable": True}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with patch("tools.iot_discovery._DeviceHttpSession") as network:
+            result = json.loads(_iot_list_devices())["data"]
+        network.assert_not_called()
+        assert _is_cache_fresh() is False
+        assert result["cache_fresh"] is False
+        row = result["devices"][0]
+        assert row["cache_freshness"] == "UNKNOWN"
+        assert row["cache_age_seconds"] is None
+        assert row["current_reachability"] == "UNKNOWN"
+        assert row["last_known_reachable"] is True
 
     def test_iot_check_device_found(self):
-        with patch(
-            "tools.iot_discovery._detect_device_type",
-            return_value="tasmota",
+        with (
+            patch(
+                "tools.iot_discovery._detect_device_type",
+                return_value="tasmota",
+            ),
+            patch("tools.iot_discovery._probe_device_info") as mock_probe,
         ):
-            with patch("tools.iot_discovery._probe_device_info") as mock_probe:
-                mock_probe.return_value = {
-                    "ip": "192.168.1.100",
-                    "type": "tasmota",
-                    "name": "Test",
-                    "reachable": True,
-                }
-                result = _iot_check_device("192.168.1.100")
-                data = json.loads(result)
-                assert data["success"] is True
-                assert data["data"]["is_iot_device"] is True
+            mock_probe.return_value = {
+                "ip": "192.168.1.100",
+                "type": "tasmota",
+                "name": "Test",
+                "reachable": True,
+            }
+            result = _iot_check_device("192.168.1.100")
+            data = json.loads(result)
+            assert data["success"] is True
+            assert data["data"]["is_iot_device"] is True
 
     def test_iot_check_device_not_found(self):
         with patch("tools.iot_discovery._detect_device_type", return_value=None):
@@ -432,6 +512,20 @@ class TestDiscoveryToolImpls:
         data = json.loads(result)
         assert data["success"] is True
         assert data["data"]["device"]["ip"] == "192.168.1.100"
+        assert data["data"]["device"]["current_reachability"] == "UNKNOWN"
+        assert "reachable" not in data["data"]["device"]
+
+    def test_find_by_name_preserves_historical_provenance(self, tmp_path, monkeypatch):
+        fake_cache = tmp_path / "discovered_devices.json"
+        monkeypatch.setattr("tools.iot_discovery.CACHE_FILE", str(fake_cache))
+        _save_cache([{"ip": "192.168.1.100", "name": "Light_Bathroom", "reachable": True}])
+        with patch("tools.iot_discovery._DeviceHttpSession") as network:
+            found = json.loads(_iot_find_device_by_name("Bathroom"))["data"]
+        network.assert_not_called()
+        assert found["device"]["last_known_reachable"] is True
+        assert found["device"]["current_reachability"] == "UNKNOWN"
+        assert found["device"]["current_probe_at"] is None
+        assert "reachable" not in found["device"]
 
     def test_iot_find_device_by_name_not_found(self, tmp_path, monkeypatch):
         fake_cache = tmp_path / "discovered_devices.json"
@@ -467,30 +561,29 @@ class TestProbeDeviceInfoErrors:
     """Error path tests for device info probing."""
 
     def test_probe_tasmota_wifi_exception(self):
-        with patch("tools.iot_discovery.requests.get") as mock_get:
-
-            def mock_response(url, **kwargs):
-                resp = MagicMock()
-                if "Status%200" in url:
-                    resp.status_code = 200
-                    resp.json.return_value = {
+        with patch("tools.iot_discovery._DeviceHttpSession") as mock_session_class:
+            _http_session(
+                mock_session_class,
+                get_json=[
+                    {
                         "Status": {
                             "FriendlyName": ["TestDevice"],
                             "Version": "12.5.0",
                         }
-                    }
-                elif "Status%205" in url:
-                    raise Exception("WiFi timeout")
-                return resp
-
-            mock_get.side_effect = mock_response
+                    },
+                    DeviceConnectionError("WiFi timeout"),
+                ],
+            )
             info = _probe_device_info("192.168.1.100", "tasmota")
             assert info["ip"] == "192.168.1.100"
             assert info["reachable"] is True
 
     def test_probe_openbk_outer_exception(self):
-        with patch("tools.iot_discovery.requests.get") as mock_get:
-            mock_get.side_effect = Exception("Connection refused")
+        with patch("tools.iot_discovery._DeviceHttpSession") as mock_session_class:
+            _http_session(
+                mock_session_class,
+                get_text=[DeviceConnectionError("Connection refused")],
+            )
             info = _probe_device_info("192.168.1.101", "openbk")
             assert info["reachable"] is False
 
@@ -499,12 +592,14 @@ class TestScanNetworkErrors:
     """Error path tests for nmap scanning."""
 
     def test_scan_generic_exception(self):
-        with patch(
-            "tools.iot_discovery.subprocess.run",
-            side_effect=OSError("Permission denied"),
+        with (
+            patch(
+                "tools.iot_discovery.subprocess.run",
+                side_effect=OSError("Permission denied"),
+            ),
+            pytest.raises(RuntimeError, match="nmap scan failed"),
         ):
-            with pytest.raises(RuntimeError, match="nmap scan failed"):
-                _scan_network("192.168.1.0/24")
+            _scan_network("192.168.1.0/24")
 
 
 class TestDiscoverErrors:
@@ -585,40 +680,45 @@ class TestDetectDeviceTypeTuya:
 
     def test_detect_tuya_port_6668_open(self):
         """Return 'tuya' when TCP port 6668 is reachable."""
-        with patch("tools.iot_discovery.requests.get") as mock_get:
-            with patch("tools.iot_discovery.socket.socket") as mock_socket_cls:
-                mock_get.side_effect = Exception("Connection refused")
-                mock_sock = MagicMock()
-                mock_sock.connect_ex.return_value = 0
-                mock_socket_cls.return_value = mock_sock
-                result = _detect_device_type("192.168.1.100")
-                assert result == "tuya"
+        with (
+            patch("tools.iot_discovery._DeviceHttpSession") as mock_session_class,
+            patch("tools.iot_discovery.DirectHttpSocket.connect_probe"),
+        ):
+            _http_session(
+                mock_session_class,
+                get_text=[DeviceConnectionError("Connection refused")] * 3,
+            )
+            result = _detect_device_type("192.168.1.100")
+            assert result == "tuya"
 
     def test_detect_tuya_port_6667_open(self):
         """Return 'tuya' when port 6668 is closed but 6667 is open."""
-        with patch("tools.iot_discovery.requests.get") as mock_get:
-            with patch("tools.iot_discovery.socket.socket") as mock_socket_cls:
-                mock_get.side_effect = Exception("Connection refused")
-                sock1 = MagicMock()
-                sock1.connect_ex.return_value = 1
-                sock2 = MagicMock()
-                sock2.connect_ex.return_value = 0
-                mock_socket_cls.side_effect = [sock1, sock2]
-                result = _detect_device_type("192.168.1.100")
-                assert result == "tuya"
+        with (
+            patch("tools.iot_discovery._DeviceHttpSession") as mock_session_class,
+            patch(
+                "tools.iot_discovery.DirectHttpSocket.connect_probe",
+                side_effect=[OSError("closed"), None],
+            ),
+        ):
+            _http_session(
+                mock_session_class,
+                get_text=[DeviceConnectionError("Connection refused")] * 3,
+            )
+            result = _detect_device_type("192.168.1.100")
+            assert result == "tuya"
 
     def test_detect_tuya_socket_exception_handled(self):
         """Socket exceptions during Tuya probing are silently caught."""
-        with patch("tools.iot_discovery.requests.get") as mock_get:
-            with patch("tools.iot_discovery.socket.socket") as mock_socket_cls:
-                mock_get.side_effect = Exception("Connection refused")
-                sock1 = MagicMock()
-                sock1.connect_ex.side_effect = OSError("Network unreachable")
-                sock2 = MagicMock()
-                sock2.connect_ex.side_effect = OSError("Network unreachable")
-                mock_socket_cls.side_effect = [sock1, sock2]
-                result = _detect_device_type("192.168.1.100")
-                assert result is None
+        with (
+            patch("tools.iot_discovery._DeviceHttpSession") as mock_session_class,
+            patch("tools.iot_discovery.DirectHttpSocket.connect_probe", side_effect=OSError),
+        ):
+            _http_session(
+                mock_session_class,
+                get_text=[DeviceConnectionError("Connection refused")] * 4,
+            )
+            result = _detect_device_type("192.168.1.100")
+            assert result is None
 
 
 class TestDetectDeviceTypeOpenHASP:
@@ -626,61 +726,36 @@ class TestDetectDeviceTypeOpenHASP:
 
     def test_detect_openhasp_config(self):
         """Return 'openhasp' when config.json contains 'hasp' key."""
-        with patch("tools.iot_discovery.socket.socket") as mock_socket_cls:
-            with patch("tools.iot_discovery.requests.get") as mock_get:
-                r1 = MagicMock()
-                r1.status_code = 200
-                r1.text = "<html>not openbk</html>"
+        with (
+            patch("tools.iot_discovery.DirectHttpSocket.connect_probe", side_effect=OSError),
+            patch("tools.iot_discovery._DeviceHttpSession") as mock_session_class,
+        ):
+            _http_session(
+                mock_session_class,
+                get_text=[
+                    (404, ""),
+                    (404, ""),
+                    (404, ""),
+                    (200, json.dumps({"hasp": {"version": "0.7.0"}})),
+                ],
+            )
 
-                r2 = MagicMock()
-                r2.status_code = 200
-                r2.text = "<html>not openbk</html>"
-
-                r3 = MagicMock()
-                r3.status_code = 200
-                r3.text = "<html>not tasmota</html>"
-
-                r4 = MagicMock()
-                r4.status_code = 200
-                r4.json.return_value = {"hasp": {"version": "0.7.0"}}
-
-                mock_get.side_effect = [r1, r2, r3, r4]
-
-                mock_sock = MagicMock()
-                mock_sock.connect_ex.return_value = 1
-                mock_socket_cls.return_value = mock_sock
-
-                result = _detect_device_type("192.168.1.100")
-                assert result == "openhasp"
+            result = _detect_device_type("192.168.1.100")
+            assert result == "openhasp"
 
     def test_detect_openhasp_json_error(self):
         """OpenHASP probe handles JSON decode error gracefully."""
-        with patch("tools.iot_discovery.socket.socket") as mock_socket_cls:
-            with patch("tools.iot_discovery.requests.get") as mock_get:
-                r1 = MagicMock()
-                r1.status_code = 200
-                r1.text = "<html>not openbk</html>"
+        with (
+            patch("tools.iot_discovery.DirectHttpSocket.connect_probe", side_effect=OSError),
+            patch("tools.iot_discovery._DeviceHttpSession") as mock_session_class,
+        ):
+            _http_session(
+                mock_session_class,
+                get_text=[(404, ""), (404, ""), (404, ""), (200, "bad json")],
+            )
 
-                r2 = MagicMock()
-                r2.status_code = 200
-                r2.text = "<html>not openbk</html>"
-
-                r3 = MagicMock()
-                r3.status_code = 200
-                r3.text = "<html>not tasmota</html>"
-
-                r4 = MagicMock()
-                r4.status_code = 200
-                r4.json.side_effect = json.JSONDecodeError("bad json", "", 0)
-
-                mock_get.side_effect = [r1, r2, r3, r4]
-
-                mock_sock = MagicMock()
-                mock_sock.connect_ex.return_value = 1
-                mock_socket_cls.return_value = mock_sock
-
-                result = _detect_device_type("192.168.1.100")
-                assert result is None
+            result = _detect_device_type("192.168.1.100")
+            assert result is None
 
 
 class TestCacheFormatErrors:
@@ -722,13 +797,15 @@ class TestProbeDeviceInfoTuya:
 
     def test_probe_tuya_no_cache(self):
         """Tuya probe with empty Tuya device cache."""
-        with patch("tools.iot_tuya._find_tuya_in_cache", return_value=None):
-            with patch("tools.iot_tuya._load_tuya_devices", return_value={"devices": {}}):
-                info = _probe_device_info("192.168.1.100", "tuya")
-                assert info["reachable"] is True
-                assert info["type"] == "tuya"
-                assert info["name"] == "Tuya_Device"
-                assert info["requires_registration"] is True
+        with (
+            patch("tools.iot_tuya._find_tuya_in_cache", return_value=None),
+            patch("tools.iot_tuya._load_tuya_devices", return_value={"devices": {}}),
+        ):
+            info = _probe_device_info("192.168.1.100", "tuya")
+            assert info["reachable"] is True
+            assert info["type"] == "tuya"
+            assert info["name"] == "Tuya_Device"
+            assert info["requires_registration"] is True
 
     def test_probe_tuya_exception(self):
         """Tuya probe handles exception from Tuya imports gracefully."""
@@ -802,112 +879,69 @@ class TestDetectDeviceTypeOpenBK:
 
     def test_detect_openbk_via_api_info(self):
         """Probe 1: /api/info returns 200 JSON with 'build' key -> 'openbk'."""
-        with patch("tools.iot_discovery.socket.socket") as mock_socket_cls:
-            with patch("tools.iot_discovery.requests.get") as mock_get:
-                r1 = MagicMock()
-                r1.status_code = 200
-                r1.json.return_value = {"build": "1.17.306", "version": "1.0"}
-                mock_get.side_effect = [r1]
-
-                mock_sock = MagicMock()
-                mock_sock.connect_ex.return_value = 1
-                mock_socket_cls.return_value = mock_sock
-
-                result = _detect_device_type("192.168.1.100")
-                assert result == "openbk"
-                assert mock_get.call_count == 1
-                assert "/api/info" in mock_get.call_args[0][0]
+        with patch("tools.iot_discovery._DeviceHttpSession") as mock_session_class:
+            session = _http_session(
+                mock_session_class,
+                get_text=[(200, json.dumps({"build": "1.17.306", "version": "1.0"}))],
+            )
+            result = _detect_device_type("192.168.1.100")
+            assert result == "openbk"
+            assert session.get_text.call_count == 1
+            assert session.get_text.call_args.args == ("/api/info",)
 
     def test_detect_openbk_via_index_html(self):
         """Probe 2: /api/info 404, /index HTML contains 'OpenBeken' -> 'openbk'."""
-        with patch("tools.iot_discovery.socket.socket") as mock_socket_cls:
-            with patch("tools.iot_discovery.requests.get") as mock_get:
-                r1 = MagicMock()
-                r1.status_code = 404
-
-                r2 = MagicMock()
-                r2.status_code = 200
-                r2.text = "<html><body>OpenBeken Device</body></html>"
-
-                mock_get.side_effect = [r1, r2]
-
-                mock_sock = MagicMock()
-                mock_sock.connect_ex.return_value = 1
-                mock_socket_cls.return_value = mock_sock
-
-                result = _detect_device_type("192.168.1.100")
-                assert result == "openbk"
-                assert mock_get.call_count == 2
+        with patch("tools.iot_discovery._DeviceHttpSession") as mock_session_class:
+            session = _http_session(
+                mock_session_class,
+                get_text=[(404, ""), (200, "<html><body>OpenBeken Device</body></html>")],
+            )
+            result = _detect_device_type("192.168.1.100")
+            assert result == "openbk"
+            assert session.get_text.call_count == 2
 
     def test_detect_tasmota_with_probe_order(self):
         """Probe 3: /api/info and /index fail, /cm?cmnd=Status succeeds -> 'tasmota'."""
-        with patch("tools.iot_discovery.socket.socket") as mock_socket_cls:
-            with patch("tools.iot_discovery.requests.get") as mock_get:
-                r1 = MagicMock()
-                r1.status_code = 404
-
-                r2 = MagicMock()
-                r2.status_code = 404
-
-                r3 = MagicMock()
-                r3.status_code = 200
-                r3.text = '{"Status":{"Module":0}}'
-
-                mock_get.side_effect = [r1, r2, r3]
-
-                mock_sock = MagicMock()
-                mock_sock.connect_ex.return_value = 1
-                mock_socket_cls.return_value = mock_sock
-
-                result = _detect_device_type("192.168.1.100")
-                assert result == "tasmota"
-                assert mock_get.call_count == 3
+        with patch("tools.iot_discovery._DeviceHttpSession") as mock_session_class:
+            session = _http_session(
+                mock_session_class,
+                get_text=[(404, ""), (404, ""), (200, '{"Status":{"Module":0}}')],
+            )
+            result = _detect_device_type("192.168.1.100")
+            assert result == "tasmota"
+            assert session.get_text.call_count == 3
 
     def test_detect_unknown_device(self):
         """All 6 probes fail -> returns None."""
-        with patch("tools.iot_discovery.socket.socket") as mock_socket_cls:
-            with patch("tools.iot_discovery.requests.get") as mock_get:
-                r1 = MagicMock()
-                r1.status_code = 404
-                r2 = MagicMock()
-                r2.status_code = 200
-                r2.text = "<html>Regular page</html>"
-                r3 = MagicMock()
-                r3.status_code = 200
-                r3.text = "<html>Not tasmota</html>"
-                r4 = MagicMock()
-                r4.status_code = 200
-                r4.text = "not JSON"
+        with (
+            patch("tools.iot_discovery.DirectHttpSocket.connect_probe", side_effect=OSError),
+            patch("tools.iot_discovery._DeviceHttpSession") as mock_session_class,
+        ):
+            session = _http_session(
+                mock_session_class,
+                get_text=[
+                    (404, ""),
+                    (200, "<html>Regular page</html>"),
+                    (200, "not tasmota"),
+                    (200, "not JSON"),
+                ],
+            )
 
-                mock_get.side_effect = [r1, r2, r3, r4]
-
-                sock1 = MagicMock()
-                sock1.connect_ex.return_value = 1
-                sock2 = MagicMock()
-                sock2.connect_ex.return_value = 1
-                mock_socket_cls.side_effect = [sock1, sock2]
-
-                result = _detect_device_type("192.168.1.100")
-                assert result is None
-                assert mock_get.call_count == 4
+            result = _detect_device_type("192.168.1.100")
+            assert result is None
+            assert session.get_text.call_count == 4
 
     def test_detect_openbk_probe_order(self):
         """OpenBK /api/info runs before Tasmota /cm, winning when both could match."""
-        with patch("tools.iot_discovery.socket.socket") as mock_socket_cls:
-            with patch("tools.iot_discovery.requests.get") as mock_get:
-                r1 = MagicMock()
-                r1.status_code = 200
-                r1.json.return_value = {"build": "1.17.306"}
-                mock_get.side_effect = [r1]
-
-                mock_sock = MagicMock()
-                mock_sock.connect_ex.return_value = 1
-                mock_socket_cls.return_value = mock_sock
-
-                result = _detect_device_type("192.168.1.100")
-                assert result == "openbk"
-                assert mock_get.call_count == 1
-                assert "/api/info" in mock_get.call_args[0][0]
+        with patch("tools.iot_discovery._DeviceHttpSession") as mock_session_class:
+            session = _http_session(
+                mock_session_class,
+                get_text=[(200, json.dumps({"build": "1.17.306"}))],
+            )
+            result = _detect_device_type("192.168.1.100")
+            assert result == "openbk"
+            assert session.get_text.call_count == 1
+            assert session.get_text.call_args.args == ("/api/info",)
 
 
 class TestDiscoveryRegistrationWrappers:
@@ -923,11 +957,13 @@ class TestDiscoveryRegistrationWrappers:
     def test_iot_discover_devices_wrapper(self, mock_mcp):
         register_iot_discovery_tools(mock_mcp)
         fn = mock_mcp.get_tool("iot_discover_devices")
-        with patch("tools.iot_discovery._scan_network", return_value=[]):
-            with patch("tools.iot_discovery._save_cache"):
-                result = fn()
-                data = json.loads(result)
-                assert data["success"] is True
+        with (
+            patch("tools.iot_discovery._scan_network", return_value=[]),
+            patch("tools.iot_discovery._save_cache"),
+        ):
+            result = fn()
+            data = json.loads(result)
+            assert data["success"] is True
 
     def test_iot_list_devices_wrapper(self, mock_mcp, tmp_path, monkeypatch):
         register_iot_discovery_tools(mock_mcp)
@@ -955,3 +991,222 @@ class TestDiscoveryRegistrationWrappers:
         result = fn("TestLight")
         data = json.loads(result)
         assert data["success"] is True
+
+
+class TestInventoryProjection:
+    """Inventory tools project through the principal target ACL (XoYux)."""
+
+    DEVICES: ClassVar[list[dict[str, str]]] = [
+        {
+            "ip": "192.168.1.100",
+            "name": "Tasmota_Test",
+            "type": "tasmota",
+            "mac": "AA:BB:CC:DD:EE:FF",
+        },
+        {
+            "ip": "192.168.1.101",
+            "name": "OpenBK_Test",
+            "type": "openbk",
+            "mac": "AA:BB:CC:DD:EE:02",
+        },
+        {
+            "ip": "192.168.1.102",
+            "name": "Secret_Panel",
+            "type": "openhasp",
+            "mac": "AA:BB:CC:DD:EE:03",
+        },
+    ]
+
+    def _bound_context(self, target_ids, scopes=frozenset({"devices:read"})):
+        import time as _time
+        from dataclasses import replace as dc_replace
+
+        from local_home_devices_mcp.config import Settings
+        from local_home_devices_mcp.policy import (
+            InvocationContext,
+            Principal,
+            _current_context,
+        )
+
+        principal = Principal("inv", scopes, "test", target_ids=frozenset(target_ids))
+        context = InvocationContext(
+            principal=principal,
+            request_id="req_inv",
+            deadline=_time.monotonic() + 30,
+            settings=dc_replace(Settings.for_mock()),
+            operation_kind="read",
+            target=None,
+        )
+        return _current_context, context
+
+    def _cache(self):
+        return {
+            "version": 1,
+            "last_scan": "2026-01-01T00:00:00Z",
+            "devices": [dict(d) for d in self.DEVICES],
+        }
+
+    def test_unrestricted_caller_sees_full_inventory(self):
+        with patch("tools.iot_discovery._load_cache", return_value=self._cache()):
+            data = json.loads(_iot_list_devices())
+        assert data["success"] is True
+        assert data["data"]["device_count"] == 3
+        assert data["data"]["principal_projected"] is False
+
+    def test_restricted_caller_by_name_sees_projected_inventory(self):
+        var, context = self._bound_context(target_ids=["Tasmota_Test"])
+        token = var.set(context)
+        try:
+            with patch("tools.iot_discovery._load_cache", return_value=self._cache()):
+                data = json.loads(_iot_list_devices())
+            assert data["success"] is True
+            assert data["data"]["device_count"] == 1
+            assert data["data"]["principal_projected"] is True
+            names = [d["name"] for d in data["data"]["devices"]]
+            assert names == ["Tasmota_Test"]
+            assert "Secret_Panel" not in str(data)
+        finally:
+            var.reset(token)
+
+    def test_restricted_caller_by_generated_target_id(self):
+        from local_home_devices_mcp.targeting import target_id_for
+
+        allowed_id = target_id_for(self.DEVICES[1])
+        var, context = self._bound_context(target_ids=[allowed_id])
+        token = var.set(context)
+        try:
+            with patch("tools.iot_discovery._load_cache", return_value=self._cache()):
+                data = json.loads(_iot_list_devices())
+            assert data["data"]["device_count"] == 1
+            assert data["data"]["devices"][0]["name"] == "OpenBK_Test"
+        finally:
+            var.reset(token)
+
+    def test_restricted_empty_projection_reports_zero(self):
+        var, context = self._bound_context(target_ids=["Unrelated_Device"])
+        token = var.set(context)
+        try:
+            with patch("tools.iot_discovery._load_cache", return_value=self._cache()):
+                data = json.loads(_iot_list_devices())
+            assert data["data"]["device_count"] == 0
+            assert data["data"]["devices"] == []
+            assert data["data"]["principal_projected"] is True
+        finally:
+            var.reset(token)
+
+    def test_find_by_name_hidden_record_is_identical_to_absent(self):
+        var, context = self._bound_context(target_ids=["Tasmota_Test"])
+        token = var.set(context)
+        try:
+            with patch("tools.iot_discovery._load_cache", return_value=self._cache()):
+                hidden = json.loads(_iot_find_device_by_name("Secret_Panel"))
+                absent = json.loads(_iot_find_device_by_name("Totally_Missing"))
+            # Same code and shape; the only difference is the caller-supplied
+            # search term echoed back - never the hidden record's metadata.
+            assert hidden["error"]["code"] == absent["error"]["code"] == "NAME_NOT_RESOLVED"
+            assert hidden["success"] == absent["success"] is False
+            for key in ("retryable", "suggestion"):
+                assert hidden["error"][key] == absent["error"][key]
+            assert "192.168.1.102" not in json.dumps(hidden)
+            assert "openhasp" not in json.dumps(hidden)
+        finally:
+            var.reset(token)
+
+    def test_find_by_name_authorized_record_found(self):
+        var, context = self._bound_context(target_ids=["Tasmota_Test"])
+        token = var.set(context)
+        try:
+            with patch("tools.iot_discovery._load_cache", return_value=self._cache()):
+                data = json.loads(_iot_find_device_by_name("Tasmota_Test"))
+            assert data["success"] is True
+            assert data["data"]["device"]["name"] == "Tasmota_Test"
+        finally:
+            var.reset(token)
+
+    def test_admin_scope_sees_full_inventory(self):
+        var, context = self._bound_context(
+            target_ids=["Tasmota_Test"], scopes=frozenset({"devices:admin"})
+        )
+        token = var.set(context)
+        try:
+            with patch("tools.iot_discovery._load_cache", return_value=self._cache()):
+                data = json.loads(_iot_list_devices())
+            assert data["data"]["device_count"] == 3
+            assert data["data"]["principal_projected"] is False
+        finally:
+            var.reset(token)
+
+
+class TestTuyaCloudProjection:
+    """Cloud inventory rows are link-filtered for restricted principals (XoYux)."""
+
+    def test_restricted_caller_sees_only_linked_cloud_rows(self):
+        from tools.iot_tuya import _tuya_cloud_list
+
+        local_cache = {
+            "version": 1,
+            "last_scan": "2026-01-01T00:00:00Z",
+            "devices": [
+                {
+                    "ip": "192.168.1.100",
+                    "name": "Tasmota_Test",
+                    "type": "tasmota",
+                    "device_id": "linked_device_id",
+                },
+                {
+                    "ip": "192.168.1.101",
+                    "name": "OpenBK_Test",
+                    "type": "openbk",
+                    "mac": "AA:BB:CC:DD:EE:02",
+                },
+            ],
+        }
+        cloud_devices = [
+            {"id": "linked_device_id", "name": "Tasmota_Test"},
+            {"id": "unlinked_device_id", "name": "Other_Place"},
+        ]
+
+        class _FakeCloud:
+            def getdevices(self):
+                return [dict(d) for d in cloud_devices]
+
+            def getconnectstatus(self, did):
+                return False
+
+        import time as _time
+        from dataclasses import replace as dc_replace
+
+        from local_home_devices_mcp.config import Settings
+        from local_home_devices_mcp.policy import (
+            InvocationContext,
+            Principal,
+            _current_context,
+        )
+
+        principal = Principal(
+            "inv", frozenset({"tuya:read"}), "test", target_ids=frozenset(["Tasmota_Test"])
+        )
+        context = InvocationContext(
+            principal=principal,
+            request_id="req_tuya",
+            deadline=_time.monotonic() + 30,
+            settings=dc_replace(Settings.for_mock()),
+            operation_kind="read",
+            target=None,
+        )
+        token = _current_context.set(context)
+        try:
+            with (
+                patch("tools.iot_tuya.TUYA_ACCESS_ID", "id"),
+                patch("tools.iot_tuya.TUYA_ACCESS_SECRET", "secret"),
+                patch("tools.iot_tuya._get_tuya_cloud", return_value=_FakeCloud()),
+                patch("tools.iot_tuya._load_tuya_devices", return_value={"devices": {}}),
+                patch("tools.iot_discovery._load_cache", return_value=local_cache),
+            ):
+                data = json.loads(_tuya_cloud_list())
+            assert data["success"] is True
+            ids = [d["device_id"] for d in data["data"]["devices"]]
+            assert ids == ["linked_device_id"]
+            assert data["data"]["devices_found"] == 1
+        finally:
+            _current_context.reset(token)
