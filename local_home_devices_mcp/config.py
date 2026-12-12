@@ -139,6 +139,7 @@ class Settings:
     pilot_mutation_grant_json: str | None = None
     pilot_grant_ledger_path: Path | None = None
     mqtt_target_topics: Mapping[str, str] = field(default_factory=dict)
+    camera_target_id: str | None = None
 
     @property
     def is_loopback(self) -> bool:
@@ -457,6 +458,7 @@ def load_settings() -> Settings:
         pilot_mutation_targets=_csv("MCP_PILOT_MUTATION_TARGETS"),
         pilot_mutation_grant_json=os.getenv("MCP_PILOT_MUTATION_GRANT") or None,
         mqtt_target_topics=_json_topic_mapping("MQTT_TARGET_TOPICS"),
+        camera_target_id=os.getenv("HIKVISION_CAMERA_TARGET_ID") or None,
     )
     settings.validate()
     ledger_env = os.getenv("MCP_PILOT_GRANT_LEDGER")
@@ -468,6 +470,7 @@ def load_settings() -> Settings:
             else Path(settings.artifact_root) / "pilot-grant-ledger.json"
         ),
         mqtt_target_topics=_json_topic_mapping("MQTT_TARGET_TOPICS"),
+        camera_target_id=settings.camera_target_id,
     )
     from local_home_devices_mcp.pilot_grant import parse_grant, set_active_grant
 

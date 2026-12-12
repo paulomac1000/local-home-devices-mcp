@@ -92,10 +92,45 @@ def _sidecar_error(error: SidecarError) -> str:
             assert_never(unreachable)
 
 
-def _hikvision_take_snapshot() -> str:
-    """Capture a JPEG snapshot from the doorbell camera via ISAPI HTTP."""
+def _bound_camera_client(presented_target_id: str) -> tuple[Any, str | None]:
+    """Return (ISAPI client, structured-refusal) honoring the camera binding.
+
+    Review thread PRRT_kwDOSSqfeM6-FvUa: camera reads must execute against
+    a policy-authorized stable target, and the operator must bind that
+    target to the configured camera endpoint (HIKVISION_CAMERA_TARGET_ID).
+    Through the public MCP path the invocation context carries the resolved
+    BoundTarget; the compatibility wrapper rewrites ``target_id`` to the
+    bound address, so the authoritative identity comes from the context.
+    Direct legacy calls (no invocation context) keep the environment
+    default endpoint.
+    """
+    from local_home_devices_mcp.policy import current_context
+
+    context = current_context()
+    if context is None:
+        return create_isapi_client(), None
+    if context.target is None:
+        return None, "TARGET_NOT_BOUND: camera reads require a bound authorized target"
+    camera_binding = getattr(context.settings, "camera_target_id", None)
+    if not camera_binding:
+        return None, (
+            "CAMERA_TARGET_UNBOUND: set HIKVISION_CAMERA_TARGET_ID to the stable "
+            "target id of the configured camera"
+        )
+    if context.target.target_id != camera_binding:
+        return None, (
+            f"CAMERA_TARGET_MISMATCH: bound target {context.target.target_id} is not "
+            f"the configured camera target {camera_binding}"
+        )
+    return create_isapi_client(host=context.target.address), None
+
+
+def _hikvision_take_snapshot(target_id: str) -> str:
+    """Capture a JPEG snapshot from the authorized doorbell camera via ISAPI HTTP."""
     try:
-        client = create_isapi_client()
+        client, refusal = _bound_camera_client(target_id)
+        if refusal is not None:
+            return _error_response_extended(code=refusal.split(":")[0], message=refusal)
         img = client.get_snapshot(channel=1)
         if img:
             b64 = base64.b64encode(img).decode("ascii")
@@ -137,10 +172,12 @@ def _hikvision_open_gate(door_id: int = 1) -> str:
         return _error_response_extended(code="INTERNAL_ERROR", message=str(exc))
 
 
-def _hikvision_device_info() -> str:
-    """Fetch Hikvision doorbell device information via ISAPI."""
+def _hikvision_device_info(target_id: str) -> str:
+    """Fetch authorized doorbell device information via ISAPI."""
     try:
-        client = create_isapi_client()
+        client, refusal = _bound_camera_client(target_id)
+        if refusal is not None:
+            return _error_response_extended(code=refusal.split(":")[0], message=refusal)
         info = client.get_device_info()
         if info:
             return _success_response(info)
@@ -154,10 +191,12 @@ def _hikvision_device_info() -> str:
         return _error_response_extended(code="INTERNAL_ERROR", message=str(exc))
 
 
-def _hikvision_get_motion_config() -> str:
-    """Fetch VMD motion detection configuration from the doorbell."""
+def _hikvision_get_motion_config(target_id: str) -> str:
+    """Fetch VMD motion detection configuration from the authorized doorbell."""
     try:
-        client = create_isapi_client()
+        client, refusal = _bound_camera_client(target_id)
+        if refusal is not None:
+            return _error_response_extended(code=refusal.split(":")[0], message=refusal)
         config = client.get_motion_config()
         if config:
             return _success_response(config)
@@ -201,10 +240,12 @@ def _hikvision_set_motion_detection(
         return _error_response_extended(code="INTERNAL_ERROR", message=str(exc))
 
 
-def _hikvision_get_event_config() -> str:
-    """Fetch event trigger configuration from the doorbell."""
+def _hikvision_get_event_config(target_id: str) -> str:
+    """Fetch event trigger configuration from the authorized doorbell."""
     try:
-        client = create_isapi_client()
+        client, refusal = _bound_camera_client(target_id)
+        if refusal is not None:
+            return _error_response_extended(code=refusal.split(":")[0], message=refusal)
         triggers = client.get_event_triggers()
         if triggers is not None:
             return _success_response({"triggers": triggers, "count": len(triggers)})
@@ -218,10 +259,12 @@ def _hikvision_get_event_config() -> str:
         return _error_response_extended(code="INTERNAL_ERROR", message=str(exc))
 
 
-def _hikvision_get_alarm_server() -> str:
+def _hikvision_get_alarm_server(target_id: str) -> str:
     """Fetch alarm server (HTTP notification host) configuration."""
     try:
-        client = create_isapi_client()
+        client, refusal = _bound_camera_client(target_id)
+        if refusal is not None:
+            return _error_response_extended(code=refusal.split(":")[0], message=refusal)
         server = client.get_alarm_server()
         if server:
             return _success_response({"alarm_server": server})
@@ -468,12 +511,18 @@ def register_hikvision_tools(mcp: Any) -> None:
     # ISAPI tools — always registered (direct device communication)
     @mcp.tool()
     @inject_tool_risk_prefix
-    def hikvision_take_snapshot() -> str:
-        """Capture a JPEG snapshot from the doorbell camera via ISAPI HTTP.
+    def hikvision_take_snapshot(target_id: str) -> str:
+        """Capture a JPEG snapshot from the authorized doorbell camera via ISAPI HTTP.
+
+        The camera must be operator-bound via HIKVISION_CAMERA_TARGET_ID and
+        the target must be authorized for the calling principal.
 
         Uses HTTP Digest Auth (HIKVISION_DOORBELL_USER/PASSWORD from .env).
         Returns base64-encoded JPEG - the AI agent can display this directly
         to see what the doorbell camera is currently viewing.
+
+        Args:
+            target_id: Stable authorized target ID of the configured camera.
 
         Use for: verifying camera works, checking who is at the gate,
         debugging motion detection (is the view obstructed? is it dark?),
@@ -487,7 +536,7 @@ def register_hikvision_tools(mcp: Any) -> None:
         try:
             start_tool_context()
             increment_tool_count("hikvision_take_snapshot")
-            return _hikvision_take_snapshot()
+            return _hikvision_take_snapshot(target_id)
         except Exception as exc:
             return _error_response_extended(code="INTERNAL_ERROR", message=str(exc))
 
@@ -527,14 +576,17 @@ def register_hikvision_tools(mcp: Any) -> None:
 
     @mcp.tool()
     @inject_tool_risk_prefix
-    def hikvision_device_info() -> str:
-        """Fetch Hikvision doorbell device metadata via ISAPI.
+    def hikvision_device_info(target_id: str) -> str:
+        """Fetch authorized doorbell device metadata via ISAPI.
 
         Returns model, firmware version, serial number, MAC address, and other
         metadata from the doorbell /ISAPI/System/deviceInfo endpoint.
 
         Use for: verifying doorbell identity, checking firmware compatibility
         (ONVIF requires V2.2.65+), troubleshooting ISAPI auth issues.
+
+        Args:
+            target_id: Stable authorized target ID of the configured camera.
 
         Returns:
             JSON with deviceInfo fields (deviceName, model, firmwareVersion,
@@ -545,17 +597,20 @@ def register_hikvision_tools(mcp: Any) -> None:
         try:
             start_tool_context()
             increment_tool_count("hikvision_device_info")
-            return _hikvision_device_info()
+            return _hikvision_device_info(target_id)
         except Exception as exc:
             return _error_response_extended(code="INTERNAL_ERROR", message=str(exc))
 
     @mcp.tool()
     @inject_tool_risk_prefix
-    def hikvision_get_event_config() -> str:
-        """Fetch event trigger configuration from the doorbell via ISAPI.
+    def hikvision_get_event_config(target_id: str) -> str:
+        """Fetch event trigger configuration from the authorized doorbell via ISAPI.
 
         Returns the list of event triggers (VMD, videoloss, etc.) configured
         on the doorbell along with their notification methods and schedules.
+
+        Args:
+            target_id: Stable authorized target ID of the configured camera.
 
         Returns:
             JSON with triggers list and count.
@@ -565,17 +620,20 @@ def register_hikvision_tools(mcp: Any) -> None:
         try:
             start_tool_context()
             increment_tool_count("hikvision_get_event_config")
-            return _hikvision_get_event_config()
+            return _hikvision_get_event_config(target_id)
         except Exception as exc:
             return _error_response_extended(code="INTERNAL_ERROR", message=str(exc))
 
     @mcp.tool()
     @inject_tool_risk_prefix
-    def hikvision_get_alarm_server() -> str:
-        """Fetch alarm server (HTTP notification host) configuration from the doorbell.
+    def hikvision_get_alarm_server(target_id: str) -> str:
+        """Fetch alarm server configuration from the authorized doorbell.
 
         Returns the HTTP host notification settings configured on the doorbell
         (IP address, port, URL path, protocol, and authentication method).
+
+        Args:
+            target_id: Stable authorized target ID of the configured camera.
 
         Returns:
             JSON with alarm_server dict.
@@ -585,7 +643,7 @@ def register_hikvision_tools(mcp: Any) -> None:
         try:
             start_tool_context()
             increment_tool_count("hikvision_get_alarm_server")
-            return _hikvision_get_alarm_server()
+            return _hikvision_get_alarm_server(target_id)
         except Exception as exc:
             return _error_response_extended(code="INTERNAL_ERROR", message=str(exc))
 
@@ -621,11 +679,14 @@ def register_hikvision_tools(mcp: Any) -> None:
 
     @mcp.tool()
     @inject_tool_risk_prefix
-    def hikvision_get_motion_config() -> str:
-        """Fetch VMD motion detection configuration from the doorbell.
+    def hikvision_get_motion_config(target_id: str) -> str:
+        """Fetch VMD motion detection configuration from the authorized doorbell.
 
         Returns the motion detection configuration including enabled status,
         sensitivity level, and grid settings from the doorbell ISAPI endpoint.
+
+        Args:
+            target_id: Stable authorized target ID of the configured camera.
 
         Returns:
             JSON with motion config fields (enabled, sensitivity, grid_map,
@@ -636,7 +697,7 @@ def register_hikvision_tools(mcp: Any) -> None:
         try:
             start_tool_context()
             increment_tool_count("hikvision_get_motion_config")
-            return _hikvision_get_motion_config()
+            return _hikvision_get_motion_config(target_id)
         except Exception as exc:
             return _error_response_extended(code="INTERNAL_ERROR", message=str(exc))
 

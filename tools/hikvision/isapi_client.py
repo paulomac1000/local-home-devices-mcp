@@ -353,18 +353,22 @@ class HikvisionISAPIClient:
             return False
 
 
-def create_isapi_client() -> HikvisionISAPIClient:
-    """Factory: create ISAPI client from environment variables.
+def create_isapi_client(host: str | None = None) -> HikvisionISAPIClient:
+    """Factory: create ISAPI client from explicit or environment host.
+
+    Args:
+        host: Explicit camera endpoint (the policy-authorized bound target
+            address). When omitted, the environment-configured
+            HIKVISION_DOORBELL_HOST is used (legacy direct path).
 
     Reads:
-        HIKVISION_DOORBELL_HOST
         HIKVISION_DOORBELL_USER (required)
         HIKVISION_DOORBELL_PASSWORD (required)
 
     Returns:
         Configured HikvisionISAPIClient instance.
     """
-    host = HIKVISION_DOORBELL_HOST
+    endpoint = host or HIKVISION_DOORBELL_HOST
     user = HIKVISION_DOORBELL_USER
     password = HIKVISION_DOORBELL_PASSWORD
     if not user or not password:
@@ -372,4 +376,4 @@ def create_isapi_client() -> HikvisionISAPIClient:
             "HIKVISION_DOORBELL_USER and HIKVISION_DOORBELL_PASSWORD must be set. "
             "Configure them in the server environment."
         )
-    return HikvisionISAPIClient(host, user, password)
+    return HikvisionISAPIClient(endpoint, user, password)

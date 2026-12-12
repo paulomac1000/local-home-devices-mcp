@@ -146,11 +146,6 @@ _NON_TARGET_BOUND_CAPABILITIES = {
     "iot_mqtt_build_command_topic",
     "iot_tuya_cloud_list",
     "iot_tuya_scan_ports",
-    "hikvision_take_snapshot",
-    "hikvision_device_info",
-    "hikvision_get_motion_config",
-    "hikvision_get_event_config",
-    "hikvision_get_alarm_server",
 }
 _DANGEROUS_NAMES = {
     "iot_execute_command",
