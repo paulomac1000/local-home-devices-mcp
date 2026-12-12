@@ -101,22 +101,65 @@ def _mqtt_publish(topic: str, payload: str, retain: bool = False, timeout_second
         )
 
 
-def _mqtt_get_state(topic_prefix: str, timeout_seconds: int = 10) -> str:
-    """Get current state of a device via MQTT.
+def _mqtt_bound_target(presented_target_id: str) -> tuple[str | None, Any]:
+    """Return the policy-bound target id and settings for this invocation.
 
-    Subscribes to the state topic and returns the latest value.
+    The compatibility wrapper rewrites the ``target_id`` argument to the
+    bound address, so the authoritative identity comes from the invocation
+    context when a target is bound. Direct legacy calls (no invocation
+    context) present their own target id and resolve settings through the
+    installed fallback settings (review thread PRRT_kwDOSSqfeM6_2YUH).
+    """
+    from local_home_devices_mcp.policy import current_context
+
+    context = current_context()
+    if context is None:
+        from local_home_devices_mcp.legacy_compat import _settings_for_call
+
+        return presented_target_id, _settings_for_call()
+    if context.target is None:
+        return None, None
+    return context.target.target_id, context.settings
+
+
+def _mqtt_get_state(target_id: str, timeout_seconds: int = 10) -> str:
+    """Get current state of an authorized device via MQTT.
+
+    Subscribes to the state topic mapped for the authorized stable target
+    and returns the latest value. The topic mapping is operator-owned
+    (MQTT_TARGET_TOPICS); a target without a mapping is refused before any
+    broker I/O.
 
     Args:
-        topic_prefix: Device topic prefix (e.g. "device_389AF7").
+        target_id: Stable authorized target ID (e.g. "dev_1a2b3c").
         timeout_seconds: How long to wait for state message in seconds.
 
     Returns:
         JSON string with device state.
     """
     try:
-        topic_prefix = validate_required_string(topic_prefix, "topic_prefix")
+        target_id = validate_required_string(target_id, "target_id")
     except ValidationError as exc:
         return _error_response_extended(code="INVALID_PARAM", message=str(exc))
+
+    effective_target_id, settings = _mqtt_bound_target(target_id)
+    if effective_target_id is None or settings is None:
+        return _error_response_extended(
+            code="TARGET_NOT_BOUND",
+            message="MQTT state lookup requires a bound authorized target",
+            suggestion=(
+                "Invoke iot_mqtt_get_state with a stable target_id authorized "
+                "for the calling principal."
+            ),
+        )
+
+    topic_prefix = settings.mqtt_target_topics.get(effective_target_id)
+    if not topic_prefix:
+        return _error_response_extended(
+            code="TOPIC_UNMAPPED",
+            message=f"No MQTT topic mapping configured for target '{effective_target_id}'",
+            suggestion="Add the target to MQTT_TARGET_TOPICS",
+        )
 
     client = _get_mqtt_client()
     if not client:
@@ -148,38 +191,6 @@ def _mqtt_get_state(topic_prefix: str, timeout_seconds: int = 10) -> str:
             client.disconnect()
 
     if not received_messages:
-        # Check if device has any active GPIO channels
-        try:
-            from tools.iot_devices import _get_device_info
-            from tools.iot_discovery import _resolve_ip
-
-            ip = _resolve_ip(topic_prefix)
-            if ip:
-                info_str = _get_device_info(topic_prefix)
-                info = json.loads(info_str) if isinstance(info_str, str) else info_str
-                if info.get("success"):
-                    dev_info = info.get("data", info).get("info", info.get("data", {}))
-                    channels = dev_info.get("channels", 1)
-                    has_no_channels = (
-                        channels == 0
-                        or (isinstance(channels, list) and len(channels) == 0)
-                        or (isinstance(channels, dict) and len(channels) == 0)
-                    )
-                    if has_no_channels:
-                        return _success_response(
-                            {
-                                "state": "unknown",
-                                "reason": "no_active_channels",
-                                "message": (
-                                    "Device is connected to MQTT but has no GPIO channels "
-                                    "configured. State topics are not published for "
-                                    "channel-less devices."
-                                ),
-                            }
-                        )
-        except Exception:
-            pass
-
         return _error_response_extended(
             code="TIMEOUT",
             message="No state message received within timeout",
@@ -280,13 +291,14 @@ def register_iot_mqtt_tools(mcp: Any) -> None:
 
     @mcp.tool()
     @inject_tool_risk_prefix
-    def iot_mqtt_get_state(topic_prefix: str, timeout_seconds: int = 10) -> str:
-        """Get current state of a device via MQTT.
+    def iot_mqtt_get_state(target_id: str, timeout_seconds: int = 10) -> str:
+        """Get current state of an authorized device via MQTT.
 
-        Subscribes to the state topic and returns the latest value.
+        Subscribes to the state topic mapped for the authorized stable
+        target (MQTT_TARGET_TOPICS) and returns the latest value.
 
         Args:
-            topic_prefix: Device topic prefix (e.g. "device_389AF7").
+            target_id: Stable authorized target ID (e.g. "dev_1a2b3c").
             timeout_seconds: How long to wait for state message in seconds (default 10).
 
         Returns:
@@ -297,7 +309,7 @@ def register_iot_mqtt_tools(mcp: Any) -> None:
         try:
             start_tool_context()
             increment_tool_count("iot_mqtt_get_state")
-            return _mqtt_get_state(topic_prefix, timeout_seconds)
+            return _mqtt_get_state(target_id, timeout_seconds)
         except Exception as exc:
             return _error_response_extended(code="INTERNAL_ERROR", message=str(exc))
 

@@ -143,7 +143,6 @@ _NON_TARGET_BOUND_CAPABILITIES = {
     "describe_iot_capabilities",
     "iot_list_devices",
     "iot_find_device_by_name",
-    "iot_mqtt_get_state",
     "iot_mqtt_build_command_topic",
     "iot_tuya_cloud_list",
     "iot_tuya_scan_ports",

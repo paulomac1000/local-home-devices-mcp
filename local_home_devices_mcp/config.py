@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from dataclasses import replace as dataclass_replace
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 Transport = Literal["stdio", "http"]
@@ -44,6 +46,50 @@ def _csv(name: str, default: str = "") -> tuple[str, ...]:
     if len(values) != len(set(values)):
         raise ValueError(f"{name} must not contain duplicates")
     return values
+
+
+def _reject_duplicate_json_keys(
+    name: str,
+) -> Callable[[list[tuple[str, Any]]], dict[str, Any]]:
+    def hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"{name} must not contain duplicate target_id keys")
+            result[key] = value
+        return result
+
+    return hook
+
+
+def _validate_topic_mapping(mapping: Mapping[str, str], name: str) -> None:
+    """Validate an operator-owned target-to-topic mapping; fail closed."""
+    if not isinstance(mapping, Mapping):
+        raise ValueError(f"{name} must be a JSON object mapping target_id to topic_prefix")
+    topics: set[str] = set()
+    for key, value in mapping.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(f"{name} target_id keys must be non-empty strings")
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{name} topic values must be non-empty strings")
+        if value in topics:
+            raise ValueError(f"{name} must not map two targets to the same topic")
+        topics.add(value)
+
+
+def _json_topic_mapping(name: str) -> dict[str, str]:
+    """Parse the MQTT_TARGET_TOPICS JSON mapping from the environment."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw, object_pairs_hook=_reject_duplicate_json_keys(name))
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise ValueError(f"{name} must be valid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{name} must be a JSON object mapping target_id to topic_prefix")
+    _validate_topic_mapping(parsed, name)
+    return {key: value.strip() for key, value in parsed.items()}
 
 
 def _validate_https_url(value: str, name: str) -> None:
@@ -92,6 +138,7 @@ class Settings:
     pilot_mutation_targets: tuple[str, ...] = ()
     pilot_mutation_grant_json: str | None = None
     pilot_grant_ledger_path: Path | None = None
+    mqtt_target_topics: Mapping[str, str] = field(default_factory=dict)
 
     @property
     def is_loopback(self) -> bool:
@@ -140,6 +187,7 @@ class Settings:
                 "MCP_AUTH_JWT_JWKS_URI, MCP_AUTH_JWT_ISSUER, and "
                 "MCP_AUTH_JWT_AUDIENCE must be configured together"
             )
+        _validate_topic_mapping(self.mqtt_target_topics, "MQTT_TARGET_TOPICS")
         if self.jwt_jwks_uri:
             _validate_https_url(self.jwt_jwks_uri, "MCP_AUTH_JWT_JWKS_URI")
         if self.has_jwt_auth and self.has_static_auth:
@@ -408,6 +456,7 @@ def load_settings() -> Settings:
         pilot_mutations_enabled=_bool("MCP_PILOT_MUTATIONS_ENABLED", False),
         pilot_mutation_targets=_csv("MCP_PILOT_MUTATION_TARGETS"),
         pilot_mutation_grant_json=os.getenv("MCP_PILOT_MUTATION_GRANT") or None,
+        mqtt_target_topics=_json_topic_mapping("MQTT_TARGET_TOPICS"),
     )
     settings.validate()
     ledger_env = os.getenv("MCP_PILOT_GRANT_LEDGER")
@@ -418,6 +467,7 @@ def load_settings() -> Settings:
             if ledger_env
             else Path(settings.artifact_root) / "pilot-grant-ledger.json"
         ),
+        mqtt_target_topics=_json_topic_mapping("MQTT_TARGET_TOPICS"),
     )
     from local_home_devices_mcp.pilot_grant import parse_grant, set_active_grant
 
