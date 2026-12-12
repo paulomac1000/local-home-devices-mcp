@@ -2,7 +2,11 @@
 
 ## [Unreleased]
 
-Startup-config capability port plus pilot operation-set audit (MCP-01..05) and operator-review safety hardening (phase-4 WP1).
+Startup-config capability port plus pilot operation-set audit (MCP-01..05), operator-review safety hardening (phase-4 WP1), PR #18 review remediation, and the #25 cache-observation port.
+
+### Added
+- **Historical cache observation projection (#25/#24)**: `iot_list_devices` and `iot_find_device_by_name` no longer present cached `reachable`/`rssi` as live state. Records now carry `last_known_reachable`, `last_known_rssi`, `last_discovery_scan_at`, `cache_age_seconds`, `cache_freshness` (FRESH/STALE/UNKNOWN; malformed or future timestamps are never fresh), `current_reachability=UNKNOWN`, `current_probe_at=null` and `observation_source=discovery_cache`. No cache-only operation performs network I/O. Remaining #24 scope (bounded per-target fresh probe under #23 admission) stays tracked separately.
+- **Read-only probe deadline semantics (#25)**: `iot_get_device_info` validates `timeout_seconds` (integer 1..10) before any I/O; OpenBK and Tasmota read-only status probes classify `requests` timeouts as `READ_PROBE_TIMEOUT` (never as a possibly completed mutation).
 
 ### Added
 - **Persistent grant consumption ledger**: consumed pilot grants stay refused across MCP process/container restarts. The ledger (`MCP_PILOT_GRANT_LEDGER`, default `MCP_ARTIFACT_ROOT/pilot-grant-ledger.json`) stores only a non-secret grant fingerprint (binds hash; the bearer token is never persisted) plus consumed state, written atomically under an exclusive flock with 0600 permissions; an unavailable or corrupt ledger fails closed.
