@@ -653,8 +653,14 @@ class TestCredentialArgvExposure:
                 assert 'os.environ["QUARANTINE_READ_TOKEN"]' in run or (
                     'os.environ["PRODUCTION_TOKEN"]' in run
                 )
-                # The secret must not be interpolated into the python argv line.
+                # The secret value must not be interpolated into the python
+                # argv line: strip leading env-assignment prefixes, then the
+                # remaining argv must reference no credential variable at all.
+                import re as _re
+
                 for line in run.splitlines():
-                    if line.lstrip().startswith("python3 -"):
-                        assert "QUARANTINE_READ_TOKEN" not in line
-                        assert "PRODUCTION_TOKEN" not in line
+                    stripped = line.strip()
+                    stripped = _re.sub(r'^(?:[A-Z_][A-Z0-9_]*=(?:"[^"]*"|\S+)\s+)+', "", stripped)
+                    if stripped.startswith(("python3 -", "python -")):
+                        assert "QUARANTINE_READ_TOKEN" not in stripped, line
+                        assert "PRODUCTION_TOKEN" not in stripped, line
