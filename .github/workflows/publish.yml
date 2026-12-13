@@ -15,7 +15,10 @@ permissions:
   actions: read
 
 concurrency:
-  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.release_ref || github.ref }}
+  # One release mutation at a time across tag pushes, dispatches and retries:
+  # concurrent runs must never race on immutable refs or the governed latest
+  # alias (F03 release serialization).
+  group: release-publication
   cancel-in-progress: false
 
 jobs:
@@ -28,6 +31,7 @@ jobs:
       release_tag: ${{ steps.release.outputs.release_tag }}
       quarantine_ref: ${{ steps.quarantine.outputs.ref }}
       quarantine_digest: ${{ steps.quarantine.outputs.digest }}
+      notes_sha256: ${{ steps.notes.outputs.notes_sha256 }}
     steps:
       - name: Check out source only in unprivileged validation job
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -73,6 +77,43 @@ jobs:
           echo "revision=$revision" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
+      - name: Render release notes from the validated revision
+        id: notes
+        if: steps.release.outputs.release_tag != ''
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          python - "$VERSION" release-notes.md <<'PIN'
+          import re
+          import sys
+          from pathlib import Path
+
+          version = sys.argv[1]
+          changelog = Path("CHANGELOG.md")
+          text = changelog.read_text(encoding="utf-8") if changelog.exists() else ""
+          matches = re.findall(
+              rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              text,
+              flags=re.MULTILINE | re.DOTALL,
+          )
+          if len(matches) > 1:
+              raise SystemExit(f"ambiguous CHANGELOG: {len(matches)} sections for {version}")
+          body = matches[0].strip() if matches else ""
+          Path("release-notes.md").write_text(body + ("\n" if body else ""), encoding="utf-8")
+          PIN
+          if [ ! -s release-notes.md ]; then
+            echo "See CHANGELOG.md in the repository for the full changelog of this release." > release-notes.md
+          fi
+          echo "notes_sha256=$(sha256sum release-notes.md | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Upload rendered notes as integrity-checked data
+        if: steps.release.outputs.release_tag != ''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-notes-${{ steps.release.outputs.revision }}
+          path: release-notes.md
+          retention-days: 7
+          if-no-files-found: error
       - name: Locate successful CI for exact revision
         id: ci
         env:
@@ -185,43 +226,80 @@ jobs:
           repository="ghcr.io/${GITHUB_REPOSITORY,,}"
           source_ref="${QUARANTINE_REF%:*}@$EXPECTED_DIGEST"
 
+          # Registry observation is a three-state contract (F03):
+          #   rc 0 -> present (digest printed)
+          #   rc 1 -> CONFIRMED absent (registry answered not-found)
+          #   rc 2 -> UNKNOWN (auth, network, timeout, any other failure)
+          # Only a confirmed absent reference may be created; conflicting or
+          # unobservable references block the mutation.
+          inspect_err="$(mktemp)"
           remote_digest() {
-            docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}' 2>/dev/null || true
+            local out
+            if out="$(docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}' 2>"$inspect_err")"; then
+              printf '%s' "$out"
+              return 0
+            fi
+            if grep -qiE "not found|manifest unknown|no such manifest|name unknown|MANIFEST_UNKNOWN|NAME_UNKNOWN" "$inspect_err"; then
+              return 1
+            fi
+            cat "$inspect_err" >&2
+            return 2
           }
 
           # Immutable identity: an existing sha-<revision> or version tag may
           # never point at a different digest (CR-05). Same digest is an
           # idempotent no-op so an interrupted re-run converges.
           ensure_immutable_ref() {
-            local ref="$1" current
-            current="$(remote_digest "$ref")"
-            if [[ -n "$current" ]]; then
+            local ref="$1" current rc
+            if current="$(remote_digest "$ref")"; then
               test "$current" = "$EXPECTED_DIGEST" || {
                 echo "REF_CONFLICT: $ref already points at $current, expected $EXPECTED_DIGEST" >&2
                 exit 1
               }
               echo "idempotent: $ref already at the expected digest"
               return 0
+            else
+              rc=$?
+            fi
+            if [ "$rc" -ne 1 ]; then
+              echo "REF_UNOBSERVABLE: cannot determine the state of $ref; refusing to write" >&2
+              exit 1
             fi
             docker buildx imagetools create --prefer-index=false --tag "$ref" "$source_ref"
-            test "$(remote_digest "$ref")" = "$EXPECTED_DIGEST"
+            if current="$(remote_digest "$ref")"; then
+              test "$current" = "$EXPECTED_DIGEST"
+            else
+              echo "REF_UNVERIFIED: post-write inspection of $ref failed" >&2
+              exit 1
+            fi
           }
 
           ensure_immutable_ref "$repository:sha-$REVISION"
           # Re-resolve the verified digest from the pushed immutable tag; all
           # subsequent alias movement uses the registry-resolved identity,
           # never a locally computed value.
-          verified_digest="$(remote_digest "$repository:sha-$REVISION")"
+          if ! verified_digest="$(remote_digest "$repository:sha-$REVISION")"; then
+            echo "REF_UNOBSERVABLE: cannot re-resolve the immutable reference" >&2
+            exit 1
+          fi
           test "$verified_digest" = "$EXPECTED_DIGEST"
           verified_source="$repository@$verified_digest"
           if [[ -n "$RELEASE_TAG" ]]; then
             # The version tag is an immutable release identity.
             ensure_immutable_ref "$repository:$VERSION"
-            test "$(remote_digest "$repository:$VERSION")" = "$verified_digest"
+            if ! version_digest="$(remote_digest "$repository:$VERSION")"; then
+              echo "REF_UNOBSERVABLE: cannot re-resolve the version reference" >&2
+              exit 1
+            fi
+            test "$version_digest" = "$verified_digest"
             # latest is a governed mutable alias: it may move to THIS
             # verified digest only after the immutable identities exist.
             docker buildx imagetools create --prefer-index=false --tag "$repository:latest" "$verified_source"
-            test "$(remote_digest "$repository:latest")" = "$verified_digest"
+            if ! latest_digest="$(remote_digest "$repository:latest")"; then
+              echo "REF_UNOBSERVABLE: cannot verify the latest alias after movement" >&2
+              exit 1
+            fi
+            test "$latest_digest" = "$verified_digest"
           fi
           echo "subject_name=$repository" >> "$GITHUB_OUTPUT"
           echo "digest=$EXPECTED_DIGEST" >> "$GITHUB_OUTPUT"
@@ -232,7 +310,25 @@ jobs:
           subject-digest: ${{ steps.promote.outputs.digest }}
           push-to-registry: true
 
+      - name: Download rendered release notes as data (no checkout)
+        if: needs.validate.outputs.release_tag != ''
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-notes-${{ needs.validate.outputs.revision }}
+          run-id: ${{ github.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify transferred release notes integrity
+        if: needs.validate.outputs.release_tag != ''
+        env:
+          EXPECTED_NOTES_SHA256: ${{ needs.validate.outputs.notes_sha256 }}
+        run: |
+          set -euo pipefail
+          test -s release-notes.md
+          test "$(sha256sum release-notes.md | cut -d' ' -f1)" = "$EXPECTED_NOTES_SHA256"
+          echo "release notes verified ($(wc -c < release-notes.md) bytes)"
+
       - name: Create or verify the GitHub Release for the immutable tag
+        if: needs.validate.outputs.release_tag != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -241,55 +337,104 @@ jobs:
           VERSION: ${{ needs.validate.outputs.version }}
           IMAGE_DIGEST: ${{ steps.promote.outputs.digest }}
           IMAGE_NAME: ${{ steps.promote.outputs.subject_name }}
+          NOTES_SHA256: ${{ needs.validate.outputs.notes_sha256 }}
         run: |
           set -euo pipefail
           if [[ -z "$RELEASE_TAG" ]]; then
             echo "dispatched by SHA without a release tag: no GitHub Release object is created"
             exit 0
           fi
-          # An existing tag must never be moved; it must already point at the
-          # exact released revision (the validate job enforced this for tag pushes).
-          existing_target="$(gh api "repos/$GH_REPO/git/refs/tags/$RELEASE_TAG" --jq '.object.sha // empty' 2>/dev/null || true)"
-          if [[ -n "$existing_target" && "$existing_target" != "$REVISION" ]]; then
-            echo "TAG_CONFLICT: $RELEASE_TAG points at $existing_target, expected $REVISION" >&2
+          api_err="$(mktemp)"
+
+          # Tag identity is dereferenced through any annotated/signed tag
+          # object chain to the underlying commit (F04).
+          #   rc 0 -> commit sha printed, rc 1 -> confirmed absent,
+          #   rc 2 -> unobservable (abort, never guess).
+          tag_commit() {
+            local ref_json obj_type obj_sha hops=0
+            if ! ref_json="$(gh api "repos/$GH_REPO/git/refs/tags/$1" 2>"$api_err")"; then
+              if grep -qiE "not found|could not resolve" "$api_err"; then return 1; fi
+              cat "$api_err" >&2
+              return 2
+            fi
+            obj_type="$(jq -r '.object.type' <<<"$ref_json")"
+            obj_sha="$(jq -r '.object.sha' <<<"$ref_json")"
+            while [ "$obj_type" = "tag" ]; do
+              hops=$((hops + 1))
+              [ "$hops" -le 5 ] || { echo "TAG_UNOBSERVABLE: tag chain too deep" >&2; return 2; }
+              if ! ref_json="$(gh api "repos/$GH_REPO/git/tags/$obj_sha" 2>"$api_err")"; then
+                cat "$api_err" >&2
+                return 2
+              fi
+              obj_type="$(jq -r '.object.type' <<<"$ref_json")"
+              obj_sha="$(jq -r '.object.sha' <<<"$ref_json")"
+            done
+            [ "$obj_type" = "commit" ] || { echo "TAG_UNOBSERVABLE: tag does not resolve to a commit" >&2; return 2; }
+            printf '%s' "$obj_sha"
+          }
+
+          release_state() {
+            local out
+            if out="$(gh release view "$1" --repo "$GH_REPO" --json isDraft,isPrerelease,tagName,body 2>"$api_err")"; then
+              printf '%s' "$out"
+              return 0
+            fi
+            if grep -qiE "not found|could not resolve" "$api_err"; then return 1; fi
+            cat "$api_err" >&2
+            return 2
+          }
+
+          if tag_commit "$RELEASE_TAG" > /tmp/tag-commit.txt; then
+            tag_revision="$(cat /tmp/tag-commit.txt)"
+            if [ "$tag_revision" != "$REVISION" ]; then
+              echo "TAG_CONFLICT: $RELEASE_TAG resolves to $tag_revision, expected $REVISION" >&2
+              exit 1
+            fi
+          else
+            rc=$?
+            if [ "$rc" -eq 1 ]; then
+              echo "TAG_MISSING: $RELEASE_TAG does not exist; refusing to create a Release for an untagged revision" >&2
+              exit 1
+            fi
+            echo "TAG_UNOBSERVABLE: cannot determine the tag identity; refusing to mutate" >&2
             exit 1
           fi
-          notes_file="$(mktemp)"
-          python - "$VERSION" "$notes_file" "$REVISION" "$IMAGE_NAME" "$IMAGE_DIGEST" <<'PY'
-          import re
-          import sys
-          from pathlib import Path
 
-          version, target, revision, image_name, digest = sys.argv[1:6]
-          changelog = Path("CHANGELOG.md")
-          text = changelog.read_text(encoding="utf-8") if changelog.exists() else ""
-          matches = re.findall(
-              rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
-              text,
-              flags=re.MULTILINE | re.DOTALL,
-          )
-          if len(matches) > 1:
-              raise SystemExit(f"ambiguous CHANGELOG: {len(matches)} sections for {version}")
-          body = matches[0].strip() if matches else ""
-          identity = (
-              f"\n\n---\n\n"
-              f"**Released source revision:** `{revision}`\n\n"
-              f"**Container image:** `{image_name}@{digest}`\n\n"
-              f"**Signature/attestation:** registry attestation attached to the image digest above.\n"
-          )
-          Path(target).write_text((body + identity) if body else identity.lstrip("-\n "), encoding="utf-8")
-          PY
-          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
-            echo "release $RELEASE_TAG already exists; verifying identity only"
+          # Identity footer binds the notes content digest, source revision and
+          # image digest into the published Release body (F05).
+          {
+            cat release-notes.md
+            printf '\n\n---\n\n'
+            printf '**Released source revision:** `%s`\n\n' "$REVISION"
+            printf '**Container image:** `%s@%s`\n\n' "$IMAGE_NAME" "$IMAGE_DIGEST"
+            printf '**Release notes digest (sha256):** `%s`\n' "$NOTES_SHA256"
+          } > release-body.md
+
+          if state_json="$(release_state "$RELEASE_TAG")"; then
+            echo "release $RELEASE_TAG already exists; converging on identity verification"
           else
+            rc=$?
+            if [ "$rc" -ne 1 ]; then
+              echo "RELEASE_UNOBSERVABLE: cannot determine Release state; refusing to create" >&2
+              exit 1
+            fi
             gh release create "$RELEASE_TAG" \
               --repo "$GH_REPO" \
               --verify-tag \
               --title "$RELEASE_TAG" \
-              --notes-file "$notes_file"
+              --notes-file release-body.md
+            state_json="$(release_state "$RELEASE_TAG")" || {
+              echo "RELEASE_UNOBSERVABLE: Release missing after creation" >&2
+              exit 1
+            }
           fi
-          body="$(gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json body --jq .body)"
-          grep -F "$IMAGE_DIGEST" <<<"$body" >/dev/null
+
+          # Acceptance is the verified published state, not printed output.
+          test "$(jq -r '.isDraft' <<<"$state_json")" = "false"
+          test "$(jq -r '.isPrerelease' <<<"$state_json")" = "false"
+          test "$(jq -r '.tagName' <<<"$state_json")" = "$RELEASE_TAG"
+          body="$(jq -r '.body' <<<"$state_json")"
           grep -F "$REVISION" <<<"$body" >/dev/null
-          gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json tagName,isDraft,isPrerelease \
-            --jq '.tagName + " draft=" + (.isDraft|tostring) + " prerelease=" + (.isPrerelease|tostring)'
+          grep -F "$IMAGE_DIGEST" <<<"$body" >/dev/null
+          grep -F "$NOTES_SHA256" <<<"$body" >/dev/null
+          echo "release verified: $RELEASE_TAG published, notes digest bound, source+image identity present"

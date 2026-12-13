@@ -146,12 +146,18 @@ class _DeviceHttpSession:
                 if mutating:
                     # Mark the dispatch at the write boundary, not with the
                     # tracking flag: between these points the operation is
-                    # provably not dispatched.
+                    # provably not dispatched. The cancellation/deadline
+                    # check is repeated INSIDE this final critical section
+                    # (review thread PRRT_kwDOSSqfeM7DXjBI): a cancellation
+                    # that landed between the tracking lock and this lock
+                    # must abort before any physical mutation is sent.
                     if invocation is not None:
                         with invocation.dispatch_lock:
+                            self._check_operation(deadline, request_dispatched)
                             invocation.mutation_dispatched = True
                             request_dispatched = True
                     else:
+                        self._check_operation(deadline, request_dispatched)
                         request_dispatched = True
                 connection.request("GET", request_path)
                 response = connection.getresponse()
@@ -173,9 +179,19 @@ class _DeviceHttpSession:
                             "device returned a redirect without a Location",
                             request_dispatched=request_dispatched,
                         )
-                    redirected = urllib.parse.urljoin(url, location)
-                    target = urllib.parse.urlsplit(redirected)
-                    if (target.scheme, target.hostname, target.port) != (
+                    try:
+                        redirected = urllib.parse.urljoin(url, location)
+                        target = urllib.parse.urlsplit(redirected)
+                        target_origin = (target.scheme, target.hostname, target.port)
+                    except ValueError as exc:
+                        # A malformed Location (e.g. an invalid port) is a
+                        # typed transport failure, never an unhandled error
+                        # that aborts unrelated discovery work (F06).
+                        raise DeviceConnectionError(
+                            f"device redirect target is malformed: {exc}",
+                            request_dispatched=request_dispatched,
+                        ) from exc
+                    if target_origin != (
                         parsed.scheme,
                         parsed.hostname,
                         parsed.port,

@@ -78,15 +78,22 @@ class TestUntrustedOmissionNames:
         )
         assert projection is not None
         rendered = json.dumps(projection)
-        assert CANARY_NAME not in rendered
+        # Case-normalized comparison (F02 review): the projection lowercases
+        # key names before deciding, so the canary must be absent in ANY case.
+        assert CANARY_NAME.casefold() not in rendered.casefold()
+        assert "field_" not in rendered
         # Diagnostics stay bounded: an omission count is always reported.
         assert isinstance(projection.get("omitted_count"), int)
         assert projection["omitted_count"] >= 2
 
-    def test_wellformed_omission_names_are_reported(self):
+    def test_known_section_names_are_reported(self):
         projection = _project_safe_config({"wifi": {"ssid": "x"}, "gui": {"bckl": 1}})
         assert projection is not None
+        # wifi is a fixed schema section name and may be echoed.
         assert "wifi" in projection["omitted_keys"]
+        # Its nested leaf name is device-controlled and is never echoed.
+        assert "wifi.ssid" not in projection["omitted_keys"]
+        assert projection["omitted_count"] == 1
 
 
 class TestCanonicalBoundaryNonString:
