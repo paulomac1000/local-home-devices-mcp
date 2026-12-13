@@ -467,3 +467,42 @@ class TestReleaseNotesRendering:
         digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         result = _run_step(tmp_path, VERIFY_NOTES, {"EXPECTED_NOTES_SHA256": digest})
         assert result.returncode != 0
+
+
+VALIDATE_QUARANTINE = "Validate isolated quarantine registry configuration"
+
+
+class TestQuarantineIsolationGuard:
+    """The quarantine namespace contract permits the fleet ghcr pattern only."""
+
+    def _run(self, tmp_path, registry, repository, production="owner/repo"):
+        return _run_step(
+            tmp_path,
+            VALIDATE_QUARANTINE,
+            {
+                "QUARANTINE_REGISTRY": registry,
+                "QUARANTINE_REPOSITORY": repository,
+                "PRODUCTION_REPOSITORY": production,
+            },
+        )
+
+    def test_ghcr_with_quarantine_namespace_is_allowed(self, tmp_path):
+        result = self._run(tmp_path, "ghcr.io", "owner/repo-quarantine")
+        assert result.returncode == 0, result.stderr
+
+    def test_ghcr_without_quarantine_suffix_is_rejected(self, tmp_path):
+        result = self._run(tmp_path, "ghcr.io", "owner/repo")
+        assert result.returncode != 0
+        assert "QUARANTINE_INVALID" in result.stderr
+
+    def test_same_repository_namespace_is_always_rejected(self, tmp_path):
+        result = self._run(tmp_path, "quay.io", "owner/repo")
+        assert result.returncode != 0
+
+    def test_distinct_host_and_namespace_is_allowed(self, tmp_path):
+        result = self._run(tmp_path, "quay.io", "sandbox/repo-quarantine")
+        assert result.returncode == 0, result.stderr
+
+    def test_empty_configuration_is_rejected(self, tmp_path):
+        assert self._run(tmp_path, "", "owner/repo-quarantine").returncode != 0
+        assert self._run(tmp_path, "ghcr.io", "").returncode != 0

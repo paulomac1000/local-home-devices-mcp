@@ -148,11 +148,28 @@ jobs:
         env:
           QUARANTINE_REGISTRY: ${{ vars.MCP_QUARANTINE_REGISTRY }}
           QUARANTINE_REPOSITORY: ${{ vars.MCP_QUARANTINE_REPOSITORY }}
+          PRODUCTION_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
           test -n "$QUARANTINE_REGISTRY"
           test -n "$QUARANTINE_REPOSITORY"
-          test "${QUARANTINE_REGISTRY,,}" != "ghcr.io"
+          # Quarantine isolation contract: the candidate-executing job must
+          # never hold production publication authority.
+          #  - a distinct registry host: allowed when the namespace differs.
+          #  - ghcr.io: allowed ONLY with the fleet-sanctioned separate
+          #    credential-scoped *-quarantine repository namespace and its own
+          #    credentials (never the production repository or GITHUB_TOKEN).
+          if [ "${QUARANTINE_REGISTRY,,}" = "ghcr.io" ]; then
+            case "${QUARANTINE_REPOSITORY,,}" in
+              *-quarantine) ;;
+              *)
+                echo "QUARANTINE_INVALID: ghcr.io quarantine must use a distinct *-quarantine repository namespace" >&2
+                exit 1
+                ;;
+            esac
+          fi
+          test "${QUARANTINE_REPOSITORY,,}" != "${PRODUCTION_REPOSITORY,,}"
+          echo "quarantine target: ${QUARANTINE_REGISTRY}/${QUARANTINE_REPOSITORY}"
       - name: Log in only to isolated quarantine registry
         uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4
         with:
