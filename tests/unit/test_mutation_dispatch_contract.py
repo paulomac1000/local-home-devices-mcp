@@ -218,20 +218,96 @@ class TestTransportDispatchEdgeCases:
             server.shutdown()
 
     def test_cancellation_during_read_is_ambiguous_not_refused(self):
-        """Cancellation after dispatch must not look like a clean refusal."""
+        """Deterministic: cancel only after the request reached the handler."""
         import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+        arrived = threading.Event()
         release = threading.Event()
 
-        def body(handler):
-            handler.send_response(200)
-            handler.send_header("Content-Length", "30")
-            handler.end_headers()
-            handler.wfile.flush()
-            release.wait(timeout=5)
+        class _Device(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
 
-        server, port = self._serve(body)
+            def do_GET(self):
+                arrived.set()
+                self.send_response(200)
+                self.send_header("Content-Length", "30")
+                self.end_headers()
+                self.wfile.flush()
+                release.wait(timeout=10)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Device)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.server_address[1]
         cancel = threading.Event()
+        try:
+            session = _DeviceHttpSession(
+                f"http://127.0.0.1:{port}",
+                default_timeout=10,
+                max_retries=0,
+                cancel_event=cancel,
+            )
+            errors: list[DeviceConnectionError] = []
+
+            def run():
+                try:
+                    session.get_json("/cm?cmnd=SetChannel%20207%201", mutating=True)
+                except DeviceConnectionError as exc:
+                    errors.append(exc)
+
+            worker = threading.Thread(target=run)
+            worker.start()
+            assert arrived.wait(timeout=10), "request never reached the device"
+            cancel.set()
+            release.set()
+            worker.join(timeout=10)
+            assert not worker.is_alive()
+            assert errors, "expected a transport failure"
+            assert errors[0].request_dispatched is True
+        finally:
+            release.set()
+            server.shutdown()
+
+    def test_cancellation_between_lock_boundaries_never_dispatches(self):
+        """F01: cancel between tracking and dispatch aborts before sending."""
+        import threading
+        import time
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        from local_home_devices_mcp.config import Settings
+        from local_home_devices_mcp.policy import (
+            InvocationContext,
+            Principal,
+            _current_context,
+        )
+
+        hits: list[str] = []
+
+        class _Device(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                hits.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", "1")
+                self.end_headers()
+                self.wfile.write(b"1")
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Device)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.server_address[1]
+        cancel = threading.Event()
+        context = InvocationContext(
+            principal=Principal("inv", frozenset({"devices:read"}), "test"),
+            request_id="req_race",
+            deadline=time.monotonic() + 30,
+            settings=Settings.for_mock(),
+            operation_kind="write",
+            target=None,
+        )
+        token = _current_context.set(context)
         try:
             session = _DeviceHttpSession(
                 f"http://127.0.0.1:{port}",
@@ -239,13 +315,29 @@ class TestTransportDispatchEdgeCases:
                 max_retries=0,
                 cancel_event=cancel,
             )
-            # Cancel shortly after the request is in flight.
-            threading.Timer(0.2, cancel.set).start()
+            original = session._check_operation
+
+            def hook(deadline, request_dispatched=False):
+                # The first check observed after tracking is established but
+                # before dispatch is marked is exactly the unprotected window
+                # the final-lock recheck must close: land the cancellation
+                # there, before the check runs.
+                if (
+                    context.mutation_dispatch_tracked
+                    and not context.mutation_dispatched
+                    and not cancel.is_set()
+                ):
+                    cancel.set()
+                return original(deadline, request_dispatched)
+
+            session._check_operation = hook  # type: ignore[method-assign]
             with pytest.raises(DeviceConnectionError) as excinfo:
                 session.get_json("/cm?cmnd=SetChannel%20207%201", mutating=True)
-            assert excinfo.value.request_dispatched is True
+            assert excinfo.value.request_dispatched is False
+            assert context.mutation_dispatched is False
+            assert hits == [], f"mutation was sent after cancellation: {hits}"
         finally:
-            release.set()
+            _current_context.reset(token)
             server.shutdown()
 
     def test_deadline_expiry_after_dispatch_is_ambiguous(self):
@@ -499,4 +591,61 @@ class TestDispatchFlagOrdering:
             assert context.mutation_dispatched is True
         finally:
             _current_context.reset(token)
+            server.shutdown()
+
+
+class TestMalformedRedirectMapping:
+    """F06: a malformed redirect target is a typed transport error."""
+
+    def test_invalid_redirect_port_raises_typed_error(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class _Device(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:not-a-port/status")
+                self.end_headers()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Device)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.server_address[1]
+        try:
+            session = _DeviceHttpSession(
+                f"http://127.0.0.1:{port}", default_timeout=5, max_retries=0
+            )
+            with pytest.raises(DeviceConnectionError) as excinfo:
+                session.get_json("/cm?cmnd=Status%205")
+            assert "malformed" in str(excinfo.value)
+            assert excinfo.value.request_dispatched is True
+        finally:
+            server.shutdown()
+
+    def test_malformed_redirect_never_becomes_unhandled_valueerror(self):
+        """The typed error is what optional discovery probes catch."""
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class _Device(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", "http://[::bad/status")
+                self.end_headers()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Device)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.server_address[1]
+        try:
+            session = _DeviceHttpSession(
+                f"http://127.0.0.1:{port}", default_timeout=5, max_retries=0
+            )
+            with pytest.raises(DeviceConnectionError):
+                session.get_text("/cm?cmnd=Status%205")
+        finally:
             server.shutdown()

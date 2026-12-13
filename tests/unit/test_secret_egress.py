@@ -191,10 +191,13 @@ class TestOpenHASPConfigProjection:
         assert "config" not in parsed["data"]
         assert projection["fields"]["gui"]["bckl"] == 255
         assert projection["fields"]["mqtt"]["name"] == "OpenHASP_Test"
+        # Only schema-owned section names are echoed (F02); device-supplied
+        # names - top-level or nested - are counted, never copied.
         assert "wifi" in projection["omitted_keys"]
-        assert "custom_plugin_credential_field" in projection["omitted_keys"]
-        assert "mqtt.pass" in projection["omitted_keys"]
-        assert "mqtt.user" in projection["omitted_keys"]
+        assert "custom_plugin_credential_field" not in projection["omitted_keys"]
+        assert "mqtt.pass" not in projection["omitted_keys"]
+        assert "mqtt.user" not in projection["omitted_keys"]
+        assert projection["omitted_count"] >= 6
         assert projection["sections_present"] == ["hasp", "gui", "mqtt"]
 
     def test_projection_blocks_even_when_sanitizer_disabled(self):

@@ -15,6 +15,7 @@ Covered:
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import subprocess
@@ -36,33 +37,47 @@ set -euo pipefail
 state="$SHIM_STATE/registry"
 mkdir -p "$state"
 case "$1" in
-  buildx)
+  buildx) shift ;;
+  *) exit 2 ;;
+esac
+case "$1" in
+  imagetools) shift ;;
+  *) exit 2 ;;
+esac
+case "$1" in
+  inspect)
     shift
-    case "$1" in
-      imagetools)
-        shift
-        case "$1" in
-          inspect)
-            ref="$2"
-            f="$state/$(echo "$ref" | tr '/:' '__')"
-            if [[ -f "$f" ]]; then cat "$f"; else exit 1; fi
-            ;;
-          create)
-            ref=""
-            for arg in "$@"; do
-              if [[ "$arg" == "--tag" ]]; then next_is_tag=1; continue; fi
-              if [[ "${next_is_tag:-0}" == "1" ]]; then ref="$arg"; next_is_tag=0; fi
-            done
-            src="${@: -1}"
-            digest="${src##*@}"
-            f="$state/$(echo "$ref" | tr '/:' '__')"
-            printf '%s' "$digest" > "$f"
-            ;;
-          *) exit 2 ;;
-        esac
-        ;;
-      *) exit 2 ;;
-    esac
+    ref="$1"
+    f="$state/$(echo "$ref" | tr '/:' '__')"
+    if [[ -n "${SHIM_INSPECT_ERROR:-}" ]]; then
+      echo "unauthorized: authentication required" >&2
+      exit 1
+    fi
+    if [[ -n "${SHIM_POST_VERIFY_ERROR:-}" ]]; then
+      if grep -qx "$ref" "$state/.created_by_us" 2>/dev/null; then
+        echo "network timeout" >&2
+        exit 1
+      fi
+    fi
+    if [[ -f "$f" ]]; then cat "$f"; else echo "ERROR: ${ref}: not found" >&2; exit 1; fi
+    ;;
+  create)
+    shift
+    src="${@: -1}"
+    digest="${src##*@}"
+    ref=""
+    args=("$@")
+    i=0
+    while [[ $i -lt ${#args[@]} ]]; do
+      if [[ "${args[$i]}" == "--tag" ]]; then
+        ref="${args[$((i + 1))]}"
+        i=$((i + 2))
+      else
+        i=$((i + 1))
+      fi
+    done
+    printf '%s' "$digest" > "$state/$(echo "$ref" | tr '/:' '__')"
+    echo "$ref" >> "$state/.created_by_us"
     ;;
   *) exit 2 ;;
 esac
@@ -73,38 +88,83 @@ set -euo pipefail
 state="$SHIM_STATE/github"
 mkdir -p "$state"
 if [[ "$1" == "api" ]]; then
-  tag="${2##*/}"
-  f="$state/tag_$(echo "$tag" | tr '/:' '__')"
-  if [[ -f "$f" ]]; then cat "$f"; else echo "gh: Not Found" >&2; exit 1; fi
+  path="$2"
+  if [[ -n "${SHIM_GH_API_ERROR:-}" ]]; then
+    echo "gh: HTTP 500" >&2
+    exit 1
+  fi
+  case "$path" in
+    */git/refs/tags/*)
+      tag="${path##*/}"
+      f="$state/tagref_$tag"
+      if [[ -f "$f" ]]; then cat "$f"; else echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
+      ;;
+    */git/tags/*)
+      sha="${path##*/}"
+      f="$state/tagobj_$sha"
+      if [[ -f "$f" ]]; then cat "$f"; else echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
+      ;;
+    *) echo "gh: unsupported api path $path" >&2; exit 2 ;;
+  esac
 elif [[ "$1" == "release" ]]; then
   shift
   case "$1" in
     view)
       tag="$2"
-      f="$state/rel_$(echo "$tag" | tr '/:' '__')"
-if [[ -f "$f" ]]; then
-  case "${*: -1}" in
-    .body) cat "$f" ;;
-    *) cat "$f" ;;
-  esac
-else exit 1; fi
+      f="$state/rel_$tag"
+      if [[ -f "$f" ]]; then cat "$f"; else echo "gh: release not found" >&2; exit 1; fi
       ;;
     create)
       tag="$2"
       notes=""
+      shift 2
       while [[ $# -gt 0 ]]; do
         case "$1" in
           --notes-file) notes="$2"; shift 2 ;;
           *) shift ;;
         esac
       done
-      f="$state/rel_$(echo "$tag" | tr '/:' '__')"
-      cp "$notes" "$f"
+      body="$(cat "$notes")"
+      python3 - "$tag" "$body" "$state/rel_$tag" <<'PY'
+import json, sys
+tag, body, out = sys.argv[1], sys.argv[2], sys.argv[3]
+json.dump({"tagName": tag, "isDraft": False, "isPrerelease": False, "body": body}, open(out, "w"))
+PY
       ;;
-    *) exit 2 ;;
+    *) echo "unsupported gh invocation: $*" >&2; exit 2 ;;
   esac
 else
   echo "unsupported gh invocation: $*" >&2
+  exit 2
+fi
+"""
+
+
+SKOPEO_SHIM = """#!/usr/bin/env bash
+set -euo pipefail
+state="$SHIM_STATE/registry"
+mkdir -p "$state"
+if [[ "$1" == "inspect" ]]; then
+  src="${@: -1}"
+  digest="${src##*@}"
+  if [[ -n "${SHIM_SKOPEO_ERROR:-}" ]]; then echo "unauthorized" >&2; exit 1; fi
+  printf '%s' "$digest"
+elif [[ "$1" == "copy" ]]; then
+  src=""
+  dest="${@: -1}"
+  for arg in "$@"; do
+    case "$arg" in
+      docker://*@sha256:*) src="$arg" ;;
+    esac
+  done
+  if [[ -z "$src" ]]; then echo "no source" >&2; exit 1; fi
+  digest="${src##*@}"
+  ref="${dest#docker://}"
+  if [[ -n "${SHIM_SKOPEO_COPY_ERROR:-}" ]]; then echo "copy failed" >&2; exit 1; fi
+  printf '%s' "$digest" > "$state/$(echo "$ref" | tr '/:' '__')"
+  echo "$ref" >> "$state/.created_by_us"
+  printf '%s\n' "$*" >> "$state/.copy_args"
+else
   exit 2
 fi
 """
@@ -123,7 +183,7 @@ def _workflow_scripts() -> dict[str, str]:
 def _make_env(tmp_path: Path) -> dict[str, str]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
-    for name, body in (("docker", DOCKER_SHIM), ("gh", GH_SHIM)):
+    for name, body in (("docker", DOCKER_SHIM), ("gh", GH_SHIM), ("skopeo", SKOPEO_SHIM)):
         path = bin_dir / name
         path.write_text(body)
         path.chmod(path.stat().st_mode | stat.S_IEXEC)
@@ -161,6 +221,8 @@ def _promote_env(**overrides) -> dict[str, str]:
         "RELEASE_TAG": "v2.0.0",
         "GITHUB_REPOSITORY": "owner/repo",
         "GITHUB_OUTPUT": "/dev/null",
+        "QUARANTINE_AUTHFILE": "/dev/null",
+        "PRODUCTION_AUTHFILE": "/dev/null",
     }
     base.update(overrides)
     return base
@@ -218,6 +280,68 @@ class TestPromotionIdentity:
         assert "ghcr.io_owner_repo_latest" not in names
 
 
+class TestRegistryObservationStates:
+    """F03: only a CONFIRMED absent reference may be created."""
+
+    def test_inspection_error_aborts_without_writing(self, tmp_path):
+        _seed_ref(tmp_path, f"ghcr.io/owner/repo:sha-{REVISION}", OTHER_DIGEST)
+        result = _run_step(tmp_path, PROMOTE, _promote_env(SHIM_INSPECT_ERROR="1"))
+        assert result.returncode == 1
+        assert "REF_UNOBSERVABLE" in result.stderr
+        # The pre-existing conflicting reference was NOT overwritten.
+        ref = tmp_path / "state" / "registry" / ("ghcr.io_owner_repo_sha-" + REVISION)
+        assert ref.read_text() == OTHER_DIGEST
+
+    def test_post_write_verification_failure_aborts(self, tmp_path):
+        result = _run_step(tmp_path, PROMOTE, _promote_env(SHIM_POST_VERIFY_ERROR="1"))
+        assert result.returncode == 1
+        assert "REF_UNVERIFIED" in result.stderr
+
+    def test_confirmed_absent_still_creates(self, tmp_path):
+        result = _run_step(tmp_path, PROMOTE, _promote_env())
+        assert result.returncode == 0, result.stderr
+
+    def test_confirmed_present_match_is_idempotent(self, tmp_path):
+        _seed_ref(tmp_path, f"ghcr.io/owner/repo:sha-{REVISION}", DIGEST)
+        _seed_ref(tmp_path, "ghcr.io/owner/repo:2.0.0", DIGEST)
+        _seed_ref(tmp_path, "ghcr.io/owner/repo:latest", DIGEST)
+        result = _run_step(tmp_path, PROMOTE, _promote_env())
+        assert result.returncode == 0, result.stderr
+        assert "idempotent" in result.stdout
+
+    def test_confirmed_conflict_still_fails(self, tmp_path):
+        _seed_ref(tmp_path, f"ghcr.io/owner/repo:sha-{REVISION}", OTHER_DIGEST)
+        result = _run_step(tmp_path, PROMOTE, _promote_env())
+        assert result.returncode == 1
+        assert "REF_CONFLICT" in result.stderr
+
+
+NOTES = "Breaking hardening release.\n"
+NOTES_SHA = "0" * 64
+
+
+def _write_notes(tmp_path: Path, body: str = NOTES, sha: str = NOTES_SHA) -> None:
+    (tmp_path / "release-notes.md").write_text(body)
+
+
+def _seed_tagref(tmp_path: Path, tag: str, payload: dict) -> None:
+    github = tmp_path / "state" / "github"
+    github.mkdir(parents=True, exist_ok=True)
+    (github / f"tagref_{tag}").write_text(json.dumps(payload))
+
+
+def _seed_tagobj(tmp_path: Path, sha: str, payload: dict) -> None:
+    github = tmp_path / "state" / "github"
+    github.mkdir(parents=True, exist_ok=True)
+    (github / f"tagobj_{sha}").write_text(json.dumps(payload))
+
+
+def _seed_release(tmp_path: Path, tag: str, payload: dict) -> None:
+    github = tmp_path / "state" / "github"
+    github.mkdir(parents=True, exist_ok=True)
+    (github / f"rel_{tag}").write_text(json.dumps(payload))
+
+
 class TestReleaseCreation:
     def _release_env(self, **overrides) -> dict[str, str]:
         base = {
@@ -227,43 +351,221 @@ class TestReleaseCreation:
             "VERSION": "2.0.0",
             "IMAGE_DIGEST": DIGEST,
             "IMAGE_NAME": "ghcr.io/owner/repo",
+            "NOTES_SHA256": NOTES_SHA,
         }
         base.update(overrides)
         return base
 
-    def _changelog(self, tmp_path: Path) -> None:
-        (tmp_path / "CHANGELOG.md").write_text(
-            "# Changelog\n\n## [2.0.0] - 2026-01-01\n\nBreaking hardening release.\n\n"
-            "## [1.5.0] - 2025-01-01\n\nOld notes.\n"
-        )
-
-    def test_release_created_with_exact_identities(self, tmp_path):
-        self._changelog(tmp_path)
+    def test_lightweight_tag_creates_release_with_bound_notes(self, tmp_path):
+        _write_notes(tmp_path)
+        _seed_tagref(tmp_path, "v2.0.0", {"object": {"type": "commit", "sha": REVISION}})
         result = _run_step(tmp_path, RELEASE, self._release_env())
         assert result.returncode == 0, result.stderr
-        body = (tmp_path / "state" / "github" / "rel_v2.0.0").read_text()
-        assert "Breaking hardening release." in body
+        body = json.loads((tmp_path / "state" / "github" / "rel_v2.0.0").read_text())["body"]
+        assert NOTES.strip() in body
         assert REVISION in body
         assert DIGEST in body
-        assert "Old notes." not in body
+        assert NOTES_SHA in body
 
-    def test_existing_release_is_idempotent(self, tmp_path):
-        self._changelog(tmp_path)
-        assert _run_step(tmp_path, RELEASE, self._release_env()).returncode == 0
-        second = _run_step(tmp_path, RELEASE, self._release_env())
-        assert second.returncode == 0, second.stderr
-        assert "already exists" in second.stdout
+    def test_annotated_tag_chain_dereferences_to_commit(self, tmp_path):
+        _write_notes(tmp_path)
+        _seed_tagref(tmp_path, "v2.0.0", {"object": {"type": "tag", "sha": "obj1"}})
+        _seed_tagobj(tmp_path, "obj1", {"object": {"type": "tag", "sha": "obj2"}})
+        _seed_tagobj(tmp_path, "obj2", {"object": {"type": "commit", "sha": REVISION}})
+        result = _run_step(tmp_path, RELEASE, self._release_env())
+        assert result.returncode == 0, result.stderr
 
-    def test_conflicting_tag_target_fails_closed(self, tmp_path):
-        self._changelog(tmp_path)
-        github = tmp_path / "state" / "github"
-        github.mkdir(parents=True, exist_ok=True)
-        (github / "tag_v2.0.0").write_text("f" * 40)
+    def test_annotated_tag_wrong_commit_conflicts(self, tmp_path):
+        _write_notes(tmp_path)
+        _seed_tagref(tmp_path, "v2.0.0", {"object": {"type": "tag", "sha": "obj1"}})
+        _seed_tagobj(tmp_path, "obj1", {"object": {"type": "commit", "sha": "f" * 40}})
         result = _run_step(tmp_path, RELEASE, self._release_env())
         assert result.returncode == 1
         assert "TAG_CONFLICT" in result.stderr
+
+    def test_missing_tag_refuses_release(self, tmp_path):
+        _write_notes(tmp_path)
+        result = _run_step(tmp_path, RELEASE, self._release_env())
+        assert result.returncode == 1
+        assert "TAG_MISSING" in result.stderr
+
+    def test_unobservable_tag_refuses_mutation(self, tmp_path):
+        _write_notes(tmp_path)
+        result = _run_step(tmp_path, RELEASE, self._release_env(SHIM_GH_API_ERROR="1"))
+        assert result.returncode == 1
+        assert "TAG_UNOBSERVABLE" in result.stderr
+        assert not (tmp_path / "state" / "github" / "rel_v2.0.0").exists()
+
+    def test_existing_release_converges_and_must_be_published(self, tmp_path):
+        _write_notes(tmp_path)
+        _seed_tagref(tmp_path, "v2.0.0", {"object": {"type": "commit", "sha": REVISION}})
+        _seed_release(
+            tmp_path,
+            "v2.0.0",
+            {
+                "tagName": "v2.0.0",
+                "isDraft": False,
+                "isPrerelease": False,
+                "body": f"{NOTES}\n{REVISION} {DIGEST} {NOTES_SHA}",
+            },
+        )
+        result = _run_step(tmp_path, RELEASE, self._release_env())
+        assert result.returncode == 0, result.stderr
+        assert "already exists" in result.stdout
+
+    def test_draft_release_is_not_accepted(self, tmp_path):
+        _write_notes(tmp_path)
+        _seed_tagref(tmp_path, "v2.0.0", {"object": {"type": "commit", "sha": REVISION}})
+        _seed_release(
+            tmp_path,
+            "v2.0.0",
+            {
+                "tagName": "v2.0.0",
+                "isDraft": True,
+                "isPrerelease": False,
+                "body": f"{REVISION} {DIGEST} {NOTES_SHA}",
+            },
+        )
+        result = _run_step(tmp_path, RELEASE, self._release_env())
+        assert result.returncode != 0
 
     def test_sha_dispatch_creates_no_release(self, tmp_path):
         result = _run_step(tmp_path, RELEASE, self._release_env(RELEASE_TAG=""))
         assert result.returncode == 0, result.stderr
         assert not (tmp_path / "state" / "github" / "rel_v2.0.0").exists()
+
+
+RENDER = "Render release notes from the validated revision"
+VERIFY_NOTES = "Verify transferred release notes integrity"
+
+
+class TestReleaseNotesRendering:
+    """F05: notes are rendered from the validated revision and transferred as data."""
+
+    def _changelog(self, tmp_path: Path, body: str) -> None:
+        (tmp_path / "CHANGELOG.md").write_text(body)
+
+    def _run_render(self, tmp_path: Path, version: str = "2.0.0"):
+        output = tmp_path / "gh_output"
+        output.write_text("")
+        result = _run_step(tmp_path, RENDER, {"VERSION": version, "GITHUB_OUTPUT": str(output)})
+        return result, output
+
+    def test_renders_only_the_release_section(self, tmp_path):
+        self._changelog(
+            tmp_path,
+            "# Changelog\n\n## [2.0.0] - 2026-01-01\n\nBreaking hardening.\n\n"
+            "## [1.5.0] - 2025-01-01\n\nOld notes.\n",
+        )
+        result, output = self._run_render(tmp_path)
+        assert result.returncode == 0, result.stderr
+        notes = (tmp_path / "release-notes.md").read_text()
+        assert "Breaking hardening." in notes
+        assert "Old notes." not in notes
+        assert "notes_sha256=" in output.read_text()
+
+    def test_ambiguous_sections_fail_closed(self, tmp_path):
+        self._changelog(
+            tmp_path,
+            "## [2.0.0] - 2026-01-01\n\nfirst\n\n## [2.0.0] - 2026-02-01\n\nsecond\n",
+        )
+        result, _ = self._run_render(tmp_path)
+        assert result.returncode != 0
+        assert "ambiguous" in result.stderr.lower()
+
+    def test_missing_section_uses_bounded_fallback(self, tmp_path):
+        self._changelog(tmp_path, "# Changelog\n\n## [1.0.0] - 2025-01-01\n\nold\n")
+        result, _ = self._run_render(tmp_path)
+        assert result.returncode == 0, result.stderr
+        notes = (tmp_path / "release-notes.md").read_text()
+        assert notes.strip()
+        assert "CHANGELOG.md" in notes
+
+    def test_transfer_integrity_accepts_matching_digest(self, tmp_path):
+        (tmp_path / "release-notes.md").write_text("notes body\n")
+        digest = subprocess.run(
+            ["sha256sum", "release-notes.md"], cwd=tmp_path, capture_output=True, text=True
+        ).stdout.split()[0]
+        result = _run_step(tmp_path, VERIFY_NOTES, {"EXPECTED_NOTES_SHA256": digest})
+        assert result.returncode == 0, result.stderr
+
+    def test_transfer_integrity_rejects_mismatch(self, tmp_path):
+        (tmp_path / "release-notes.md").write_text("notes body\n")
+        result = _run_step(tmp_path, VERIFY_NOTES, {"EXPECTED_NOTES_SHA256": "0" * 64})
+        assert result.returncode != 0
+
+    def test_transfer_integrity_rejects_empty_notes(self, tmp_path):
+        (tmp_path / "release-notes.md").write_text("")
+        digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        result = _run_step(tmp_path, VERIFY_NOTES, {"EXPECTED_NOTES_SHA256": digest})
+        assert result.returncode != 0
+
+
+VALIDATE_QUARANTINE = "Validate isolated quarantine registry configuration"
+
+
+class TestQuarantineIsolationGuard:
+    """The quarantine namespace contract permits the fleet ghcr pattern only."""
+
+    def _run(self, tmp_path, registry, repository, production="owner/repo"):
+        return _run_step(
+            tmp_path,
+            VALIDATE_QUARANTINE,
+            {
+                "QUARANTINE_REGISTRY": registry,
+                "QUARANTINE_REPOSITORY": repository,
+                "PRODUCTION_REPOSITORY": production,
+            },
+        )
+
+    def test_ghcr_with_quarantine_namespace_is_allowed(self, tmp_path):
+        result = self._run(tmp_path, "ghcr.io", "owner/repo-quarantine")
+        assert result.returncode == 0, result.stderr
+
+    def test_ghcr_without_quarantine_suffix_is_rejected(self, tmp_path):
+        result = self._run(tmp_path, "ghcr.io", "owner/repo")
+        assert result.returncode != 0
+        assert "QUARANTINE_INVALID" in result.stderr
+
+    def test_same_repository_namespace_is_always_rejected(self, tmp_path):
+        result = self._run(tmp_path, "quay.io", "owner/repo")
+        assert result.returncode != 0
+
+    def test_distinct_host_and_namespace_is_allowed(self, tmp_path):
+        result = self._run(tmp_path, "quay.io", "sandbox/repo-quarantine")
+        assert result.returncode == 0, result.stderr
+
+    def test_empty_configuration_is_rejected(self, tmp_path):
+        assert self._run(tmp_path, "", "owner/repo-quarantine").returncode != 0
+        assert self._run(tmp_path, "ghcr.io", "").returncode != 0
+
+
+class TestPromotionCredentialSides:
+    """N4: quarantine->production uses the quarantine source credential;
+    production->production (latest) uses production credentials on both sides."""
+
+    def test_latest_copy_uses_production_authfile_on_both_sides(self, tmp_path):
+        q = str(tmp_path / "quarantine-auth.json")
+        p = str(tmp_path / "production-auth.json")
+        result = _run_step(
+            tmp_path, PROMOTE, _promote_env(QUARANTINE_AUTHFILE=q, PRODUCTION_AUTHFILE=p)
+        )
+        assert result.returncode == 0, result.stderr
+        lines = (tmp_path / "state" / "registry" / ".copy_args").read_text().splitlines()
+        latest = [line for line in lines if line.endswith(":latest")]
+        assert len(latest) == 1, lines
+        assert f"--src-authfile {p}" in latest[0]
+        assert f"--dest-authfile {p}" in latest[0]
+
+    def test_quarantine_to_production_copy_uses_quarantine_source_credential(self, tmp_path):
+        q = str(tmp_path / "quarantine-auth.json")
+        p = str(tmp_path / "production-auth.json")
+        result = _run_step(
+            tmp_path, PROMOTE, _promote_env(QUARANTINE_AUTHFILE=q, PRODUCTION_AUTHFILE=p)
+        )
+        assert result.returncode == 0, result.stderr
+        lines = (tmp_path / "state" / "registry" / ".copy_args").read_text().splitlines()
+        immutable = [line for line in lines if "sha-" in line]
+        assert immutable
+        assert f"--src-authfile {q}" in immutable[0]
+        assert f"--dest-authfile {p}" in immutable[0]

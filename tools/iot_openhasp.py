@@ -6,7 +6,6 @@ Discovery, diagnostics, control, and file management for OpenHASP panels.
 Uses raw TCP for Telnet (NOT telnetlib) and HTTP for config/files.
 """
 
-import re
 import time
 from typing import Any
 
@@ -63,9 +62,25 @@ _OPENHASP_CONFIG_SAFE_FIELDS: dict[str, set[str]] = {
     "gui": {"bckl", "bcklinv", "idle1", "idle2"},
     "mqtt": {"name"},
 }
-# Omission metadata is untrusted: only well-formed key names are echoed
-# (CR-04); anything else is counted but never rendered.
-_SAFE_OMISSION_NAME = re.compile(r"^[a-z0-9_.-]{1,64}$")
+# Omission metadata is untrusted device input. ONLY these fixed, schema-owned
+# section names may be echoed; every other top-level name and every nested
+# leaf name is counted without being copied, because a device-supplied key
+# name can itself carry secret material (F02 / PRRT_kwDOSSqfeM7DXZMH).
+_KNOWN_OMISSION_SECTIONS = frozenset(
+    {
+        "hasp",
+        "gui",
+        "mqtt",
+        "http",
+        "telnet",
+        "wifi",
+        "datetime",
+        "pages",
+        "debug",
+        "filesystem",
+        "upgrade",
+    }
+)
 _MQTT_NAME_MAX_CHARS = 128
 _GUI_LEAF_MIN = -32768
 _GUI_LEAF_MAX = 65535
@@ -95,9 +110,12 @@ def _safe_projection_leaf(section: str, value: Any) -> Any | None:
     return None
 
 
-def _safe_omission_name(candidate: str) -> str | None:
-    """Return a bounded, non-sensitive omission name or None to suppress it."""
-    return candidate if _SAFE_OMISSION_NAME.fullmatch(candidate) else None
+def _safe_omission_section(candidate: str) -> str | None:
+    """Return a known schema section name or None to suppress it (F02).
+
+    Nested leaf names are never echoed at all.
+    """
+    return candidate if candidate in _KNOWN_OMISSION_SECTIONS else None
 
 
 # Functional sections whose presence is reported without any of their
@@ -128,7 +146,7 @@ def _project_safe_config(config: Any) -> dict[str, Any] | None:
             sections_present.append(normalized)
         if normalized not in _OPENHASP_CONFIG_SAFE_FIELDS:
             omitted_count += 1
-            safe_name = _safe_omission_name(normalized)
+            safe_name = _safe_omission_section(normalized)
             if safe_name is not None:
                 omitted.append(safe_name)
             continue
@@ -142,10 +160,8 @@ def _project_safe_config(config: Any) -> dict[str, Any] | None:
                 else:
                     fields.setdefault(normalized, {})[sub_key] = leaf
             else:
+                # Nested names are device-controlled and never echoed.
                 omitted_count += 1
-                safe_sub = _safe_omission_name(sub_normalized)
-                if safe_sub is not None:
-                    omitted.append(f"{normalized}.{safe_sub}")
     return {
         "mode": "allowlist",
         "fields": fields,

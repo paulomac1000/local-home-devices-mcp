@@ -64,10 +64,19 @@ def test_release_uses_quarantine_digest_and_non_executing_publisher() -> None:
     validate, publisher = workflow.split("\n  publish:\n", 1)
     assert "environment: release" in publisher
     assert "MCP_QUARANTINE_REGISTRY" in validate
-    assert 'test "${QUARANTINE_REGISTRY,,}" != "ghcr.io"' in validate
+    # Fleet-sanctioned quarantine isolation contract: ghcr.io is permitted as
+    # the quarantine host ONLY with a distinct *-quarantine namespace; any
+    # host must differ from the production namespace. The enforceable guard
+    # (not just a comment) must be present.
+    assert "QUARANTINE_INVALID: ghcr.io quarantine must use a distinct" in validate
+    assert 'test "${QUARANTINE_REPOSITORY,,}" != "${PRODUCTION_REPOSITORY,,}"' in validate
     assert "docker load" in validate
     assert "Smoke-test exact quarantined registry digest" in validate
-    assert "docker buildx imagetools create" in publisher
+    # Promotion preserves the tested manifest digest through per-side
+    # credentials (no same-host docker-login overwrite, no candidate bytes).
+    assert "skopeo copy --all --preserve-digests" in publisher
+    assert "--src-authfile" in publisher
+    assert "--dest-authfile" in publisher
     assert "docker load" not in publisher
     assert "docker run" not in publisher
     assert "actions/checkout" not in publisher
