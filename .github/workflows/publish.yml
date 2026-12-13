@@ -256,7 +256,9 @@ jobs:
           EXPECTED_DIGEST: ${{ needs.validate.outputs.quarantine_digest }}
         run: |
           set -euo pipefail
-          source_ref="$QUARANTINE_REGISTRY/$QUARANTINE_REPOSITORY:sha-$REVISION@$EXPECTED_DIGEST"
+          # skopeo does not accept tag@digest references; the digest is the
+          # immutable identity, so reference the repository by digest only.
+          source_ref="$QUARANTINE_REGISTRY/$QUARANTINE_REPOSITORY@$EXPECTED_DIGEST"
           digest="$(skopeo inspect --authfile "$QUARANTINE_AUTHFILE" --format '{{.Digest}}' "docker://$source_ref")"
           test "$digest" = "$EXPECTED_DIGEST"
       - name: Log in to production GHCR (inspection/verification only)
@@ -296,7 +298,9 @@ jobs:
           set -euo pipefail
           [[ "$EXPECTED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
           repository="ghcr.io/${GITHUB_REPOSITORY,,}"
-          source_ref="$QUARANTINE_REGISTRY/$QUARANTINE_REPOSITORY:sha-$REVISION@$EXPECTED_DIGEST"
+          # skopeo does not accept tag@digest references; the digest is the
+          # immutable identity, so reference the repository by digest only.
+          source_ref="$QUARANTINE_REGISTRY/$QUARANTINE_REPOSITORY@$EXPECTED_DIGEST"
 
           # Registry observation is a three-state contract (F03):
           #   rc 0 -> present (digest printed)

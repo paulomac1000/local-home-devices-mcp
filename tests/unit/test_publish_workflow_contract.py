@@ -587,6 +587,6 @@ class TestMaskedOutputWiring:
         assert "QUARANTINE_REGISTRY" in env
         assert "QUARANTINE_REPOSITORY" in env
         assert (
-            'source_ref="$QUARANTINE_REGISTRY/$QUARANTINE_REPOSITORY:sha-$REVISION@$EXPECTED_DIGEST"'
+            'source_ref="$QUARANTINE_REGISTRY/$QUARANTINE_REPOSITORY@$EXPECTED_DIGEST"'
             in promote["run"]
         )
