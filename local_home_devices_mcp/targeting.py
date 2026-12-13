@@ -81,8 +81,26 @@ def _fingerprint(device: Mapping[str, Any]) -> str:
     return hashlib.sha256("|".join(parts).encode()).hexdigest()
 
 
+def _explicit_target_id(device: Mapping[str, Any]) -> str:
+    """Return the declared target id, treating null/blank as absent (CR-03)."""
+    raw = device.get("target_id")
+    return "" if raw is None else str(raw).strip()
+
+
+def _safe_target_id(device: Mapping[str, Any]) -> str | None:
+    """Return the stable target id, or None for an unidentifiable record.
+
+    CR-02: an invalid identity fails closed for that record only; it must
+    never abort resolution of other valid devices.
+    """
+    try:
+        return target_id_for(device)
+    except TargetError:
+        return None
+
+
 def target_id_for(device: Mapping[str, Any]) -> str:
-    explicit = str(device.get("target_id", "")).strip()
+    explicit = _explicit_target_id(device)
     return explicit or f"dev_{_fingerprint(device)[:20]}"
 
 
@@ -122,7 +140,12 @@ def resolve_exact_target(
     normalized = normalize_selector(selector)
     records = list(devices)
     if allowed_target_ids is not None:
-        records = [record for record in records if target_id_for(record) in allowed_target_ids]
+        records = [
+            record
+            for record in records
+            if (record_id := _safe_target_id(record)) is not None
+            and record_id in allowed_target_ids
+        ]
 
     try:
         parsed_selector = ipaddress.ip_address(normalized)
@@ -138,20 +161,23 @@ def resolve_exact_target(
             if str(device.get("ip", "")).strip() == str(parsed_selector)
         ]
     else:
-        matches = [
-            device
-            for device in records
-            if normalized
-            in {
-                str(device.get("target_id", "")).strip().casefold(),
-                # Generated stable IDs (dev_<fingerprint>) must resolve the
-                # same device as the name that produced them (review thread
-                # PRRT_kwDOSSqfeM6-FvUh). Exact casefold comparison only -
-                # no partial-name matching ever authorizes a target.
-                target_id_for(device).casefold(),
+        matches = []
+        for device in records:
+            candidates = {
+                _explicit_target_id(device).casefold(),
                 str(device.get("name", "")).strip().casefold(),
             }
-        ]
+            # Generated stable IDs (dev_<fingerprint>) must resolve the same
+            # device as the name that produced them (review thread
+            # PRRT_kwDOSSqfeM6-FvUh); unidentifiable records are skipped
+            # instead of aborting the match (CR-02). Exact casefold
+            # comparison only - no partial-name matching.
+            device_id = _safe_target_id(device)
+            if device_id is not None:
+                candidates.add(device_id.casefold())
+            candidates.discard("")
+            if normalized in candidates:
+                matches.append(device)
 
     if not matches:
         if allowed_target_ids is not None:

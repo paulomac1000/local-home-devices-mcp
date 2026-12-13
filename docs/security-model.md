@@ -38,4 +38,4 @@ Artifact roots reject existing symlink components. Artifacts use opaque 128-bit 
 
 ## Privileged operations
 
-Docker socket access, caller-selected paths, firmware update, raw commands, factory reset, direct DPS mutation, and unbound OpenHASP writes remain inactive until separately reviewed. Docker operations require a least-privileged sidecar; the MCP container must not mount `docker.sock`.
+Docker socket access, caller-selected paths, firmware update, raw commands, factory reset, direct DPS mutation, and unbound OpenHASP writes remain inactive until separately reviewed. Docker operations require a least-privileged sidecar; the MCP container must not mount `docker.sock`. The optional sidecar Compose profile is never started by default, drops all capabilities, runs read-only on an internal-only network, and reaches Docker only through the read-only engine socket mount; the five sidecar capabilities stay withdrawn regardless of environment flags until a separately reviewed proof demonstrates the sidecar's effective target binding and its compose-level privilege boundary (`tests/unit/test_compose_topology_contract.py` pins this topology).

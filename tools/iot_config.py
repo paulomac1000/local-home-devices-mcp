@@ -287,9 +287,9 @@ def _set_flags(identifier: str, flags: int, timeout_seconds: int = 10) -> str:
         session = _DeviceHttpSession(f"http://{ip_address}", default_timeout=timeout_seconds)
 
         if dev_type == "openbk":
-            session.get_form(url_path)
+            session.get_form(url_path, mutating=True)
         else:
-            session.get_json(url_path)
+            session.get_json(url_path, mutating=True)
 
         return _success_response(
             {
@@ -365,7 +365,7 @@ def _set_name(
     try:
         url_path, dev_type = _build_url(device_type, "set_name", **params)
         session = _DeviceHttpSession(f"http://{ip_address}", default_timeout=timeout_seconds)
-        session.get_form(url_path)
+        session.get_form(url_path, mutating=True)
 
         result: dict[str, Any] = {
             "device_type": dev_type,
@@ -463,7 +463,7 @@ def _configure_mqtt(
     try:
         url_path, dev_type = _build_url(device_type, "configure_mqtt", **params)
         session = _DeviceHttpSession(f"http://{ip_address}", default_timeout=timeout_seconds)
-        session.get_form(url_path)
+        session.get_form(url_path, mutating=True)
 
         result: dict[str, Any] = {
             "device_type": dev_type,
@@ -538,7 +538,7 @@ def _set_gpio(
             device_type, "set_gpio", pin=pin, role=role, channel=channel
         )
         session = _DeviceHttpSession(f"http://{ip_address}", default_timeout=timeout_seconds)
-        session.get_form(url_path)
+        session.get_form(url_path, mutating=True)
 
         return _success_response(
             {
@@ -636,7 +636,7 @@ def _execute_command(
     try:
         url_path, dev_type = _build_url(device_type, "execute_command", command=command)
         session = _DeviceHttpSession(f"http://{ip_address}", default_timeout=timeout_seconds)
-        raw = session.get_form(url_path)
+        raw = session.get_form(url_path, mutating=True)
 
         # Truncate response to 500 chars
         truncated = raw[:500] if len(raw) > 500 else raw
@@ -695,7 +695,7 @@ def _start_ha_discovery(
     try:
         url_path, dev_type = _build_url(device_type, "start_ha_discovery", prefix=prefix)
         session = _DeviceHttpSession(f"http://{ip_address}", default_timeout=timeout_seconds)
-        session.get_form(url_path)
+        session.get_form(url_path, mutating=True)
 
         return _success_response(
             {
@@ -1076,7 +1076,7 @@ def _set_startup_command(
         )
 
     try:
-        acknowledgement = session.get_form(url_path, allow_redirects=False)
+        acknowledgement = session.get_form(url_path, allow_redirects=False, mutating=True)
     except DeviceConnectionError as exc:
         if not exc.request_dispatched:
             return _receipt(
@@ -1657,7 +1657,7 @@ def _set_flashvars_channel(
     try:
         # The SetChannel JSON reply prints CHANNEL_Get after execution
         # (json_interface.c:985-991), so the write response IS the readback.
-        after = session.get_json(write_url, allow_redirects=False)
+        after = session.get_json(write_url, allow_redirects=False, mutating=True)
     except DeviceConnectionError as exc:
         if not exc.request_dispatched:
             return _receipt(
@@ -1861,7 +1861,7 @@ def _pilot_restart(
                 write_performed=False,
                 unknown_outcome=False,
             )
-        ack = session.get_json(restart_url, allow_redirects=False)
+        ack = session.get_json(restart_url, allow_redirects=False, mutating=True)
     except DeviceConnectionError as exc:
         # Distinguish a pre-dispatch connection failure from a lost
         # acknowledgement (review thread PRRT_kwDOSSqfeM6-GIAD): when the
@@ -1968,7 +1968,7 @@ def _set_friendly_name(identifier: str, friendly_name: str, timeout_seconds: int
             device_type, "set_friendly_name", friendly_name=friendly_name
         )
         session = _DeviceHttpSession(f"http://{ip_address}", default_timeout=timeout_seconds)
-        session.get_form(url_path)
+        session.get_form(url_path, mutating=True)
         return _success_response(
             {
                 "device_type": dev_type,
