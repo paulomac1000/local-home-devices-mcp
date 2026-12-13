@@ -363,8 +363,11 @@ jobs:
             test "$version_digest" = "$verified_digest"
             # latest is a governed mutable alias: it may move to THIS
             # verified digest only after the immutable identities exist.
+            # Production-to-production alias move: BOTH sides use production
+            # credentials; the quarantine credential is scoped to its package
+            # and cannot read the private production package (N4).
             skopeo copy --all --preserve-digests \
-              --src-authfile "$QUARANTINE_AUTHFILE" \
+              --src-authfile "$PRODUCTION_AUTHFILE" \
               --dest-authfile "$PRODUCTION_AUTHFILE" \
               "docker://$verified_source" "docker://$repository:latest"
             if ! latest_digest="$(remote_digest "$repository:latest")"; then

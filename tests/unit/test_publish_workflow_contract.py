@@ -163,6 +163,7 @@ elif [[ "$1" == "copy" ]]; then
   if [[ -n "${SHIM_SKOPEO_COPY_ERROR:-}" ]]; then echo "copy failed" >&2; exit 1; fi
   printf '%s' "$digest" > "$state/$(echo "$ref" | tr '/:' '__')"
   echo "$ref" >> "$state/.created_by_us"
+  printf '%s\n' "$*" >> "$state/.copy_args"
 else
   exit 2
 fi
@@ -537,3 +538,34 @@ class TestQuarantineIsolationGuard:
     def test_empty_configuration_is_rejected(self, tmp_path):
         assert self._run(tmp_path, "", "owner/repo-quarantine").returncode != 0
         assert self._run(tmp_path, "ghcr.io", "").returncode != 0
+
+
+class TestPromotionCredentialSides:
+    """N4: quarantine->production uses the quarantine source credential;
+    production->production (latest) uses production credentials on both sides."""
+
+    def test_latest_copy_uses_production_authfile_on_both_sides(self, tmp_path):
+        q = str(tmp_path / "quarantine-auth.json")
+        p = str(tmp_path / "production-auth.json")
+        result = _run_step(
+            tmp_path, PROMOTE, _promote_env(QUARANTINE_AUTHFILE=q, PRODUCTION_AUTHFILE=p)
+        )
+        assert result.returncode == 0, result.stderr
+        lines = (tmp_path / "state" / "registry" / ".copy_args").read_text().splitlines()
+        latest = [line for line in lines if line.endswith(":latest")]
+        assert len(latest) == 1, lines
+        assert f"--src-authfile {p}" in latest[0]
+        assert f"--dest-authfile {p}" in latest[0]
+
+    def test_quarantine_to_production_copy_uses_quarantine_source_credential(self, tmp_path):
+        q = str(tmp_path / "quarantine-auth.json")
+        p = str(tmp_path / "production-auth.json")
+        result = _run_step(
+            tmp_path, PROMOTE, _promote_env(QUARANTINE_AUTHFILE=q, PRODUCTION_AUTHFILE=p)
+        )
+        assert result.returncode == 0, result.stderr
+        lines = (tmp_path / "state" / "registry" / ".copy_args").read_text().splitlines()
+        immutable = [line for line in lines if "sha-" in line]
+        assert immutable
+        assert f"--src-authfile {q}" in immutable[0]
+        assert f"--dest-authfile {p}" in immutable[0]
