@@ -208,13 +208,20 @@ jobs:
           }
 
           ensure_immutable_ref "$repository:sha-$REVISION"
+          # Re-resolve the verified digest from the pushed immutable tag; all
+          # subsequent alias movement uses the registry-resolved identity,
+          # never a locally computed value.
+          verified_digest="$(remote_digest "$repository:sha-$REVISION")"
+          test "$verified_digest" = "$EXPECTED_DIGEST"
+          verified_source="$repository@$verified_digest"
           if [[ -n "$RELEASE_TAG" ]]; then
             # The version tag is an immutable release identity.
             ensure_immutable_ref "$repository:$VERSION"
+            test "$(remote_digest "$repository:$VERSION")" = "$verified_digest"
             # latest is a governed mutable alias: it may move to THIS
             # verified digest only after the immutable identities exist.
-            docker buildx imagetools create --prefer-index=false --tag "$repository:latest" "$source_ref"
-            test "$(remote_digest "$repository:latest")" = "$EXPECTED_DIGEST"
+            docker buildx imagetools create --prefer-index=false --tag "$repository:latest" "$verified_source"
+            test "$(remote_digest "$repository:latest")" = "$verified_digest"
           fi
           echo "subject_name=$repository" >> "$GITHUB_OUTPUT"
           echo "digest=$EXPECTED_DIGEST" >> "$GITHUB_OUTPUT"
@@ -256,12 +263,14 @@ jobs:
           version, target, revision, image_name, digest = sys.argv[1:6]
           changelog = Path("CHANGELOG.md")
           text = changelog.read_text(encoding="utf-8") if changelog.exists() else ""
-          match = re.search(
+          matches = re.findall(
               rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
               text,
               flags=re.MULTILINE | re.DOTALL,
           )
-          body = match.group(1).strip() if match else ""
+          if len(matches) > 1:
+              raise SystemExit(f"ambiguous CHANGELOG: {len(matches)} sections for {version}")
+          body = matches[0].strip() if matches else ""
           identity = (
               f"\n\n---\n\n"
               f"**Released source revision:** `{revision}`\n\n"

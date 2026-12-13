@@ -133,6 +133,10 @@ class _DeviceHttpSession:
                     if invocation is not None:
                         with invocation.dispatch_lock:
                             self._check_operation(deadline, request_dispatched)
+                            # Establishing tracking is what lets the policy
+                            # layer prove a later timeout was PRE-dispatch
+                            # (DEADLINE_EXCEEDED) instead of ambiguous.
+                            invocation.mutation_dispatch_tracked = True
                             invocation.mutation_dispatched = True
                             request_dispatched = True
                     else:

@@ -179,6 +179,11 @@ def resolve_exact_target(
             if normalized in candidates:
                 matches.append(device)
 
+    # An unidentifiable record can never be bound: drop it BEFORE the
+    # ambiguity check so a stale identity-less entry cannot shadow a valid
+    # device of the same name, and cannot create a wrong bind (CR-02).
+    matches = [device for device in matches if _safe_target_id(device) is not None]
+
     if not matches:
         if allowed_target_ids is not None:
             reason = "no exact target match in authorized namespace"
@@ -210,5 +215,12 @@ def revalidate_binding(
     address = validate_address(str(current.get("ip", "")), settings)
     if address != bound.address:
         raise TargetNotAuthorized("target address changed after authorization")
-    if target_id_for(current) != bound.target_id or _fingerprint(current) != bound.fingerprint:
+    try:
+        current_id = target_id_for(current)
+        current_fingerprint = _fingerprint(current)
+    except TargetError as exc:
+        # A bound target that lost its stable identity mid-invocation is an
+        # authorization failure, not a generic invalid-target error.
+        raise TargetNotAuthorized("target identity changed after authorization") from exc
+    if current_id != bound.target_id or current_fingerprint != bound.fingerprint:
         raise TargetNotAuthorized("target identity changed after authorization")

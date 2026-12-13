@@ -13,6 +13,7 @@ pass `mutating=True` into `_request()` so the policy dispatch lock,
 from __future__ import annotations
 
 import json
+from typing import ClassVar
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -141,6 +142,7 @@ class TestMutationDispatchedContextTracking:
             )
             assert session.get_json("/cm?cmnd=SetChannel%20207%201", mutating=True) == 1
             assert context.mutation_dispatched is True
+            assert context.mutation_dispatch_tracked is True
         finally:
             _current_context.reset(token)
             server.shutdown()
@@ -274,3 +276,167 @@ class TestTransportDispatchEdgeCases:
         finally:
             release.set()
             server.shutdown()
+
+
+class TestMutatingCallSiteDriftGuard:
+    """CR-01 drift guard: every mutating transport call site stays effect-classified.
+
+    The URL-sniffing heuristic that previously covered the startup write is
+    gone; this contract pins the explicit classification so a new mutating
+    call site cannot silently regress to pre-dispatch semantics.
+    """
+
+    MUTATING_CALLS: ClassVar[dict[tuple[str, str], int]] = {
+        ("_set_flags", "url_path"): 2,
+        ("_set_name", "url_path"): 1,
+        ("_configure_mqtt", "url_path"): 1,
+        ("_set_gpio", "url_path"): 1,
+        ("_execute_command", "url_path"): 1,
+        ("_start_ha_discovery", "url_path"): 1,
+        ("_set_startup_command", "url_path"): 1,
+        ("_set_flashvars_channel", "write_url"): 1,
+        ("_pilot_restart", "restart_url"): 1,
+        ("_set_friendly_name", "url_path"): 1,
+    }
+
+    def test_every_mutating_call_passes_mutating_true(self):
+        import ast
+        from pathlib import Path
+
+        source = (Path(__file__).resolve().parents[2] / "tools" / "iot_config.py").read_text()
+        tree = ast.parse(source)
+        found: dict[tuple[str, str], int] = {}
+        readonly_calls: list[tuple[str, str]] = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.FunctionDef):
+                continue
+            for child in ast.walk(node):
+                if not (
+                    isinstance(child, ast.Call)
+                    and isinstance(child.func, ast.Attribute)
+                    and child.func.attr in {"get_json", "get_form", "get_text"}
+                ):
+                    continue
+                arg_expr = ast.unparse(child.args[0]) if child.args else ""
+                has_mutating = any(
+                    kw.arg == "mutating" and getattr(kw.value, "value", None) is True
+                    for kw in child.keywords
+                )
+                key = (node.name, arg_expr)
+                if has_mutating:
+                    found[key] = found.get(key, 0) + 1
+                elif node.name in {name for name, _ in self.MUTATING_CALLS}:
+                    readonly_calls.append(key)
+        assert found == self.MUTATING_CALLS, f"mutating call sites drifted: {found!r}"
+        # The only non-mutating calls inside mutation functions are pre-reads.
+        allowed_reads = {
+            ("_set_flashvars_channel", "read_url"),
+        }
+        assert set(readonly_calls) <= allowed_reads, f"unclassified calls: {readonly_calls!r}"
+
+
+class TestPreDispatchTimeoutClassification:
+    """CR-01: a timeout before dispatch is DEADLINE_EXCEEDED, not UNKNOWN."""
+
+    def _run(self, dispatched: bool):
+        import asyncio
+        import hashlib
+
+        from local_home_devices_mcp.composition import _invoke_public_component
+        from local_home_devices_mcp.config import Settings
+        from local_home_devices_mcp.policy import (
+            OperationGate,
+            Principal,
+            current_context,
+        )
+        from local_home_devices_mcp.targeting import BoundTarget
+        from tools.constants import TOOL_MANIFESTS
+
+        class _Resolver:
+            async def resolve(self, selector, *, allowed_target_ids=None):
+                return BoundTarget(
+                    target_id=selector,
+                    address="192.168.1.100",
+                    display_name="Dev_Test",
+                    fingerprint=hashlib.sha256(selector.encode()).hexdigest()[:20],
+                )
+
+            async def revalidate(self, target):
+                return None
+
+            async def readiness(self):
+                return {}
+
+        settings = Settings.for_mock()
+        gate = OperationGate(settings, TOOL_MANIFESTS, target_resolver=_Resolver())
+
+        async def slow_callback():
+            context = current_context()
+            if context is not None:
+                with context.dispatch_lock:
+                    if dispatched:
+                        context.mutation_dispatch_tracked = True
+                        context.mutation_dispatched = True
+                    else:
+                        # Tracking established, dispatch provably not started.
+                        context.mutation_dispatch_tracked = True
+            await asyncio.sleep(5)
+            return {"ok": True}
+
+        async def run():
+            return await _invoke_public_component(
+                gate,
+                settings,
+                "iot_mqtt_publish",
+                {"target_id": "dev_test", "topic": "cmnd/x/Power", "payload": "ON"},
+                Principal("w", frozenset({"devices:mqtt:publish"}), "test"),
+                slow_callback,
+            )
+
+        with (
+            patch(
+                "local_home_devices_mcp.composition.manifest_timeout_seconds",
+                return_value=0.1,
+            ),
+            # The write capability is inactive in the composed catalogue; this
+            # test targets the timeout classification branch only.
+            patch(
+                "local_home_devices_mcp.policy.is_runtime_active",
+                return_value=True,
+            ),
+            pytest.raises(Exception) as excinfo,
+        ):
+            asyncio.run(run())
+        return excinfo.value
+
+    def test_predispatch_timeout_is_deadline_exceeded(self):
+        error = self._run(dispatched=False)
+        assert getattr(error, "code", None) == "DEADLINE_EXCEEDED"
+
+    def test_postdispatch_timeout_is_unknown_outcome(self):
+        error = self._run(dispatched=True)
+        assert getattr(error, "code", None) == "UNKNOWN_OUTCOME"
+        assert getattr(error, "unknown_outcome", False) is True
+
+
+class TestSkippedRecordAmbiguitySemantics:
+    """CR-02: skipping an identity-less record cannot create a wrong bind."""
+
+    def test_named_valid_record_binds_even_beside_identityless_twin_name(self):
+        """Same name, one record unidentifiable: the bindable record wins."""
+        import ipaddress
+
+        from local_home_devices_mcp.targeting import resolve_exact_target
+
+        class _S:
+            allow_direct_ip_targets = False
+            allowed_networks = (ipaddress.ip_network("192.168.0.0/16"),)
+
+        valid = {
+            "ip": "192.168.1.100",
+            "name": "Shared_Name",
+            "mac": "AA:BB:CC:DD:EE:FF",
+        }
+        identityless = {"ip": "192.168.1.102", "name": "Shared_Name"}
+        target = resolve_exact_target("Shared_Name", [valid, identityless], _S())
+        assert target.address == "192.168.1.100"
