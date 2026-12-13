@@ -152,7 +152,7 @@ jobs:
     timeout-minutes: 15
     environment: release
     permissions:
-      contents: read
+      contents: write
       packages: write
       attestations: write
       id-token: write
@@ -184,16 +184,44 @@ jobs:
           [[ "$EXPECTED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
           repository="ghcr.io/${GITHUB_REPOSITORY,,}"
           source_ref="${QUARANTINE_REF%:*}@$EXPECTED_DIGEST"
-          immutable_ref="$repository:sha-$REVISION"
-          docker buildx imagetools create --prefer-index=false --tag "$immutable_ref" "$source_ref"
-          test "$(docker buildx imagetools inspect "$immutable_ref" --format '{{.Manifest.Digest}}')" = "$EXPECTED_DIGEST"
+
+          remote_digest() {
+            docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}' 2>/dev/null || true
+          }
+
+          # Immutable identity: an existing sha-<revision> or version tag may
+          # never point at a different digest (CR-05). Same digest is an
+          # idempotent no-op so an interrupted re-run converges.
+          ensure_immutable_ref() {
+            local ref="$1" current
+            current="$(remote_digest "$ref")"
+            if [[ -n "$current" ]]; then
+              test "$current" = "$EXPECTED_DIGEST" || {
+                echo "REF_CONFLICT: $ref already points at $current, expected $EXPECTED_DIGEST" >&2
+                exit 1
+              }
+              echo "idempotent: $ref already at the expected digest"
+              return 0
+            fi
+            docker buildx imagetools create --prefer-index=false --tag "$ref" "$source_ref"
+            test "$(remote_digest "$ref")" = "$EXPECTED_DIGEST"
+          }
+
+          ensure_immutable_ref "$repository:sha-$REVISION"
+          # Re-resolve the verified digest from the pushed immutable tag; all
+          # subsequent alias movement uses the registry-resolved identity,
+          # never a locally computed value.
+          verified_digest="$(remote_digest "$repository:sha-$REVISION")"
+          test "$verified_digest" = "$EXPECTED_DIGEST"
+          verified_source="$repository@$verified_digest"
           if [[ -n "$RELEASE_TAG" ]]; then
-            version_ref="$repository:$VERSION"
-            latest_ref="$repository:latest"
-            docker buildx imagetools create --prefer-index=false --tag "$version_ref" "$source_ref"
-            docker buildx imagetools create --prefer-index=false --tag "$latest_ref" "$source_ref"
-            test "$(docker buildx imagetools inspect "$version_ref" --format '{{.Manifest.Digest}}')" = "$EXPECTED_DIGEST"
-            test "$(docker buildx imagetools inspect "$latest_ref" --format '{{.Manifest.Digest}}')" = "$EXPECTED_DIGEST"
+            # The version tag is an immutable release identity.
+            ensure_immutable_ref "$repository:$VERSION"
+            test "$(remote_digest "$repository:$VERSION")" = "$verified_digest"
+            # latest is a governed mutable alias: it may move to THIS
+            # verified digest only after the immutable identities exist.
+            docker buildx imagetools create --prefer-index=false --tag "$repository:latest" "$verified_source"
+            test "$(remote_digest "$repository:latest")" = "$verified_digest"
           fi
           echo "subject_name=$repository" >> "$GITHUB_OUTPUT"
           echo "digest=$EXPECTED_DIGEST" >> "$GITHUB_OUTPUT"
@@ -203,3 +231,65 @@ jobs:
           subject-name: ${{ steps.promote.outputs.subject_name }}
           subject-digest: ${{ steps.promote.outputs.digest }}
           push-to-registry: true
+
+      - name: Create or verify the GitHub Release for the immutable tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+          REVISION: ${{ needs.validate.outputs.revision }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          IMAGE_DIGEST: ${{ steps.promote.outputs.digest }}
+          IMAGE_NAME: ${{ steps.promote.outputs.subject_name }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$RELEASE_TAG" ]]; then
+            echo "dispatched by SHA without a release tag: no GitHub Release object is created"
+            exit 0
+          fi
+          # An existing tag must never be moved; it must already point at the
+          # exact released revision (the validate job enforced this for tag pushes).
+          existing_target="$(gh api "repos/$GH_REPO/git/refs/tags/$RELEASE_TAG" --jq '.object.sha // empty' 2>/dev/null || true)"
+          if [[ -n "$existing_target" && "$existing_target" != "$REVISION" ]]; then
+            echo "TAG_CONFLICT: $RELEASE_TAG points at $existing_target, expected $REVISION" >&2
+            exit 1
+          fi
+          notes_file="$(mktemp)"
+          python - "$VERSION" "$notes_file" "$REVISION" "$IMAGE_NAME" "$IMAGE_DIGEST" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          version, target, revision, image_name, digest = sys.argv[1:6]
+          changelog = Path("CHANGELOG.md")
+          text = changelog.read_text(encoding="utf-8") if changelog.exists() else ""
+          matches = re.findall(
+              rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              text,
+              flags=re.MULTILINE | re.DOTALL,
+          )
+          if len(matches) > 1:
+              raise SystemExit(f"ambiguous CHANGELOG: {len(matches)} sections for {version}")
+          body = matches[0].strip() if matches else ""
+          identity = (
+              f"\n\n---\n\n"
+              f"**Released source revision:** `{revision}`\n\n"
+              f"**Container image:** `{image_name}@{digest}`\n\n"
+              f"**Signature/attestation:** registry attestation attached to the image digest above.\n"
+          )
+          Path(target).write_text((body + identity) if body else identity.lstrip("-\n "), encoding="utf-8")
+          PY
+          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "release $RELEASE_TAG already exists; verifying identity only"
+          else
+            gh release create "$RELEASE_TAG" \
+              --repo "$GH_REPO" \
+              --verify-tag \
+              --title "$RELEASE_TAG" \
+              --notes-file "$notes_file"
+          fi
+          body="$(gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json body --jq .body)"
+          grep -F "$IMAGE_DIGEST" <<<"$body" >/dev/null
+          grep -F "$REVISION" <<<"$body" >/dev/null
+          gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json tagName,isDraft,isPrerelease \
+            --jq '.tagName + " draft=" + (.isDraft|tostring) + " prerelease=" + (.isPrerelease|tostring)'

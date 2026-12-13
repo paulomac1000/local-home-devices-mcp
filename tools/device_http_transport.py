@@ -131,15 +131,28 @@ class _DeviceHttpSession:
 
                     invocation = current_context()
                     if invocation is not None:
+                        # Establish tracking under the dispatch lock BEFORE
+                        # any write: a timeout/cancellation that fires before
+                        # the request is written is then provably
+                        # PRE-dispatch (DEADLINE_EXCEEDED), while a timeout
+                        # after dispatch stays UNKNOWN_OUTCOME.
                         with invocation.dispatch_lock:
                             self._check_operation(deadline, request_dispatched)
+                            invocation.mutation_dispatch_tracked = True
+                    else:
+                        self._check_operation(deadline, request_dispatched)
+                else:
+                    request_dispatched = True
+                if mutating:
+                    # Mark the dispatch at the write boundary, not with the
+                    # tracking flag: between these points the operation is
+                    # provably not dispatched.
+                    if invocation is not None:
+                        with invocation.dispatch_lock:
                             invocation.mutation_dispatched = True
                             request_dispatched = True
                     else:
-                        self._check_operation(deadline, request_dispatched)
                         request_dispatched = True
-                else:
-                    request_dispatched = True
                 connection.request("GET", request_path)
                 response = connection.getresponse()
                 status = response.status
@@ -226,14 +239,31 @@ class _DeviceHttpSession:
         params: dict[str, Any] | None = None,
         timeout: int | None = None,
         allow_redirects: bool = True,
+        *,
+        mutating: bool = False,
     ) -> Any:
+        """GET a JSON endpoint; classify by effect via the mutating flag.
+
+        A decoding failure after the request reached the device preserves the
+        dispatch flag so callers cannot certify a mutation as not performed
+        (CR-01). Mutating calls pass ``mutating=True`` so the policy dispatch
+        lock, ``mutation_dispatched`` tracking and unknown-outcome semantics
+        participate.
+        """
+        _status, body, dispatched = self._request(
+            path,
+            params,
+            timeout,
+            allow_redirects=allow_redirects,
+            mutating=mutating,
+        )
         try:
-            _status, body, _dispatched = self._request(
-                path, params, timeout, allow_redirects=allow_redirects
-            )
             return json.loads(body)
-        except (ValueError, json.JSONDecodeError) as exc:
-            raise DeviceConnectionError(f"Invalid JSON response from device: {exc}") from exc
+        except ValueError as exc:
+            raise DeviceConnectionError(
+                f"Invalid JSON response from device: {exc}",
+                request_dispatched=dispatched,
+            ) from exc
 
     def get_form(
         self,
@@ -241,13 +271,20 @@ class _DeviceHttpSession:
         params: dict[str, Any] | None = None,
         timeout: int | None = None,
         allow_redirects: bool = True,
+        *,
+        mutating: bool = False,
     ) -> str:
+        """GET a form-encoded endpoint; mutating calls opt in explicitly.
+
+        Effect-based classification replaces URL sniffing (CR-01): callers
+        that change device state pass ``mutating=True``.
+        """
         _status, body, _dispatched = self._request(
             path,
             params,
             timeout,
             allow_redirects=allow_redirects,
-            mutating=not allow_redirects and "startup_cmd=1" in path,
+            mutating=mutating,
         )
         return body.decode("utf-8", errors="replace")
 

@@ -78,7 +78,10 @@ def _egress_sanitizer() -> tuple[Callable[[Any], Any], Callable[[str], str]]:
 
 def normalize_legacy_result(value: Any) -> Any:
     if not isinstance(value, str):
-        return value
+        # CR-04: structured adapter results must not bypass the canonical
+        # sanitizer just because they are not JSON strings.
+        sanitize_payload, _sanitize_error_text = _egress_sanitizer()
+        return sanitize_payload(value)
     sanitize_payload, sanitize_error_text = _egress_sanitizer()
     try:
         payload = json.loads(value)

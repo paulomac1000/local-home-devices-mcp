@@ -6,6 +6,7 @@ Discovery, diagnostics, control, and file management for OpenHASP panels.
 Uses raw TCP for Telnet (NOT telnetlib) and HTTP for config/files.
 """
 
+import re
 import time
 from typing import Any
 
@@ -62,6 +63,43 @@ _OPENHASP_CONFIG_SAFE_FIELDS: dict[str, set[str]] = {
     "gui": {"bckl", "bcklinv", "idle1", "idle2"},
     "mqtt": {"name"},
 }
+# Omission metadata is untrusted: only well-formed key names are echoed
+# (CR-04); anything else is counted but never rendered.
+_SAFE_OMISSION_NAME = re.compile(r"^[a-z0-9_.-]{1,64}$")
+_MQTT_NAME_MAX_CHARS = 128
+_GUI_LEAF_MIN = -32768
+_GUI_LEAF_MAX = 65535
+
+
+def _safe_projection_leaf(section: str, value: Any) -> Any | None:
+    """Return a type-enforced allowlisted leaf value, or None to omit it.
+
+    CR-04: values are never copied through unchecked. gui leaves must be
+    bounded non-bool integers; mqtt.name must be a bounded printable string.
+    """
+    if section == "gui":
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        if not _GUI_LEAF_MIN <= value <= _GUI_LEAF_MAX:
+            return None
+        return value
+    if section == "mqtt":
+        if not isinstance(value, str):
+            return None
+        candidate = value.strip()
+        if not candidate or len(candidate) > _MQTT_NAME_MAX_CHARS:
+            return None
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in candidate):
+            return None
+        return candidate
+    return None
+
+
+def _safe_omission_name(candidate: str) -> str | None:
+    """Return a bounded, non-sensitive omission name or None to suppress it."""
+    return candidate if _SAFE_OMISSION_NAME.fullmatch(candidate) else None
+
+
 # Functional sections whose presence is reported without any of their
 # contents (bounded health/status evidence required by issue #26).
 _OPENHASP_CONFIG_PRESENCE_SECTIONS = ("hasp", "gui", "mqtt", "pages")
@@ -82,26 +120,38 @@ def _project_safe_config(config: Any) -> dict[str, Any] | None:
         return None
     fields: dict[str, Any] = {}
     omitted: list[str] = []
+    omitted_count = 0
     sections_present: list[str] = []
     for key, value in config.items():
         normalized = str(key).strip().lower()
         if normalized in _OPENHASP_CONFIG_PRESENCE_SECTIONS:
             sections_present.append(normalized)
         if normalized not in _OPENHASP_CONFIG_SAFE_FIELDS:
-            omitted.append(normalized)
+            omitted_count += 1
+            safe_name = _safe_omission_name(normalized)
+            if safe_name is not None:
+                omitted.append(safe_name)
             continue
         section = value if isinstance(value, dict) else {}
         for sub_key, sub_value in section.items():
             sub_normalized = str(sub_key).strip().lower()
             if sub_normalized in _OPENHASP_CONFIG_SAFE_FIELDS[normalized]:
-                fields.setdefault(normalized, {})[sub_key] = sub_value
+                leaf = _safe_projection_leaf(normalized, sub_value)
+                if leaf is None:
+                    omitted_count += 1
+                else:
+                    fields.setdefault(normalized, {})[sub_key] = leaf
             else:
-                omitted.append(f"{normalized}.{sub_normalized}")
+                omitted_count += 1
+                safe_sub = _safe_omission_name(sub_normalized)
+                if safe_sub is not None:
+                    omitted.append(f"{normalized}.{safe_sub}")
     return {
         "mode": "allowlist",
         "fields": fields,
         "sections_present": sections_present,
         "omitted_keys": omitted,
+        "omitted_count": omitted_count,
     }
 
 
