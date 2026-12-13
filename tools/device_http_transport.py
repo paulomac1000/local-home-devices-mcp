@@ -131,19 +131,28 @@ class _DeviceHttpSession:
 
                     invocation = current_context()
                     if invocation is not None:
+                        # Establish tracking under the dispatch lock BEFORE
+                        # any write: a timeout/cancellation that fires before
+                        # the request is written is then provably
+                        # PRE-dispatch (DEADLINE_EXCEEDED), while a timeout
+                        # after dispatch stays UNKNOWN_OUTCOME.
                         with invocation.dispatch_lock:
                             self._check_operation(deadline, request_dispatched)
-                            # Establishing tracking is what lets the policy
-                            # layer prove a later timeout was PRE-dispatch
-                            # (DEADLINE_EXCEEDED) instead of ambiguous.
                             invocation.mutation_dispatch_tracked = True
+                    else:
+                        self._check_operation(deadline, request_dispatched)
+                else:
+                    request_dispatched = True
+                if mutating:
+                    # Mark the dispatch at the write boundary, not with the
+                    # tracking flag: between these points the operation is
+                    # provably not dispatched.
+                    if invocation is not None:
+                        with invocation.dispatch_lock:
                             invocation.mutation_dispatched = True
                             request_dispatched = True
                     else:
-                        self._check_operation(deadline, request_dispatched)
                         request_dispatched = True
-                else:
-                    request_dispatched = True
                 connection.request("GET", request_path)
                 response = connection.getresponse()
                 status = response.status

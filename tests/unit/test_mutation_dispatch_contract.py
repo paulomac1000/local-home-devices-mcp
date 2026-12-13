@@ -440,3 +440,63 @@ class TestSkippedRecordAmbiguitySemantics:
         identityless = {"ip": "192.168.1.102", "name": "Shared_Name"}
         target = resolve_exact_target("Shared_Name", [valid, identityless], _S())
         assert target.address == "192.168.1.100"
+
+
+class TestDispatchFlagOrdering:
+    """CR-01: tracking is established before dispatch; dispatch at the write."""
+
+    def test_source_order_tracking_then_dispatch_then_request(self):
+        from pathlib import Path
+
+        source = (
+            Path(__file__).resolve().parents[2] / "tools" / "device_http_transport.py"
+        ).read_text()
+        tracked = source.index("invocation.mutation_dispatch_tracked = True")
+        dispatched = source.index("invocation.mutation_dispatched = True")
+        request = source.index('connection.request("GET", request_path)')
+        assert tracked < dispatched < request, (
+            "tracking must be established before dispatch, and dispatch must be "
+            "marked at the write boundary immediately before the request"
+        )
+
+    def test_successful_mutating_call_marks_tracking_and_dispatch(self):
+        import threading
+        import time
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        from local_home_devices_mcp.config import Settings
+        from local_home_devices_mcp.policy import InvocationContext, Principal, _current_context
+
+        class _Device(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                body = b"1"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Device)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.server_address[1]
+        context = InvocationContext(
+            principal=Principal("inv", frozenset({"devices:read"}), "test"),
+            request_id="req_order",
+            deadline=time.monotonic() + 30,
+            settings=Settings.for_mock(),
+            operation_kind="write",
+            target=None,
+        )
+        token = _current_context.set(context)
+        try:
+            session = _DeviceHttpSession(
+                f"http://127.0.0.1:{port}", default_timeout=5, max_retries=0
+            )
+            assert session.get_json("/cm?cmnd=SetChannel%20207%201", mutating=True) == 1
+            assert context.mutation_dispatch_tracked is True
+            assert context.mutation_dispatched is True
+        finally:
+            _current_context.reset(token)
+            server.shutdown()
