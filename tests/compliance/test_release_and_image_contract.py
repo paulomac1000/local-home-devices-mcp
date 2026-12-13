@@ -74,6 +74,12 @@ def test_release_uses_quarantine_digest_and_non_executing_publisher() -> None:
     assert "Smoke-test exact quarantined registry digest" in validate
     # Promotion preserves the tested manifest digest through per-side
     # credentials (no same-host docker-login overwrite, no candidate bytes).
+    # The quarantine ref embeds the quarantine username (a registered secret);
+    # job outputs containing secret values are dropped by Actions, so the
+    # publisher must compose the ref from variables instead of consuming a
+    # masked step output (release-channel regression).
+    assert "needs.validate.outputs.quarantine_ref" not in publisher
+    assert "vars.MCP_QUARANTINE_REPOSITORY" in publisher
     assert "skopeo copy --all --preserve-digests" in publisher
     assert "--src-authfile" in publisher
     assert "--dest-authfile" in publisher

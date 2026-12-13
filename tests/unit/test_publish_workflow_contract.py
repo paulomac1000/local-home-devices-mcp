@@ -214,7 +214,8 @@ REVISION = "e" * 40
 
 def _promote_env(**overrides) -> dict[str, str]:
     base = {
-        "QUARANTINE_REF": "quarantine.example/test:sha-" + REVISION,
+        "QUARANTINE_REGISTRY": "quarantine.example",
+        "QUARANTINE_REPOSITORY": "test/repo-quarantine",
         "EXPECTED_DIGEST": DIGEST,
         "REVISION": REVISION,
         "VERSION": "2.0.0",
@@ -569,3 +570,23 @@ class TestPromotionCredentialSides:
         assert immutable
         assert f"--src-authfile {q}" in immutable[0]
         assert f"--dest-authfile {p}" in immutable[0]
+
+
+class TestMaskedOutputWiring:
+    """The publisher must never depend on a username-bearing job output."""
+
+    def test_publisher_composes_source_ref_from_variables(self):
+        import yaml as _yaml
+
+        doc = _yaml.safe_load(WORKFLOW.read_text())
+        publish_steps = doc["jobs"]["publish"]["steps"]
+        joined = "\n".join(str(step) for step in publish_steps)
+        assert "needs.validate.outputs.quarantine_ref" not in joined
+        promote = next(step for step in publish_steps if step.get("id") == "promote")
+        env = promote["env"]
+        assert "QUARANTINE_REGISTRY" in env
+        assert "QUARANTINE_REPOSITORY" in env
+        assert (
+            'source_ref="$QUARANTINE_REGISTRY/$QUARANTINE_REPOSITORY:sha-$REVISION@$EXPECTED_DIGEST"'
+            in promote["run"]
+        )

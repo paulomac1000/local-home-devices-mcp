@@ -30,7 +30,10 @@ jobs:
       revision: ${{ steps.release.outputs.revision }}
       version: ${{ steps.release.outputs.version }}
       release_tag: ${{ steps.release.outputs.release_tag }}
-      quarantine_ref: ${{ steps.quarantine.outputs.ref }}
+      # NOTE: the quarantine REF is intentionally not a job output: its value
+      # contains the quarantine username (a registered secret), and GitHub
+      # masks/drops such outputs ("Skip output ... may contain secret").
+      # The publisher composes the ref from repository variables + revision.
       quarantine_digest: ${{ steps.quarantine.outputs.digest }}
       notes_sha256: ${{ steps.notes.outputs.notes_sha256 }}
     steps:
@@ -247,11 +250,13 @@ jobs:
           echo "QUARANTINE_AUTHFILE=$q_auth" >> "$GITHUB_ENV"
       - name: Assert the exact quarantine digest via isolated credentials
         env:
-          QUARANTINE_REF: ${{ needs.validate.outputs.quarantine_ref }}
+          QUARANTINE_REGISTRY: ${{ vars.MCP_QUARANTINE_REGISTRY }}
+          QUARANTINE_REPOSITORY: ${{ vars.MCP_QUARANTINE_REPOSITORY }}
+          REVISION: ${{ needs.validate.outputs.revision }}
           EXPECTED_DIGEST: ${{ needs.validate.outputs.quarantine_digest }}
         run: |
           set -euo pipefail
-          source_ref="${QUARANTINE_REF%:*}@$EXPECTED_DIGEST"
+          source_ref="$QUARANTINE_REGISTRY/$QUARANTINE_REPOSITORY:sha-$REVISION@$EXPECTED_DIGEST"
           digest="$(skopeo inspect --authfile "$QUARANTINE_AUTHFILE" --format '{{.Digest}}' "docker://$source_ref")"
           test "$digest" = "$EXPECTED_DIGEST"
       - name: Log in to production GHCR (inspection/verification only)
@@ -281,7 +286,8 @@ jobs:
       - name: Promote exact tested digest without checkout, load, build, or execution
         id: promote
         env:
-          QUARANTINE_REF: ${{ needs.validate.outputs.quarantine_ref }}
+          QUARANTINE_REGISTRY: ${{ vars.MCP_QUARANTINE_REGISTRY }}
+          QUARANTINE_REPOSITORY: ${{ vars.MCP_QUARANTINE_REPOSITORY }}
           EXPECTED_DIGEST: ${{ needs.validate.outputs.quarantine_digest }}
           REVISION: ${{ needs.validate.outputs.revision }}
           VERSION: ${{ needs.validate.outputs.version }}
@@ -290,7 +296,7 @@ jobs:
           set -euo pipefail
           [[ "$EXPECTED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
           repository="ghcr.io/${GITHUB_REPOSITORY,,}"
-          source_ref="${QUARANTINE_REF%:*}@$EXPECTED_DIGEST"
+          source_ref="$QUARANTINE_REGISTRY/$QUARANTINE_REPOSITORY:sha-$REVISION@$EXPECTED_DIGEST"
 
           # Registry observation is a three-state contract (F03):
           #   rc 0 -> present (digest printed)
