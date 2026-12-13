@@ -66,7 +66,7 @@ Capability discovery distinguishes supported and active operations. Disabled ope
 
 CI builds and probes the exact wheel and image. The protected release flow then takes that exact successful-CI image in an unprivileged validation job, pushes it to a separately credentialed quarantine registry, resolves and smoke-tests the registry digest, and passes only that digest to the protected publisher. The publisher performs registry-to-registry promotion and never checks out, loads, builds, or executes candidate source/image bytes.
 
-Configure a quarantine registry on a domain distinct from `ghcr.io` with repository variables `MCP_QUARANTINE_REGISTRY` and `MCP_QUARANTINE_REPOSITORY`, plus scoped write credentials `MCP_QUARANTINE_USERNAME` / `MCP_QUARANTINE_TOKEN` and read-only credentials `MCP_QUARANTINE_READ_USERNAME` / `MCP_QUARANTINE_READ_TOKEN`. Production publication remains protected by the `release` environment.
+Configure the quarantine target with repository variables `MCP_QUARANTINE_REGISTRY` and `MCP_QUARANTINE_REPOSITORY`, plus scoped write and read-only credentials `MCP_QUARANTINE_USERNAME` / `MCP_QUARANTINE_TOKEN` and `MCP_QUARANTINE_READ_USERNAME` / `MCP_QUARANTINE_READ_TOKEN`. Quarantine isolation is credential-scoped: the fleet-sanctioned pattern is `ghcr.io` with a distinct `*-quarantine` repository namespace and credentials separate from production (a registry on a distinct domain is equally acceptable as long as the namespace differs from production). The candidate-executing validation job never holds production publication authority, and production publication remains protected by the `release` environment.
 
 ## Acceptance boundary
 

@@ -63,6 +63,9 @@ def test_release_uses_quarantine_digest_and_non_executing_publisher() -> None:
     workflow = (ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8")
     validate, publisher = workflow.split("\n  publish:\n", 1)
     assert "environment: release" in publisher
+    # Releases are cut from the main tip; a stale re-dispatch must refuse
+    # before any promotion (prevents regression of the governed latest alias).
+    assert "RELEASE_TAG_STALE" in validate
     assert "MCP_QUARANTINE_REGISTRY" in validate
     # Fleet-sanctioned quarantine isolation contract: ghcr.io is permitted as
     # the quarantine host ONLY with a distinct *-quarantine namespace; any

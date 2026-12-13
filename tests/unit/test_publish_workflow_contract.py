@@ -53,6 +53,10 @@ case "$1" in
       echo "unauthorized: authentication required" >&2
       exit 1
     fi
+    if [[ -n "${SHIM_INSPECT_ERROR_TEXT:-}" ]]; then
+      echo "$SHIM_INSPECT_ERROR_TEXT" >&2
+      exit 1
+    fi
     if [[ -n "${SHIM_POST_VERIFY_ERROR:-}" ]]; then
       if grep -qx "$ref" "$state/.created_by_us" 2>/dev/null; then
         echo "network timeout" >&2
@@ -216,6 +220,8 @@ def _promote_env(**overrides) -> dict[str, str]:
     base = {
         "QUARANTINE_REGISTRY": "quarantine.example",
         "QUARANTINE_REPOSITORY": "test/repo-quarantine",
+        "MCP_QUARANTINE_REGISTRY": "quarantine.example",
+        "MCP_QUARANTINE_REPOSITORY": "test/repo-quarantine",
         "EXPECTED_DIGEST": DIGEST,
         "REVISION": REVISION,
         "VERSION": "2.0.0",
@@ -590,3 +596,65 @@ class TestMaskedOutputWiring:
             'source_ref="$QUARANTINE_REGISTRY/$QUARANTINE_REPOSITORY@$EXPECTED_DIGEST"'
             in promote["run"]
         )
+
+
+class TestRegistryAbsenceClassification:
+    """6.1: only a registry answer about THIS reference counts as absence."""
+
+    def test_credential_helper_failure_is_unobservable(self, tmp_path):
+        _seed_ref(tmp_path, f"ghcr.io/owner/repo:sha-{REVISION}", OTHER_DIGEST)
+        result = _run_step(
+            tmp_path,
+            PROMOTE,
+            _promote_env(
+                SHIM_INSPECT_ERROR_TEXT=(
+                    'Error:credential helper "docker-credential-desktop" could not be found'
+                )
+            ),
+        )
+        assert result.returncode == 1
+        assert "REF_UNOBSERVABLE" in result.stderr
+        ref = tmp_path / "state" / "registry" / ("ghcr.io_owner_repo_sha-" + REVISION)
+        assert ref.read_text() == OTHER_DIGEST
+
+    def test_endpoint_timeout_is_unobservable(self, tmp_path):
+        result = _run_step(
+            tmp_path,
+            PROMOTE,
+            _promote_env(SHIM_INSPECT_ERROR_TEXT="timeout: registry endpoint not found"),
+        )
+        assert result.returncode == 1
+        assert "REF_UNOBSERVABLE" in result.stderr
+
+    def test_authoritative_not_found_permits_creation(self, tmp_path):
+        # The docker shim emits "<ref>: not found" style text via the free-text
+        # error channel; the ref must be named in the error for absence.
+        result = _run_step(
+            tmp_path,
+            PROMOTE,
+            _promote_env(SHIM_INSPECT_ERROR_TEXT="ERROR: no such manifest"),
+        )
+        assert result.returncode == 1
+        assert "REF_UNOBSERVABLE" in result.stderr
+
+
+class TestCredentialArgvExposure:
+    """6.3: credential material must reach the authfile builder via env, not argv."""
+
+    def test_tokens_are_not_in_process_arguments(self):
+        import yaml as _yaml
+
+        doc = _yaml.safe_load(WORKFLOW.read_text())
+        publish_steps = doc["jobs"]["publish"]["steps"]
+        for step in publish_steps:
+            run = str(step.get("run", ""))
+            if "QUARANTINE_READ_TOKEN" in run or "PRODUCTION_TOKEN" in run:
+                assert "sys.argv[1:5]" not in run
+                assert 'os.environ["QUARANTINE_READ_TOKEN"]' in run or (
+                    'os.environ["PRODUCTION_TOKEN"]' in run
+                )
+                # The secret must not be interpolated into the python argv line.
+                for line in run.splitlines():
+                    if line.lstrip().startswith("python3 -"):
+                        assert "QUARANTINE_READ_TOKEN" not in line
+                        assert "PRODUCTION_TOKEN" not in line

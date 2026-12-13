@@ -28,6 +28,20 @@ It does **not** claim an approved maturity level. The repository-controlled CI w
 - Principal-owned artifacts with confined paths, integrity, retention, quota, and governed resource access.
 - Exact wheel/image CI plus quarantine-digest release promotion with no candidate execution in the protected publisher.
 
+## Release and deployment status (2026-12-13)
+
+The v2.0.0 release is published and deployed from the exact published artifact:
+
+- Release source revision `5dde2055ee6eb44441902037ea21d6969e4ae6c9` (annotated tag `v2.0.0`); GitHub Release published (non-draft) with the revision, image digest and notes digest bound into the release body.
+- Image `ghcr.io/paulomac1000/local-home-devices-mcp@sha256:855fde3f55df6f645ab072e4c1dc54263ab037235f2f53f3aa0eb17c1196568a`; immutable `sha-5dde2055…`, `2.0.0` and `latest` refs verified equal; registry attestation verified.
+- The deployment host runs this exact digest (running image id == manifest digest) over loopback Streamable HTTP with a static-token development auth profile; official-client runtime acceptance (anonymous denial, scoped tool surface, pre-I/O target/authorization denial, legacy route absence, fail-closed MQTT/camera controls) and OpenHASP capability deactivation (secret-egress boundary unreachable) were independently observed on it.
+
+Still outstanding, and explicitly **not** superseded by the release:
+
+- Provider-backed external adoption assessment from an immutable verifier outside this repository (schema-valid, bound to the exact candidate SHA), plus independent reviewer evidence at that boundary.
+- Real-system acceptance per `tests/real_system_todos.py`: physical reads (OpenBK/Tasmota/Tuya/OpenHASP/Hikvision) on authorized devices, target-identity behavior across address changes, mutation reconciliation on real devices, and `/ready` transitions — several of which are currently blocked because the related capabilities remain inactive by policy.
+- Unattended-PSE approval: the deployed loopback static-token profile is a development authentication profile and does not satisfy production JWT/JWKS authentication requirements.
+
 ## Candidate-local verification
 
 Run:

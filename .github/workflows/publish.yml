@@ -77,6 +77,13 @@ jobs:
           if [[ -n "$release_tag" ]]; then
             test "$release_tag" = "v$version"
             test "$(git rev-parse "refs/tags/$release_tag^{commit}")" = "$revision"
+            # Releases are cut from the main tip. A re-dispatch of an older
+            # release after a newer one exists would regress the governed
+            # latest alias; refuse it here instead (release-recovery F).
+            test "$revision" = "$(git rev-parse origin/main)" || {
+              echo "RELEASE_TAG_STALE: $release_tag no longer points at the main tip; refusing republication" >&2
+              exit 1
+            }
           fi
           echo "revision=$revision" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -239,12 +246,15 @@ jobs:
           fi
           umask 077
           q_auth="$RUNNER_TEMP/quarantine-auth.json"
-          python3 - "$QUARANTINE_REGISTRY" "$QUARANTINE_READ_USERNAME" "$QUARANTINE_READ_TOKEN" "$q_auth" <<'PYA'
+          QUARANTINE_READ_TOKEN="$QUARANTINE_READ_TOKEN" python3 - "$QUARANTINE_REGISTRY" "$QUARANTINE_READ_USERNAME" "$q_auth" <<'PYA'
+          import base64
           import json
+          import os
           import sys
 
-          registry, user, token, path = sys.argv[1:5]
-          payload = {"auths": {registry: {"auth": __import__("base64").b64encode(f"{user}:{token}".encode()).decode()}}}
+          registry, user, path = sys.argv[1:4]
+          token = os.environ["QUARANTINE_READ_TOKEN"]
+          payload = {"auths": {registry: {"auth": base64.b64encode(f"{user}:{token}".encode()).decode()}}}
           open(path, "w").write(json.dumps(payload))
           PYA
           echo "QUARANTINE_AUTHFILE=$q_auth" >> "$GITHUB_ENV"
@@ -275,12 +285,14 @@ jobs:
           set -euo pipefail
           umask 077
           p_auth="$RUNNER_TEMP/production-auth.json"
-          python3 - "ghcr.io" "$PRODUCTION_ACTOR" "$PRODUCTION_TOKEN" "$p_auth" <<'PYA'
+          PRODUCTION_TOKEN="$PRODUCTION_TOKEN" python3 - "ghcr.io" "$PRODUCTION_ACTOR" "$p_auth" <<'PYA'
           import base64
           import json
+          import os
           import sys
 
-          registry, user, token, path = sys.argv[1:5]
+          registry, user, path = sys.argv[1:4]
+          token = os.environ["PRODUCTION_TOKEN"]
           payload = {"auths": {registry: {"auth": base64.b64encode(f"{user}:{token}".encode()).decode()}}}
           open(path, "w").write(json.dumps(payload))
           PYA
@@ -309,16 +321,25 @@ jobs:
           # Only a confirmed absent reference may be created; conflicting or
           # unobservable references block the mutation.
           inspect_err="$(mktemp)"
+          # Confirmed absence requires the registry to answer about THIS
+          # reference. Generic transport/credential/infra failures that
+          # merely mention "not found" (credential helper, endpoint lookup)
+          # must classify as UNOBSERVABLE, never absence.
           remote_digest() {
-            local out
-            if out="$(docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}' 2>"$inspect_err")"; then
+            local out err
+            err="$(mktemp)"
+            if out="$(docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}' 2>"$err")"; then
+              rm -f "$err"
               printf '%s' "$out"
               return 0
             fi
-            if grep -qiE "not found|manifest unknown|no such manifest|name unknown|MANIFEST_UNKNOWN|NAME_UNKNOWN" "$inspect_err"; then
+            if grep -qiE "not found|manifest unknown|no such manifest|name unknown|MANIFEST_UNKNOWN|NAME_UNKNOWN" "$err" \
+               && grep -qiF "${1%%@*}" "$err"; then
+              rm -f "$err"
               return 1
             fi
-            cat "$inspect_err" >&2
+            cat "$err" >&2
+            rm -f "$err"
             return 2
           }
 

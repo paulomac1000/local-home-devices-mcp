@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed (release-tooling reconciliation)
+- **Registry absence is authoritative (6.1)**: confirmed absence now requires the registry error to name the queried reference; generic credential-helper, endpoint-timeout and infrastructure failures classify as `REF_UNOBSERVABLE` and abort promotion instead of being misread as absence.
+- **Stale release re-dispatch refuses (6.2)**: release tags must point at the main tip; re-dispatching an older release after a newer one fails with `RELEASE_TAG_STALE` before any promotion, preventing regression of the governed `latest` alias.
+- **Credentials never in process arguments (6.3)**: the isolated Skopeo authfile builders receive credential material through the step environment instead of Python process arguments.
+- **Quarantine contract documentation reconciled (6.4)**: README documents the fleet-sanctioned credential-scoped quarantine pattern (ghcr.io with a distinct `*-quarantine` namespace and separate credentials, or any host with a distinct namespace) replacing the superseded host-distinct-only wording.
+
+
+
 Startup-config capability port plus pilot operation-set audit (MCP-01..05), operator-review safety hardening (phase-4 WP1), PR #18 review remediation, and the #25 cache-observation port.
 
 ### Added
