@@ -140,6 +140,35 @@ fi
 """
 
 
+SKOPEO_SHIM = """#!/usr/bin/env bash
+set -euo pipefail
+state="$SHIM_STATE/registry"
+mkdir -p "$state"
+if [[ "$1" == "inspect" ]]; then
+  src="${@: -1}"
+  digest="${src##*@}"
+  if [[ -n "${SHIM_SKOPEO_ERROR:-}" ]]; then echo "unauthorized" >&2; exit 1; fi
+  printf '%s' "$digest"
+elif [[ "$1" == "copy" ]]; then
+  src=""
+  dest="${@: -1}"
+  for arg in "$@"; do
+    case "$arg" in
+      docker://*@sha256:*) src="$arg" ;;
+    esac
+  done
+  if [[ -z "$src" ]]; then echo "no source" >&2; exit 1; fi
+  digest="${src##*@}"
+  ref="${dest#docker://}"
+  if [[ -n "${SHIM_SKOPEO_COPY_ERROR:-}" ]]; then echo "copy failed" >&2; exit 1; fi
+  printf '%s' "$digest" > "$state/$(echo "$ref" | tr '/:' '__')"
+  echo "$ref" >> "$state/.created_by_us"
+else
+  exit 2
+fi
+"""
+
+
 def _workflow_scripts() -> dict[str, str]:
     doc = yaml.safe_load(WORKFLOW.read_text())
     scripts = {}
@@ -153,7 +182,7 @@ def _workflow_scripts() -> dict[str, str]:
 def _make_env(tmp_path: Path) -> dict[str, str]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
-    for name, body in (("docker", DOCKER_SHIM), ("gh", GH_SHIM)):
+    for name, body in (("docker", DOCKER_SHIM), ("gh", GH_SHIM), ("skopeo", SKOPEO_SHIM)):
         path = bin_dir / name
         path.write_text(body)
         path.chmod(path.stat().st_mode | stat.S_IEXEC)
@@ -191,6 +220,8 @@ def _promote_env(**overrides) -> dict[str, str]:
         "RELEASE_TAG": "v2.0.0",
         "GITHUB_REPOSITORY": "owner/repo",
         "GITHUB_OUTPUT": "/dev/null",
+        "QUARANTINE_AUTHFILE": "/dev/null",
+        "PRODUCTION_AUTHFILE": "/dev/null",
     }
     base.update(overrides)
     return base

@@ -15,10 +15,11 @@ permissions:
   actions: read
 
 concurrency:
-  # One release mutation at a time across tag pushes, dispatches and retries:
-  # concurrent runs must never race on immutable refs or the governed latest
-  # alias (F03 release serialization).
-  group: release-publication
+  # Serialize runs for the SAME release identity (tag or dispatched ref) so a
+  # retry of one release cannot interleave with itself. Distinct releases are
+  # made race-safe by the three-state immutable-ref conflict checks below;
+  # operators sequence concurrent distinct releases.
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.release_ref || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -217,18 +218,66 @@ jobs:
     steps:
       - name: Set up registry-to-registry promotion tooling
         uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v3
-      - name: Log in read-only to quarantine registry
-        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4
-        with:
-          registry: ${{ vars.MCP_QUARANTINE_REGISTRY }}
-          username: ${{ secrets.MCP_QUARANTINE_READ_USERNAME }}
-          password: ${{ secrets.MCP_QUARANTINE_READ_TOKEN }}
-      - name: Log in to production GHCR
+      - name: Prepare credential-isolated promotion tooling
+        env:
+          QUARANTINE_REGISTRY: ${{ vars.MCP_QUARANTINE_REGISTRY }}
+          QUARANTINE_READ_USERNAME: ${{ secrets.MCP_QUARANTINE_READ_USERNAME }}
+          QUARANTINE_READ_TOKEN: ${{ secrets.MCP_QUARANTINE_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Per-side credentials (N3): Docker's file store keys credentials by
+          # registry host, so two ghcr.io logins would overwrite each other.
+          # skopeo instead receives TWO isolated authfiles: quarantine READ
+          # here, production write in its own file below. The candidate job's
+          # credentials are never combined with production authority.
+          if ! command -v skopeo >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq skopeo
+          fi
+          umask 077
+          q_auth="$RUNNER_TEMP/quarantine-auth.json"
+          python3 - "$QUARANTINE_REGISTRY" "$QUARANTINE_READ_USERNAME" "$QUARANTINE_READ_TOKEN" "$q_auth" <<'PYA'
+          import json
+          import sys
+
+          registry, user, token, path = sys.argv[1:5]
+          payload = {"auths": {registry: {"auth": __import__("base64").b64encode(f"{user}:{token}".encode()).decode()}}}
+          open(path, "w").write(json.dumps(payload))
+          PYA
+          echo "QUARANTINE_AUTHFILE=$q_auth" >> "$GITHUB_ENV"
+      - name: Assert the exact quarantine digest via isolated credentials
+        env:
+          QUARANTINE_REF: ${{ needs.validate.outputs.quarantine_ref }}
+          EXPECTED_DIGEST: ${{ needs.validate.outputs.quarantine_digest }}
+        run: |
+          set -euo pipefail
+          source_ref="${QUARANTINE_REF%:*}@$EXPECTED_DIGEST"
+          digest="$(skopeo inspect --authfile "$QUARANTINE_AUTHFILE" --format '{{.Digest}}' "docker://$source_ref")"
+          test "$digest" = "$EXPECTED_DIGEST"
+      - name: Log in to production GHCR (inspection/verification only)
         uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Prepare isolated production authfile for promotion
+        env:
+          PRODUCTION_ACTOR: ${{ github.actor }}
+          PRODUCTION_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          p_auth="$RUNNER_TEMP/production-auth.json"
+          python3 - "ghcr.io" "$PRODUCTION_ACTOR" "$PRODUCTION_TOKEN" "$p_auth" <<'PYA'
+          import base64
+          import json
+          import sys
+
+          registry, user, token, path = sys.argv[1:5]
+          payload = {"auths": {registry: {"auth": base64.b64encode(f"{user}:{token}".encode()).decode()}}}
+          open(path, "w").write(json.dumps(payload))
+          PYA
+          echo "PRODUCTION_AUTHFILE=$p_auth" >> "$GITHUB_ENV"
       - name: Promote exact tested digest without checkout, load, build, or execution
         id: promote
         env:
@@ -282,7 +331,10 @@ jobs:
               echo "REF_UNOBSERVABLE: cannot determine the state of $ref; refusing to write" >&2
               exit 1
             fi
-            docker buildx imagetools create --prefer-index=false --tag "$ref" "$source_ref"
+            skopeo copy --all --preserve-digests \
+              --src-authfile "$QUARANTINE_AUTHFILE" \
+              --dest-authfile "$PRODUCTION_AUTHFILE" \
+              "docker://$source_ref" "docker://$ref"
             if current="$(remote_digest "$ref")"; then
               test "$current" = "$EXPECTED_DIGEST"
             else
@@ -311,7 +363,10 @@ jobs:
             test "$version_digest" = "$verified_digest"
             # latest is a governed mutable alias: it may move to THIS
             # verified digest only after the immutable identities exist.
-            docker buildx imagetools create --prefer-index=false --tag "$repository:latest" "$verified_source"
+            skopeo copy --all --preserve-digests \
+              --src-authfile "$QUARANTINE_AUTHFILE" \
+              --dest-authfile "$PRODUCTION_AUTHFILE" \
+              "docker://$verified_source" "docker://$repository:latest"
             if ! latest_digest="$(remote_digest "$repository:latest")"; then
               echo "REF_UNOBSERVABLE: cannot verify the latest alias after movement" >&2
               exit 1
@@ -332,8 +387,6 @@ jobs:
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: release-notes-${{ needs.validate.outputs.revision }}
-          run-id: ${{ github.run_id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Verify transferred release notes integrity
         if: needs.validate.outputs.release_tag != ''
         env:
