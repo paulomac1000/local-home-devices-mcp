@@ -87,7 +87,7 @@ async def test_exact_container_stdio_official_client() -> None:
             IMAGE,
         ],
     )
-    with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+    async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
         session.initialize()
         tools = session.list_tools()
         names = {tool.name for tool in tools.tools}
@@ -136,8 +136,8 @@ async def test_exact_container_streamable_http_official_client() -> None:
         base_url = f"http://127.0.0.1:{port}"
         _wait_http(f"{base_url}/health", container)
         headers = {"Authorization": "Bearer " + READ_TOKEN}
-        with (
-            httpx.Client(headers=headers) as client,
+        async with (
+            httpx.AsyncClient(headers=headers) as client,
             streamable_http_client(f"{base_url}/mcp", http_client=client) as (read, write, _),
             ClientSession(read, write) as session,
         ):
