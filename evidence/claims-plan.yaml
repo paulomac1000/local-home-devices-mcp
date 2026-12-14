@@ -181,3 +181,80 @@ profiles:
     - tests.compliance.test_registration_coverage::*
     result_files:
     - pytest-results.xml
+  - kind: compatibility
+    subject: linux|x64|python|3.13|python-compatibility
+    execution_id: test
+    selectors:
+    - '*'
+    result_files:
+    - pytest-results.xml
+  - kind: transport
+    subject: stdio:capability_listing
+    execution_id: test
+    selectors:
+    - tests.smoke.test_mcp_transport::*
+    - tests.integration.test_startup_transport_contract::*
+    result_files:
+    - pytest-results.xml
+  - kind: transport
+    subject: stdio:representative_read
+    execution_id: test
+    selectors:
+    - tests.smoke.test_mcp_transport::*
+    - tests.integration.test_startup_transport_contract::*
+    result_files:
+    - pytest-results.xml
+  - kind: transport
+    subject: stdio:failure_path
+    execution_id: test
+    selectors:
+    - tests.smoke.test_mcp_transport::*
+    - tests.integration.test_startup_transport_contract::*
+    - tests.unit.test_mutation_dispatch_contract::*
+    result_files:
+    - pytest-results.xml
+  - kind: transport
+    subject: stdio:write_boundary
+    execution_id: test
+    selectors:
+    - tests.smoke.test_mcp_transport::*
+    - tests.integration.test_startup_transport_contract::*
+    - tests.unit.test_mutation_dispatch_contract::*
+    - tests.integration.test_config_replay.TestWriteGateReplay::*
+    result_files:
+    - pytest-results.xml
+  - kind: transport
+    subject: streamable_http:capability_listing
+    execution_id: test
+    selectors:
+    - tests.integration.test_startup_transport_contract::*
+    - tests.integration.test_fastmcp_protocol::*
+    result_files:
+    - pytest-results.xml
+  - kind: transport
+    subject: streamable_http:representative_read
+    execution_id: test
+    selectors:
+    - tests.integration.test_startup_transport_contract::*
+    - tests.integration.test_fastmcp_protocol::*
+    result_files:
+    - pytest-results.xml
+  - kind: transport
+    subject: streamable_http:failure_path
+    execution_id: test
+    selectors:
+    - tests.integration.test_startup_transport_contract::*
+    - tests.integration.test_fastmcp_protocol::*
+    - tests.unit.test_mutation_dispatch_contract::*
+    result_files:
+    - pytest-results.xml
+  - kind: transport
+    subject: streamable_http:write_boundary
+    execution_id: test
+    selectors:
+    - tests.integration.test_startup_transport_contract::*
+    - tests.integration.test_fastmcp_protocol::*
+    - tests.unit.test_mutation_dispatch_contract::*
+    - tests.integration.test_config_replay.TestWriteGateReplay::*
+    result_files:
+    - pytest-results.xml
