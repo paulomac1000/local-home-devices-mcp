@@ -15,11 +15,12 @@ permissions:
   actions: read
 
 concurrency:
-  # Serialize runs for the SAME release identity (tag or dispatched ref) so a
-  # retry of one release cannot interleave with itself. Distinct releases are
-  # made race-safe by the three-state immutable-ref conflict checks below;
-  # operators sequence concurrent distinct releases.
-  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.release_ref || github.ref }}
+  # Serialize runs for the SAME release identity regardless of trigger form:
+  # tag push (refs/tags/vX), tag dispatch (vX) and SHA dispatch normalize to
+  # one group, so a retry cannot interleave with another run of the same
+  # release. Distinct releases are race-safe via the three-state conflict
+  # checks; operators sequence concurrent distinct releases.
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.release_ref || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -55,6 +56,15 @@ jobs:
           if [[ "$EVENT_NAME" == "push" ]]; then
             release_tag="$EVENT_REF_NAME"
             requested="refs/tags/$release_tag"
+          else
+            # Canonical dispatch contract: bare v* tag or full SHA only. The
+            # qualified refs/tags/... form is a push-event concept and is
+            # rejected for dispatch so the concurrency key (inputs.release_ref)
+            # matches the tag-push key (github.ref_name) for the same release.
+            if [[ "$requested" == refs/tags/* ]]; then
+              echo "RELEASE_REF_QUALIFIED: pass the bare tag (vX.Y.Z) or full SHA; qualified refs/tags/... is reserved for push events" >&2
+              exit 1
+            fi
           fi
           if [[ "$requested" =~ ^[0-9a-f]{40}$ ]]; then
             revision="$requested"
@@ -77,13 +87,16 @@ jobs:
           if [[ -n "$release_tag" ]]; then
             test "$release_tag" = "v$version"
             test "$(git rev-parse "refs/tags/$release_tag^{commit}")" = "$revision"
-            # Releases are cut from the main tip. A re-dispatch of an older
-            # release after a newer one exists would regress the governed
-            # latest alias; refuse it here instead (release-recovery F).
-            test "$revision" = "$(git rev-parse origin/main)" || {
-              echo "RELEASE_TAG_STALE: $release_tag no longer points at the main tip; refusing republication" >&2
+            # Releases are cut from the main tip, but an INTERRUPTED release
+            # may legitimately re-dispatch after main advanced with
+            # workflow-only commits. The stale rule is therefore: refuse only
+            # when a NEWER release tag already exists (re-publishing an older
+            # release would regress the governed latest alias).
+            newest_release_tag="$(git tag --list 'v*' --sort=-v:refname | head -n 1)"
+            if [ -n "$newest_release_tag" ] && [ "$newest_release_tag" != "$release_tag" ]; then
+              echo "RELEASE_TAG_STALE: $newest_release_tag is newer than $release_tag; refusing republication that would regress the latest alias" >&2
               exit 1
-            }
+            fi
           fi
           echo "revision=$revision" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -321,10 +334,11 @@ jobs:
           # Only a confirmed absent reference may be created; conflicting or
           # unobservable references block the mutation.
           inspect_err="$(mktemp)"
-          # Confirmed absence requires the registry to answer about THIS
-          # reference. Generic transport/credential/infra failures that
-          # merely mention "not found" (credential helper, endpoint lookup)
-          # must classify as UNOBSERVABLE, never absence.
+          # Confirmed absence requires an authoritative client answer about
+          # THIS reference: a top-level "ERROR: ...: not found" diagnostic
+          # naming the full reference. Wrapped transport, credential-helper
+          # and endpoint failures classify as UNOBSERVABLE and abort the
+          # promotion instead of being misread as absence.
           remote_digest() {
             local out err
             err="$(mktemp)"
@@ -333,8 +347,13 @@ jobs:
               printf '%s' "$out"
               return 0
             fi
-            if grep -qiE "not found|manifest unknown|no such manifest|name unknown|MANIFEST_UNKNOWN|NAME_UNKNOWN" "$err" \
-               && grep -qiF "${1%%@*}" "$err"; then
+            local ref_name="${1%%@*}"
+            # Absence requires a response that names the inspected reference.
+            # A bare structured token (e.g. NAME_UNKNOWN from a
+            # credential-restricted client) does not prove absence — a repo
+            # can exist while the client lacks access — so it is
+            # UNOBSERVABLE, never a create trigger.
+            if grep -Eq "^ERROR: .*(${ref_name}): (not found|manifest unknown|no such manifest|name unknown)\s*$" "$err"; then
               rm -f "$err"
               return 1
             fi

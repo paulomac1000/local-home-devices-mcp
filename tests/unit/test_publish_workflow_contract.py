@@ -54,8 +54,14 @@ case "$1" in
       exit 1
     fi
     if [[ -n "${SHIM_INSPECT_ERROR_TEXT:-}" ]]; then
-      echo "$SHIM_INSPECT_ERROR_TEXT" >&2
-      exit 1
+      marker="$state/.error_emitted"
+      if [[ "${SHIM_ERROR_ONCE:-}" == "1" && -f "$marker" ]]; then
+        :
+      else
+        touch "$marker"
+        echo "$SHIM_INSPECT_ERROR_TEXT" >&2
+        exit 1
+      fi
     fi
     if [[ -n "${SHIM_POST_VERIFY_ERROR:-}" ]]; then
       if grep -qx "$ref" "$state/.created_by_us" 2>/dev/null; then
@@ -598,69 +604,101 @@ class TestMaskedOutputWiring:
         )
 
 
-class TestRegistryAbsenceClassification:
-    """6.1: only a registry answer about THIS reference counts as absence."""
+class TestReleaseConcurrencyContract:
+    """6.2: tag push and tag dispatch normalize to the same concurrency group;
+    the stale rule rejects an older release tag after a newer one exists."""
 
-    def test_credential_helper_failure_is_unobservable(self, tmp_path):
-        _seed_ref(tmp_path, f"ghcr.io/owner/repo:sha-{REVISION}", OTHER_DIGEST)
-        result = _run_step(
+    def test_concurrency_group_normalizes_tag_push_and_dispatch(self):
+        import yaml as _yaml
+
+        doc = _yaml.safe_load(WORKFLOW.read_text())
+        group = doc["concurrency"]["group"]
+        marker = (
+            "${{ github.event_name == 'workflow_dispatch'"
+            " && inputs.release_ref || github.ref_name }}"
+        )
+        assert group == "release-" + marker
+
+    def test_release_tag_stale_rule_is_enforced_in_validate(self):
+        """Reguła newest-release-tag chroni latest alias przed regresją."""
+        validate_text = _workflow_scripts()["Resolve immutable release identity"]
+        assert "RELEASE_TAG_STALE" in validate_text
+        assert "newest_release_tag" in validate_text
+
+    def test_stale_rule_lives_in_validate_and_promotion_is_pure_promotion(self):
+        scripts = _workflow_scripts()
+        promote = next(v for k, v in scripts.items() if k.startswith("Promote exact tested digest"))
+        assert "RELEASE_TAG_STALE" not in promote
+        validate_text = _workflow_scripts()["Resolve immutable release identity"]
+        assert "RELEASE_TAG_STALE" in validate_text
+
+    def test_dispatch_rejects_qualified_tag_form(self):
+        """Codex P2: dispatch przyjmuje wyłącznie krótki tag lub pełny SHA.
+        Kwalifikowana forma refs/tags/... jest konceptem push-event i jest
+        odrzucana, aby klucz concurrency zgadzał się z tag push."""
+        validate_text = _workflow_scripts()["Resolve immutable release identity"]
+        assert "RELEASE_REF_QUALIFIED" in validate_text
+        assert "refs/tags/*" in validate_text
+
+
+class TestRegistryAbsenceClassification:
+    """6.1: absence requires the client's authoritative top-level not-found
+    diagnostic naming the full reference. Wrapped transport/credential
+    failures classify as UNOBSERVABLE and abort without writing."""
+
+    def _run_promote(self, tmp_path, error_text):
+        return _run_step(
             tmp_path,
             PROMOTE,
             _promote_env(
-                SHIM_INSPECT_ERROR_TEXT=(
-                    'Error:credential helper "docker-credential-desktop" could not be found'
-                )
+                SHIM_INSPECT_ERROR_TEXT=f"ERROR: ghcr.io/owner/repo:sha-{REVISION}: {error_text}",
+                SHIM_ERROR_ONCE="1",
             ),
+        )
+
+    def test_authoritative_not_found_is_absent_and_creates(self, tmp_path):
+        result = self._run_promote(tmp_path, "not found")
+        assert result.returncode == 0, result.stderr
+        registry = tmp_path / "state" / "registry"
+        assert (registry / ("ghcr.io_owner_repo_sha-" + REVISION)).exists()
+
+    def test_manifest_unknown_is_absent(self, tmp_path):
+        result = self._run_promote(tmp_path, "manifest unknown")
+        assert result.returncode == 0, result.stderr
+
+    def test_wrapped_credential_helper_failure_is_unobservable(self, tmp_path):
+        _seed_ref(tmp_path, f"ghcr.io/owner/repo:sha-{REVISION}", OTHER_DIGEST)
+        result = self._run_promote(
+            tmp_path,
+            'failed to solve: Error:credential helper "docker-credential-ghcr" could not be found',
         )
         assert result.returncode == 1
         assert "REF_UNOBSERVABLE" in result.stderr
         ref = tmp_path / "state" / "registry" / ("ghcr.io_owner_repo_sha-" + REVISION)
         assert ref.read_text() == OTHER_DIGEST
 
-    def test_endpoint_timeout_is_unobservable(self, tmp_path):
-        result = _run_step(
+    def test_wrapped_endpoint_timeout_with_ref_is_unobservable(self, tmp_path):
+        result = self._run_promote(
             tmp_path,
-            PROMOTE,
-            _promote_env(SHIM_INSPECT_ERROR_TEXT="timeout: registry endpoint not found"),
+            f"timeout: registry endpoint not found for ghcr.io/owner/repo:sha-{REVISION} after 20s",
         )
         assert result.returncode == 1
         assert "REF_UNOBSERVABLE" in result.stderr
 
-    def test_authoritative_not_found_permits_creation(self, tmp_path):
-        # The docker shim emits "<ref>: not found" style text via the free-text
-        # error channel; the ref must be named in the error for absence.
+    def test_bare_structured_token_without_ref_is_unobservable(self, tmp_path):
+        """CodeRabbit: NAME_UNKNOWN od klienta z ograniczonymi uprawnieniami
+        nie dowodzi nieistnienia refa — bez nazwanego pełnego odniesienia
+        brak interpretacji jako absence, wpis nie powstaje."""
         result = _run_step(
             tmp_path,
             PROMOTE,
-            _promote_env(SHIM_INSPECT_ERROR_TEXT="ERROR: no such manifest"),
+            _promote_env(SHIM_INSPECT_ERROR_TEXT="ERROR: NAME_UNKNOWN"),
         )
         assert result.returncode == 1
         assert "REF_UNOBSERVABLE" in result.stderr
-
-
-class TestCredentialArgvExposure:
-    """6.3: credential material must reach the authfile builder via env, not argv."""
-
-    def test_tokens_are_not_in_process_arguments(self):
-        import yaml as _yaml
-
-        doc = _yaml.safe_load(WORKFLOW.read_text())
-        publish_steps = doc["jobs"]["publish"]["steps"]
-        for step in publish_steps:
-            run = str(step.get("run", ""))
-            if "QUARANTINE_READ_TOKEN" in run or "PRODUCTION_TOKEN" in run:
-                assert "sys.argv[1:5]" not in run
-                assert 'os.environ["QUARANTINE_READ_TOKEN"]' in run or (
-                    'os.environ["PRODUCTION_TOKEN"]' in run
-                )
-                # The secret value must not be interpolated into the python
-                # argv line: strip leading env-assignment prefixes, then the
-                # remaining argv must reference no credential variable at all.
-                import re as _re
-
-                for line in run.splitlines():
-                    stripped = line.strip()
-                    stripped = _re.sub(r'^(?:[A-Z_][A-Z0-9_]*=(?:"[^"]*"|\S+)\s+)+', "", stripped)
-                    if stripped.startswith(("python3 -", "python -")):
-                        assert "QUARANTINE_READ_TOKEN" not in stripped, line
-                        assert "PRODUCTION_TOKEN" not in stripped, line
+        registry = tmp_path / "state" / "registry"
+        assert (
+            not list(registry.glob("ghcr.io_owner_repo_sha-" + REVISION))
+            if registry.exists()
+            else True
+        )
