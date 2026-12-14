@@ -29,9 +29,9 @@ TODO(release-owner): Keep the credential-scoped quarantine contract (README "Rel
 the fleet-sanctioned pattern is ghcr.io with the distinct `*-quarantine` repository namespace
 (a registry on a distinct domain is equally acceptable as long as the namespace differs from
 production), with a write credential scoped to the quarantine namespace and a separate
-read-only credential for the protected publisher. Rehearsals must prove quarantine digest ==
-promoted GHCR digest and that the publisher never checks out, loads, builds, or executes the
-candidate image/source.
+read-only credential for the protected publisher. Execute a disposable release rehearsal for
+the final artifact and prove quarantine digest == promoted GHCR digest and that the protected
+publisher never checks out, loads, builds, or executes the candidate image/source.
 
 TODO(acceptance-owner): Produce provider-backed adoption evidence with an immutable verifier
 outside the assessed tree and obtain an independent review bound to the same exact final SHA.
