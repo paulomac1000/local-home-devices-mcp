@@ -137,6 +137,25 @@ jobs:
             --claims-profile lhd-rules \
             --execution-record evidence/executions/test.json \
             --output evidence/report.json
+          python .standards/contracts/write_evidence_report.py \
+            --repository "$GITHUB_REPOSITORY" \
+            --source-head-sha "$SOURCE_HEAD_SHA" \
+            --tested-checkout-sha "$(git rev-parse HEAD)" \
+            --run-id "$GITHUB_RUN_ID" \
+            --workflow-path .github/workflows/ci.yml \
+            --workflow-name CI \
+            --event "$GITHUB_EVENT_NAME" \
+            --job-name test \
+            --lane python-compatibility \
+            --claims-plan evidence/claims-plan.yaml \
+            --claims-profile lhd-rules \
+            --execution-record evidence/executions/test.json \
+            --dynamic-kind compatibility \
+            --dynamic-subject "linux|x64|python|3.13|python-compatibility" \
+            --dynamic-execution-id test \
+            --dynamic-combination-json '{"operating_system":"linux","architecture":"x64","runtime":"python","version":"3.13","lane":"python-compatibility"}' \
+            --dynamic-selector '*' \
+            --output evidence/compatibility-report.json
       - name: Upload test evidence report
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -145,6 +164,7 @@ jobs:
             pytest-results.xml
             coverage.xml
             evidence/report.json
+            evidence/compatibility-report.json
             evidence/executions/test.json
           retention-days: 90
           if-no-files-found: error
