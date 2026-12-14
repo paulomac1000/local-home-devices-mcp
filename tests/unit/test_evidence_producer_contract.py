@@ -211,7 +211,7 @@ def test_repo_claims_plan_format_and_catalog_scope() -> None:
     assert plan["format"] == "ai-skills-claim-plan"
     assert rule_claims <= catalog_rules, rule_claims - catalog_rules
     # compatibility + transport claims: exactly one combination claim and the
-    # full 2x4 transport check matrix
+    # full 2x4 transport check matrix, bound to real MCP transport tests
     compat = [claim for claim in claims if claim["kind"] == "compatibility"]
     transport = [claim for claim in claims if claim["kind"] == "transport"]
     assert len(compat) == 1 and compat[0]["subject"] == "linux|x64|python|3.13|python-compatibility"
@@ -220,6 +220,28 @@ def test_repo_claims_plan_format_and_catalog_scope() -> None:
         for transport in ("stdio", "streamable_http")
         for field in ("capability_listing", "representative_read", "failure_path", "write_boundary")
     }
+    for claim in transport:
+        joined = " ".join(claim["selectors"])
+        assert "test_real_transports" in joined or "test_fastmcp_protocol" in joined, claim[
+            "subject"
+        ]
+    # artifact claims carry the exact wheel/image content binding and probe
+    # commands, so verify_artifact can match content_digest/commands_digest
+    artifacts = {claim["subject"]: claim for claim in claims if claim["kind"] == "artifact"}
+    wheel = artifacts.get("local_home_devices_mcp-2.0.0-py3-none-any.whl")
+    image = artifacts.get("local-home-devices-mcp exact container image archive")
+    assert wheel is not None and image is not None
+    assert wheel["content_path"] == "evidence/dist/local_home_devices_mcp-2.0.0-py3-none-any.whl"
+    assert image["content_path"] == "evidence/image.tar.gz"
+    assert wheel["execution_id"] == "wheel" and image["execution_id"] == "container"
+    assert wheel["commands"] == [
+        "python -m pytest tests/integration/test_wheel_artifact.py"
+        " --junitxml=wheel-artifact-junit.xml -q",
+    ]
+    assert image["commands"] == [
+        "python -m pytest tests/compliance/test_exact_container_probes.py"
+        " --junitxml=container-probes-junit.xml -q",
+    ]
 
 
 def test_missing_execution_record_is_rejected(tmp_path: Path) -> None:
