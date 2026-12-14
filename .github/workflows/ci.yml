@@ -181,7 +181,7 @@ jobs:
               stdio /tmp/exact-wheel/bin/local-home-devices-mcp
       - name: Record exact-wheel artifact smoke as canonical execution
         run: |
-          python -m pip install pytest mcp
+          python -m pip install pytest 'mcp==1.28.1'
           mkdir -p evidence/executions
           python .standards/contracts/run_evidence_command.py \
             --execution-id wheel \
