@@ -25,10 +25,13 @@ especially DEADLINE_EXCEEDED versus UNKNOWN_OUTCOME, target disappearance, and a
 TODO(real-system-agent): Verify Docker sidecar confinement once the privileged adapter is split
 from the MCP process; the MCP container must not mount docker.sock directly.
 
-TODO(release-owner): Configure an isolated quarantine registry on a domain other than ghcr.io,
-with scoped write and separate read-only credentials, then execute a disposable 2.0.0 release
-rehearsal proving quarantine digest == promoted GHCR digest and that the protected publisher
-never checks out, loads, builds, or executes the candidate image/source.
+TODO(release-owner): Keep the credential-scoped quarantine contract (README "Release flow"):
+the fleet-sanctioned pattern is ghcr.io with the distinct `*-quarantine` repository namespace
+(a registry on a distinct domain is equally acceptable as long as the namespace differs from
+production), with a write credential scoped to the quarantine namespace and a separate
+read-only credential for the protected publisher. Execute a disposable release rehearsal for
+the final artifact and prove quarantine digest == promoted GHCR digest and that the protected
+publisher never checks out, loads, builds, or executes the candidate image/source.
 
 TODO(acceptance-owner): Produce provider-backed adoption evidence with an immutable verifier
 outside the assessed tree and obtain an independent review bound to the same exact final SHA.

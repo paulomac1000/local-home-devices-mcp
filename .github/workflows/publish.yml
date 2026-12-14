@@ -353,10 +353,25 @@ jobs:
             # credential-restricted client) does not prove absence — a repo
             # can exist while the client lacks access — so it is
             # UNOBSERVABLE, never a create trigger.
-            if grep -Eq "^ERROR: .*(${ref_name}): (not found|manifest unknown|no such manifest|name unknown)\s*$" "$err"; then
-              rm -f "$err"
-              return 1
-            fi
+            # Matching is literal with an explicit ": " boundary after the
+            # full reference: a regex would treat "." in the registry host as
+            # a wildcard, and an unanchored substring would let a longer tag
+            # (repo:sha-XXXX containing repo:sha-XX) classify as this ref.
+            while IFS= read -r inspect_line; do
+              case "$inspect_line" in
+                "ERROR: ${ref_name}: not found" \
+                  | "ERROR: ${ref_name}: manifest unknown" \
+                  | "ERROR: ${ref_name}: no such manifest" \
+                  | "ERROR: ${ref_name}: name unknown" \
+                  | "ERROR: "*": ${ref_name}: not found" \
+                  | "ERROR: "*": ${ref_name}: manifest unknown" \
+                  | "ERROR: "*": ${ref_name}: no such manifest" \
+                  | "ERROR: "*": ${ref_name}: name unknown")
+                  rm -f "$err"
+                  return 1
+                  ;;
+              esac
+            done < "$err"
             cat "$err" >&2
             rm -f "$err"
             return 2
