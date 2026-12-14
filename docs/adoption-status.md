@@ -34,7 +34,7 @@ The v2.0.0 release is published and deployed from the exact published artifact:
 
 - Release source revision `5dde2055ee6eb44441902037ea21d6969e4ae6c9` (annotated tag `v2.0.0`); GitHub Release published (non-draft) with the revision, image digest and notes digest bound into the release body.
 - Image `ghcr.io/paulomac1000/local-home-devices-mcp@sha256:855fde3f55df6f645ab072e4c1dc54263ab037235f2f53f3aa0eb17c1196568a`; immutable `sha-5dde2055…`, `2.0.0` and `latest` refs verified equal; registry attestation verified.
-- The deployment host runs this exact digest (running image id == manifest digest) over loopback Streamable HTTP with a static-token development auth profile; official-client runtime acceptance (anonymous denial, scoped tool surface, pre-I/O target/authorization denial, legacy route absence, fail-closed MQTT/camera controls) and OpenHASP capability deactivation (secret-egress boundary unreachable) were independently observed on it.
+- The deployment host runs this exact digest (containerd image store: the container image id equals the registry manifest digest; the image config digest is sha256:86bec538991158b51c5290adfa08cb5d239b04c30dc69e20a20c244e2fcf58ce) over loopback Streamable HTTP with a static-token development auth profile; official-client runtime acceptance (anonymous denial, scoped tool surface, pre-I/O target/authorization denial, legacy route absence, fail-closed MQTT/camera controls) and OpenHASP capability deactivation (secret-egress boundary unreachable) were independently observed on it.
 
 Still outstanding, and explicitly **not** superseded by the release:
 

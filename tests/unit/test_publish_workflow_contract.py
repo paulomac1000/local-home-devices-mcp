@@ -646,12 +646,18 @@ class TestRegistryAbsenceClassification:
     diagnostic naming the full reference. Wrapped transport/credential
     failures classify as UNOBSERVABLE and abort without writing."""
 
-    def _run_promote(self, tmp_path, error_text):
+    def _run_promote(self, tmp_path, error_text, *, sibling=False, dot_wildcard=False):
+        if sibling:
+            text = f"ERROR: ghcr.io/owner/repo:sha-{REVISION}X9: not found"
+        elif dot_wildcard:
+            text = f"ERROR: ghcrXio/owner/repo:sha-{REVISION}: not found"
+        else:
+            text = f"ERROR: ghcr.io/owner/repo:sha-{REVISION}: {error_text}"
         return _run_step(
             tmp_path,
             PROMOTE,
             _promote_env(
-                SHIM_INSPECT_ERROR_TEXT=f"ERROR: ghcr.io/owner/repo:sha-{REVISION}: {error_text}",
+                SHIM_INSPECT_ERROR_TEXT=text,
                 SHIM_ERROR_ONCE="1",
             ),
         )
@@ -681,6 +687,24 @@ class TestRegistryAbsenceClassification:
         result = self._run_promote(
             tmp_path,
             f"timeout: registry endpoint not found for ghcr.io/owner/repo:sha-{REVISION} after 20s",
+        )
+        assert result.returncode == 1
+        assert "REF_UNOBSERVABLE" in result.stderr
+
+    def test_sibling_ref_containing_ours_is_unobservable(self, tmp_path):
+        """Dłuższy tag zawierający nasz ref jako prefiks (repo:sha-<REV>X)
+        nie może zostać zaklasyfikowany jako nieobecność NASZEGO refu."""
+        result = self._run_promote(tmp_path, None, sibling=True)
+        assert result.returncode == 1
+        assert "REF_UNOBSERVABLE" in result.stderr
+
+    def test_dot_wildcard_error_does_not_match_literal_ref(self, tmp_path):
+        """Nieescaped kropka rejestru hosta nie może działać jako wildcard:
+        'ghcrXio/...' nie jest naszym refem 'ghcr.io/...'."""
+        result = self._run_promote(
+            tmp_path,
+            "not found",
+            dot_wildcard=True,
         )
         assert result.returncode == 1
         assert "REF_UNOBSERVABLE" in result.stderr
