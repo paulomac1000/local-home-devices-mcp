@@ -206,9 +206,20 @@ def test_repo_claims_plan_format_and_catalog_scope() -> None:
     plan = yaml.safe_load(CLAIMS_PLAN.read_text())
     catalog = yaml.safe_load((STANDARDS / "contracts" / "rule-catalog.yaml").read_text())
     catalog_rules = {rule["id"] for rule in catalog["skills"]["mcp-server-architect"]["rules"]}
-    planned = {claim["subject"] for claim in plan["profiles"]["lhd-rules"]}
+    claims = plan["profiles"]["lhd-rules"]
+    rule_claims = {claim["subject"] for claim in claims if claim["kind"] == "rule"}
     assert plan["format"] == "ai-skills-claim-plan"
-    assert planned <= catalog_rules, planned - catalog_rules
+    assert rule_claims <= catalog_rules, rule_claims - catalog_rules
+    # compatibility + transport claims: exactly one combination claim and the
+    # full 2x4 transport check matrix
+    compat = [claim for claim in claims if claim["kind"] == "compatibility"]
+    transport = [claim for claim in claims if claim["kind"] == "transport"]
+    assert len(compat) == 1 and compat[0]["subject"] == "linux|x64|python|3.13|python-compatibility"
+    assert {claim["subject"] for claim in transport} == {
+        f"{transport}:{field}"
+        for transport in ("stdio", "streamable_http")
+        for field in ("capability_listing", "representative_read", "failure_path", "write_boundary")
+    }
 
 
 def test_missing_execution_record_is_rejected(tmp_path: Path) -> None:
