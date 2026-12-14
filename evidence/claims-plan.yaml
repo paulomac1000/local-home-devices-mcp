@@ -1,0 +1,183 @@
+format: ai-skills-claim-plan
+profiles:
+  lhd-rules:
+  - kind: rule
+    subject: mcp.architecture.boundaries
+    execution_id: test
+    selectors:
+    - tests.unit.test_canonical_contract::*
+    - tests.compliance.test_composition_runtime::*
+    - tests.unit.test_compose_topology_contract*::*
+    result_files:
+    - pytest-results.xml
+  - kind: rule
+    subject: mcp.sdk.compatibility-isolation
+    execution_id: test
+    selectors:
+    - tests.integration.test_fastmcp_protocol::*
+    - tests.unit.test_legacy_compat::*
+    result_files:
+    - pytest-results.xml
+  - kind: rule
+    subject: mcp.configuration.lifecycle
+    execution_id: test
+    selectors:
+    - tests.unit.test_config::*
+    - tests.unit.test_config_compliance::*
+    result_files:
+    - pytest-results.xml
+  - kind: rule
+    subject: mcp.identity.target-binding
+    execution_id: test
+    selectors:
+    - tests.unit.test_targeting::*
+    - tests.unit.test_target_identity_contract*::*
+    - tests.unit.test_iot_hikvision.TestCameraTargetBinding::*
+    result_files:
+    - pytest-results.xml
+  - kind: rule
+    subject: mcp.components.public-contract
+    execution_id: test
+    selectors:
+    - tests.unit.test_public_component_kernel::*
+    - tests.unit.test_server_contract::*
+    - tests.compliance.test_registration_coverage::*
+    result_files:
+    - pytest-results.xml
+  - kind: rule
+    subject: mcp.discovery.progressive
+    execution_id: test
+    selectors:
+    - tests.unit.test_iot_discovery.TestDiscoveryToolImpls::*
+    - tests.unit.test_iot_discovery.TestInventoryProjection::*
+    - tests.unit.test_iot_discovery.TestNameResolution::*
+    result_files:
+    - pytest-results.xml
+  - kind: rule
+    subject: mcp.manifest.complete
+    execution_id: test
+    selectors:
+    - tests.unit.test_manifests::*
+    - tests.unit.test_manifests_compliance::*
+    - tests.unit.test_constants.TestCanonicalManifestSemanticRules::*
+    result_files:
+    - pytest-results.xml
+  - kind: rule
+    subject: mcp.retry.fail-closed
+    execution_id: test
+    selectors:
+    - tests.unit.test_mutation_dispatch_contract*::*
+    result_files:
+    - pytest-results.xml
+  - kind: rule
+    subject: mcp.transport.supported
+    execution_id: test
+    selectors:
+    - tests.integration.test_startup_transport_contract::*
+    - tests.unit.test_transports::*
+    - tests.smoke.test_mcp_transport::*
+    result_files:
+    - pytest-results.xml
+  - kind: rule
+    subject: mcp.transport.remote-hardening
+    execution_id: test
+    selectors:
+    - tests.unit.test_http_boundary::*
+    - tests.integration.test_device_http_limits::*
+    - tests.unit.test_validators_hardening::*
+    result_files:
+    - pytest-results.xml
+  - kind: rule
+    subject: mcp.deadline.concurrency
+    execution_id: test
+    selectors:
+    - tests.integration.test_startup_http_deadline::*
+    - tests.unit.test_docker_engine_deadline::*
+    - tests.unit.test_docker_sidecar_deadline::*
+    - tests.unit.test_hikvision_sidecar_deadline::*
+    result_files:
+    - pytest-results.xml
+  - kind: rule
+    subject: mcp.response.structured
+    execution_id: test
+    selectors:
+    - tests.unit.test_constants.TestResponseHelpers::*
+    - tests.unit.test_constants.TestSanitizeResponseData::*
+    - tests.compliance.test_legacy_results.TestCanonicalPilotOutcomeNormalization::*
+    - tests.unit.test_projection_typing_contract*::*
+    result_files:
+    - pytest-results.xml
+  - kind: rule
+    subject: mcp.authorization.server-side
+    execution_id: test
+    selectors:
+    - tests.unit.test_middleware.TestAuthMiddleware::*
+    - tests.unit.test_policy.TestPilotMutationAuthorization::*
+    - tests.compliance.test_policy_runtime::*
+    result_files:
+    - pytest-results.xml
+  - kind: rule
+    subject: mcp.filesystem.containment
+    execution_id: test
+    selectors:
+    - tests.unit.test_artifacts::*
+    - tests.unit.test_iot_config.TestObservationArtifactBoundary::*
+    result_files:
+    - pytest-results.xml
+  - kind: rule
+    subject: mcp.artifact.ownership
+    execution_id: test
+    selectors:
+    - tests.compliance.test_artifact_runtime::*
+    result_files:
+    - pytest-results.xml
+  - kind: rule
+    subject: mcp.backends.identity
+    execution_id: test
+    selectors:
+    - tests.unit.test_target_identity_contract*::*
+    - tests.unit.test_iot_config.TestPilotIdentityBinding::*
+    result_files:
+    - pytest-results.xml
+  - kind: rule
+    subject: mcp.operations.observable
+    execution_id: test
+    selectors:
+    - tests.unit.test_middleware.TestLoggingMiddleware::*
+    - tests.unit.test_constants.TestLogging::*
+    result_files:
+    - pytest-results.xml
+  - kind: rule
+    subject: mcp.health.readiness
+    execution_id: test
+    selectors:
+    - tests.compliance.test_composition_runtime::*
+    - tests.e2e.test_server_api::*
+    result_files:
+    - pytest-results.xml
+  - kind: rule
+    subject: mcp.artifact.exact
+    execution_id: test
+    selectors:
+    - tests.compliance.test_release_and_image_contract::*
+    - tests.unit.test_publish_workflow_contract.TestPromotionIdentity::*
+    - tests.integration.test_wheel_artifact::*
+    result_files:
+    - pytest-results.xml
+  - kind: rule
+    subject: mcp.migration.accounted
+    execution_id: test
+    selectors:
+    - tests.unit.test_legacy_compat::*
+    - tests.compliance.test_legacy_results::*
+    result_files:
+    - pytest-results.xml
+  - kind: rule
+    subject: mcp.verification.layered
+    execution_id: test
+    selectors:
+    - tests.unit.test_canonical_contract::*
+    - tests.integration.test_mock_runtime::*
+    - tests.compliance.test_registration_coverage::*
+    result_files:
+    - pytest-results.xml
