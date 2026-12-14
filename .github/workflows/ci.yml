@@ -108,7 +108,7 @@ jobs:
             --execution-id test \
             --result-file pytest-results.xml \
             --output evidence/executions/test.json \
-            -- .venv/bin/python -m pytest -m 'not real_system' \
+            -- python -m pytest -m 'not real_system' \
             --junitxml=pytest-results.xml \
             --cov=local_home_devices_mcp --cov=tools \
             --cov-report=term-missing --cov-report=xml
