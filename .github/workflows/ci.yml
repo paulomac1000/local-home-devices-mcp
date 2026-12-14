@@ -278,7 +278,7 @@ jobs:
           fetch-depth: 1
       - name: Record exact-container probes as canonical execution
         run: |
-          python -m pip install pytest
+          python -m pip install pytest pytest-asyncio 'mcp==1.28.1'
           mkdir -p evidence/executions
           MCP_CONTAINER_IMAGE_TAG="local-home-devices-mcp:${GITHUB_SHA}" \
           python .standards/contracts/run_evidence_command.py \

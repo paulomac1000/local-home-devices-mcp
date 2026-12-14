@@ -20,6 +20,8 @@ import time
 import httpx
 import pytest
 
+pytestmark = [pytest.mark.asyncio]
+
 mcp = pytest.importorskip("mcp", reason="official MCP client dependency is required")
 from mcp import ClientSession, StdioServerParameters  # noqa: E402
 from mcp.client.stdio import stdio_client  # noqa: E402
@@ -69,7 +71,7 @@ def _wait_http(url: str, container: str) -> None:
 @pytest.mark.skipif(
     not _image_available(), reason="exact container image is not available in this environment"
 )
-def test_exact_container_stdio_official_client() -> None:
+async def test_exact_container_stdio_official_client() -> None:
     params = StdioServerParameters(
         command="docker",
         args=[
@@ -101,7 +103,7 @@ def test_exact_container_stdio_official_client() -> None:
 @pytest.mark.skipif(
     not _image_available(), reason="exact container image is not available in this environment"
 )
-def test_exact_container_streamable_http_official_client() -> None:
+async def test_exact_container_streamable_http_official_client() -> None:
     port = _free_port()
     container = "lhd-evidence-probe"
     subprocess.run(
