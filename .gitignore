@@ -18,3 +18,8 @@ data/
 requirements.lock
 wheelhouse/
 locks/
+
+# local evidence byproducts (never commit; CI uploads them as artifacts)
+pytest-results.xml
+coverage.xml
+.evidence/

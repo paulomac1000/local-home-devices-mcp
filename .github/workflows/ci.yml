@@ -81,9 +81,19 @@ jobs:
     timeout-minutes: 30
     needs: quality
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out the exact assessed revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      - name: Check out pinned evidence contracts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: paulomac1000/ai-skills
+          ref: ${{ env.AI_SKILLS_REVISION }}
+          path: .standards
+          persist-credentials: false
+          fetch-depth: 1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
@@ -92,14 +102,41 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e '.[dev]'
+      - name: Verify assessed source revision
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
       - name: Run zero-I/O application smoke
         run: MCP_MOCK_MODE=1 ENABLE_WRITE_OPERATIONS=1 python server.py --mock-self-test
-      - name: Run complete non-real-system suite including real transports
+      - name: Run complete non-real-system suite with canonical execution record
         run: |
-          python -m pytest -m 'not real_system' \
+          python .standards/contracts/run_evidence_command.py \
+            --execution-id test \
+            --result-file pytest-results.xml \
+            --output evidence/executions/test.json \
+            -- python -m pytest -m 'not real_system' \
             --junitxml=pytest-results.xml \
             --cov=local_home_devices_mcp --cov=tools \
             --cov-report=term-missing --cov-report=xml
+      - name: Write canonical evidence report
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          python .standards/contracts/write_evidence_report.py \
+            --repository "$GITHUB_REPOSITORY" \
+            --source-head-sha "$SOURCE_HEAD_SHA" \
+            --tested-checkout-sha "$(git rev-parse HEAD)" \
+            --run-id "$GITHUB_RUN_ID" \
+            --workflow-path .github/workflows/ci.yml \
+            --workflow-name CI \
+            --event "$GITHUB_EVENT_NAME" \
+            --job-name test \
+            --lane test \
+            --claims-plan evidence/claims-plan.yaml \
+            --claims-profile lhd-rules \
+            --execution-record evidence/executions/test.json \
+            --output evidence/report.json
       - name: Upload test evidence report
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -107,6 +144,8 @@ jobs:
           path: |
             pytest-results.xml
             coverage.xml
+            evidence/report.json
+            evidence/executions/test.json
           retention-days: 90
           if-no-files-found: error
 
