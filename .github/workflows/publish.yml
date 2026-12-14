@@ -56,6 +56,15 @@ jobs:
           if [[ "$EVENT_NAME" == "push" ]]; then
             release_tag="$EVENT_REF_NAME"
             requested="refs/tags/$release_tag"
+          else
+            # Canonical dispatch contract: bare v* tag or full SHA only. The
+            # qualified refs/tags/... form is a push-event concept and is
+            # rejected for dispatch so the concurrency key (inputs.release_ref)
+            # matches the tag-push key (github.ref_name) for the same release.
+            if [[ "$requested" == refs/tags/* ]]; then
+              echo "RELEASE_REF_QUALIFIED: pass the bare tag (vX.Y.Z) or full SHA; qualified refs/tags/... is reserved for push events" >&2
+              exit 1
+            fi
           fi
           if [[ "$requested" =~ ^[0-9a-f]{40}$ ]]; then
             revision="$requested"
@@ -339,8 +348,12 @@ jobs:
               return 0
             fi
             local ref_name="${1%%@*}"
-            if grep -Eq "^ERROR: .*(${ref_name}): (not found|manifest unknown|no such manifest|name unknown)\s*$" "$err" \
-               || grep -Eqi "MANIFEST_UNKNOWN|NAME_UNKNOWN" "$err"; then
+            # Absence requires a response that names the inspected reference.
+            # A bare structured token (e.g. NAME_UNKNOWN from a
+            # credential-restricted client) does not prove absence — a repo
+            # can exist while the client lacks access — so it is
+            # UNOBSERVABLE, never a create trigger.
+            if grep -Eq "^ERROR: .*(${ref_name}): (not found|manifest unknown|no such manifest|name unknown)\s*$" "$err"; then
               rm -f "$err"
               return 1
             fi

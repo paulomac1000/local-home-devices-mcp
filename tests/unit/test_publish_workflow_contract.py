@@ -632,6 +632,14 @@ class TestReleaseConcurrencyContract:
         validate_text = _workflow_scripts()["Resolve immutable release identity"]
         assert "RELEASE_TAG_STALE" in validate_text
 
+    def test_dispatch_rejects_qualified_tag_form(self):
+        """Codex P2: dispatch przyjmuje wyłącznie krótki tag lub pełny SHA.
+        Kwalifikowana forma refs/tags/... jest konceptem push-event i jest
+        odrzucana, aby klucz concurrency zgadzał się z tag push."""
+        validate_text = _workflow_scripts()["Resolve immutable release identity"]
+        assert "RELEASE_REF_QUALIFIED" in validate_text
+        assert "refs/tags/*" in validate_text
+
 
 class TestRegistryAbsenceClassification:
     """6.1: absence requires the client's authoritative top-level not-found
@@ -676,3 +684,21 @@ class TestRegistryAbsenceClassification:
         )
         assert result.returncode == 1
         assert "REF_UNOBSERVABLE" in result.stderr
+
+    def test_bare_structured_token_without_ref_is_unobservable(self, tmp_path):
+        """CodeRabbit: NAME_UNKNOWN od klienta z ograniczonymi uprawnieniami
+        nie dowodzi nieistnienia refa — bez nazwanego pełnego odniesienia
+        brak interpretacji jako absence, wpis nie powstaje."""
+        result = _run_step(
+            tmp_path,
+            PROMOTE,
+            _promote_env(SHIM_INSPECT_ERROR_TEXT="ERROR: NAME_UNKNOWN"),
+        )
+        assert result.returncode == 1
+        assert "REF_UNOBSERVABLE" in result.stderr
+        registry = tmp_path / "state" / "registry"
+        assert (
+            not list(registry.glob("ghcr.io_owner_repo_sha-" + REVISION))
+            if registry.exists()
+            else True
+        )
