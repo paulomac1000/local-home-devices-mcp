@@ -181,13 +181,14 @@ jobs:
               stdio /tmp/exact-wheel/bin/local-home-devices-mcp
       - name: Record exact-wheel artifact smoke as canonical execution
         run: |
-          python -m pip install pytest 'mcp==1.28.1'
+          python -m pip install pytest pytest-asyncio 'mcp==1.28.1'
           mkdir -p evidence/executions
+          WHEEL_PATH="$(ls dist/*.whl)" \
           python .standards/contracts/run_evidence_command.py \
             --execution-id wheel \
             --result-file wheel-artifact-junit.xml \
             --output evidence/executions/wheel.json \
-            -- python -m pytest tests/integration/test_wheel_artifact.py \
+            -- python -m pytest tests/compliance/test_exact_wheel_smoke.py \
             --junitxml=wheel-artifact-junit.xml -q
       - name: Upload exact wheel and lock candidates
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
