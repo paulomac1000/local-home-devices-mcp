@@ -50,6 +50,17 @@ def _run_gate(
         ("client connected from 10.44.0.9", "private-ipv4"),
         ("nic AA:BB:CC:DD:EE:FF", "mac-address"),
     ],
+    ids=[
+        "quoted",
+        "unquoted-json",
+        "unquoted-assignment",
+        "bearer",
+        "xml-quoted",
+        "xml-encoded",
+        "private-192",
+        "private-10",
+        "mac",
+    ],
 )
 def test_red_cases_are_detected(tmp_path: Path, content: str, rule: str) -> None:
     result = _run_gate(tmp_path, content)
@@ -69,6 +80,7 @@ def test_red_cases_are_detected(tmp_path: Path, content: str, rule: str) -> None
         "tests.integration.test_real_tools::TestIntegrationMQTT",
         "mcp.architecture.boundaries",
     ],
+    ids=["secrets-ref", "loopback", "token-count", "junit-identity", "rule-id"],
 )
 def test_green_cases_are_clean(tmp_path: Path, content: str) -> None:
     result = _run_gate(tmp_path, content)
