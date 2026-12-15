@@ -161,3 +161,28 @@ async def test_streamable_http_real_server_and_auth_boundaries(tmp_path: Path):
             process.wait(timeout=5)
         except subprocess.TimeoutExpired:
             process.kill()
+
+
+@pytest.mark.asyncio
+async def test_stdio_failure_path_official_client(tmp_path: Path):
+    """Real failing request over the official stdio transport.
+
+    Binds the stdio:failure_path claim to a failing request made by the
+    official MCP client on a real stdio session (not an in-memory kernel
+    and not Streamable HTTP). Synthetic mock devices only, zero device I/O.
+    """
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=[str(ROOT / "server.py")],
+        env=_env(tmp_path, transport="stdio"),
+    )
+    async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+        await session.initialize()
+        unknown_tool = await session.call_tool(
+            "mock_get_state", {"identifier": "synthetic-missing-device"}
+        )
+        assert unknown_tool.isError is True
+        missing_arguments = await session.call_tool(
+            "mock_set_power", {"identifier": "dev_mock_light"}
+        )
+        assert missing_arguments.isError is True

@@ -86,6 +86,9 @@ def _write_execution_record(
     tmp: Path, *, junit_bytes: bytes | None = None, argv: list[str] | None = None
 ) -> Path:
     (tmp / FIXTURE_TEST_FILE).write_text(FIXTURE_TEST_SOURCE)
+    if junit_bytes is not None:
+        (tmp / "pytest-results.xml").write_bytes(junit_bytes)
+        return _record_from_file(tmp, "pytest-results.xml", argv or RUNNER)
     out = tmp / "executions" / "test.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     result = _run(
@@ -101,6 +104,57 @@ def _write_execution_record(
         cwd=tmp,
     )
     assert result.returncode == 0, result.stderr
+    return out
+
+
+def _record_from_file(tmp: Path, result_name: str, argv: list[str]) -> Path:
+    """Build a canonical execution record from an existing junit file."""
+    import hashlib
+    import json as _json
+    import xml.etree.ElementTree as _ET
+
+    payload = (tmp / result_name).read_bytes()
+    root = _ET.fromstring(payload)
+    cases = []
+    for element in root.iter():
+        if element.tag.rsplit("}", 1)[-1] == "testcase":
+            cn = element.attrib.get("classname", "")
+            nm = element.attrib.get("name", "")
+            cases.append({"identity": f"{cn}::{nm}" if cn else nm, "status": "passed"})
+    record = {
+        "format": "ai-skills-execution-record",
+        "execution_id": "test",
+        "argv": argv,
+        "working_directory": ".",
+        "command_digest": "sha256:"
+        + hashlib.sha256(
+            _json.dumps(
+                {"argv": argv, "working_directory": "."},
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest(),
+        "exit_status": 0,
+        "results": [
+            {
+                "path": result_name,
+                "format": "junit",
+                "digest": "sha256:" + hashlib.sha256(payload).hexdigest(),
+                "test_cases": cases,
+                "summary": {
+                    "tests": len(cases),
+                    "passed": len(cases),
+                    "skipped": 0,
+                    "failures": 0,
+                    "errors": 0,
+                },
+            }
+        ],
+    }
+    out = tmp / "executions" / "test.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(_json.dumps(record, sort_keys=True, separators=(",", ":")))
     return out
 
 
@@ -220,11 +274,17 @@ def test_repo_claims_plan_format_and_catalog_scope() -> None:
         for transport in ("stdio", "streamable_http")
         for field in ("capability_listing", "representative_read", "failure_path", "write_boundary")
     }
+    real_transport_tests = {
+        "tests.compliance.test_real_transports::test_stdio_subprocess_full_lifecycle",
+        "tests.compliance.test_real_transports::test_stdio_failure_path_official_client",
+        "tests.compliance.test_real_transports::test_streamable_http_real_server_and_auth_boundaries",
+    }
     for claim in transport:
-        joined = " ".join(claim["selectors"])
-        assert "test_real_transports" in joined or "test_fastmcp_protocol" in joined, claim[
-            "subject"
-        ]
+        assert set(claim["selectors"]) <= real_transport_tests, claim["subject"]
+    stdio_failure = next(c for c in transport if c["subject"] == "stdio:failure_path")
+    assert stdio_failure["selectors"] == [
+        "tests.compliance.test_real_transports::test_stdio_failure_path_official_client"
+    ]
     # artifact claims carry the exact wheel/image content binding and probe
     # commands, so verify_artifact can match content_digest/commands_digest
     artifacts = {claim["subject"]: claim for claim in claims if claim["kind"] == "artifact"}
@@ -513,3 +573,70 @@ def test_assessment_schema_requires_report_binding() -> None:
     assert "loc.provider_digest" in locations
     assert "loc.report_path" in locations
     assert "loc.report_digest" in locations
+
+
+def test_stdio_failure_claim_rejects_http_only_execution(tmp_path: Path) -> None:
+    """A record whose only passed case is the HTTP boundary test must NOT
+    satisfy the stdio:failure_path claim — even though HTTP tests pass."""
+    http_only = (
+        b'<testsuite name="t" tests="1">'
+        b'<testcase classname="tests.compliance.test_real_transports" '
+        b'name="test_streamable_http_real_server_and_auth_boundaries" />'
+        b"</testsuite>"
+    )
+    record = _write_execution_record(tmp_path, junit_bytes=http_only)
+    plan = _write_plan(
+        tmp_path,
+        [
+            {
+                "kind": "transport",
+                "subject": "stdio:failure_path",
+                "execution_id": "test",
+                "selectors": [
+                    "tests.compliance.test_real_transports::test_stdio_failure_path_official_client"
+                ],
+                "result_files": ["pytest-results.xml"],
+            }
+        ],
+    )
+    metadata = _write_metadata(tmp_path)
+    result = _run(
+        "write_evidence_report.py", *_report_args(tmp_path, record, plan, metadata), cwd=tmp_path
+    )
+    assert result.returncode != 0
+    assert "matched no passed test case" in result.stderr
+
+
+def test_stdio_failure_claim_accepts_real_stdio_failure_case(tmp_path: Path) -> None:
+    stdio_failure = (
+        b'<testsuite name="t" tests="1">'
+        b'<testcase classname="tests.compliance.test_real_transports" '
+        b'name="test_stdio_failure_path_official_client" />'
+        b"</testsuite>"
+    )
+    record = _write_execution_record(tmp_path, junit_bytes=stdio_failure)
+    plan = _write_plan(
+        tmp_path,
+        [
+            {
+                "kind": "transport",
+                "subject": "stdio:failure_path",
+                "execution_id": "test",
+                "selectors": [
+                    "tests.compliance.test_real_transports::test_stdio_failure_path_official_client"
+                ],
+                "result_files": ["pytest-results.xml"],
+            }
+        ],
+    )
+    metadata = _write_metadata(tmp_path)
+    report = _write_report(tmp_path, record, plan, metadata)
+    bindings = report["claims"][0]["result_bindings"]
+    assert bindings[0]["test_cases"] == [
+        {
+            "identity": (
+                "tests.compliance.test_real_transports::test_stdio_failure_path_official_client"
+            ),
+            "status": "passed",
+        }
+    ]
