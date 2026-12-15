@@ -39,7 +39,7 @@ PRIVATE_IPV4 = re.compile(
 MAC = re.compile(r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:])")
 CRED_QUOTED = re.compile(
     r"(?i)(?:token|secret|password|passwd|api[_-]?key|access[_-]?key|bearer)"
-    r"[\"']?\s*[:=]\s*[\"'][^\"'\s]{4,}[\"']"
+    r"[\"']?\s*[:=]\s*[\"'][^\"']{4,}[\"']"
 )
 CRED_UNQUOTED = re.compile(
     r"(?i)(?:token|secret|password|passwd|api[_-]?key|access[_-]?key)"
@@ -99,6 +99,20 @@ def scan_text(text: str, denylist: list[str]) -> set[str]:
     return hits
 
 
+def _staged_content(relative: str) -> str | None:
+    """Return the staged blob text (what would be committed), not the worktree."""
+    result = subprocess.run(
+        ["git", "show", f":{relative}"],
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        return None
+    try:
+        return result.stdout.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return ""
+
+
 def _iter_paths(args: argparse.Namespace) -> list[Path]:
     paths: list[Path] = []
     for raw in args.paths or []:
@@ -131,7 +145,24 @@ def main(argv: list[str] | None = None) -> int:
     failures: list[str] = []
     skipped_binary: list[str] = []
     scanned = 0
+    staged_mode = bool(args.staged)
     for path in _iter_paths(args):
+        staged_text = None
+        if staged_mode and not (args.paths or args.roots):
+            staged_text = _staged_content(str(path))
+            if staged_text is None:
+                continue
+            if staged_text == "":
+                if str(path) not in allow_binary:
+                    failures.append(f"{path}: binary file requires explicit --allow-binary")
+                else:
+                    skipped_binary.append(str(path))
+                continue
+            hits = scan_text(staged_text, denylist)
+            scanned += 1
+            for name in sorted(hits):
+                failures.append(f"{path}: {name} (value redacted)")
+            continue
         if not path.is_file():
             continue
         if not _text_like(path):

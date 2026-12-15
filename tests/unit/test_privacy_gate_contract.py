@@ -202,3 +202,33 @@ def test_repeated_allow_binary_flags_accumulate(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stdout
     assert "2 binary files provenance-allowlisted" in result.stdout
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+
+
+def test_staged_mode_scans_indexed_blob_not_worktree(tmp_path: Path) -> None:
+    """A clean worktree must not mask a sensitive staged blob."""
+    repo = tmp_path / "repo"
+    (repo / "evidence").mkdir(parents=True)
+    target = repo / "evidence" / "report.json"
+    target.write_text('{"token": "synthetic-staged-secret"}', encoding="utf-8")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    # worktree now edited to look clean; the staged blob still carries the value
+    target.write_text('{"token": "redacted"}', encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, str(GATE), "--staged"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 1, result.stdout
+    assert "evidence/report.json" in result.stdout
+
+
+def test_quoted_credential_with_whitespace_is_detected(tmp_path: Path) -> None:
+    result = _run_gate(tmp_path, '{"password": "synthetic value with spaces"}')
+    assert result.returncode == 1
+    assert "credential-quoted" in result.stdout
