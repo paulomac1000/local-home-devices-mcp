@@ -192,42 +192,39 @@ profiles:
     subject: stdio:capability_listing
     execution_id: test
     selectors:
-    - tests.smoke.test_mcp_transport::*
-    - tests.integration.test_startup_transport_contract::*
+    - tests.compliance.test_real_transports::test_stdio_subprocess_full_lifecycle
+    - tests.integration.test_fastmcp_protocol::*
     result_files:
     - pytest-results.xml
   - kind: transport
     subject: stdio:representative_read
     execution_id: test
     selectors:
-    - tests.smoke.test_mcp_transport::*
-    - tests.integration.test_startup_transport_contract::*
+    - tests.compliance.test_real_transports::test_stdio_subprocess_full_lifecycle
+    - tests.integration.test_fastmcp_protocol::*
     result_files:
     - pytest-results.xml
   - kind: transport
     subject: stdio:failure_path
     execution_id: test
     selectors:
-    - tests.smoke.test_mcp_transport::*
-    - tests.integration.test_startup_transport_contract::*
-    - tests.unit.test_mutation_dispatch_contract::*
+    - tests.compliance.test_exact_wheel_smoke::test_exact_wheel_official_client*
+    - tests.compliance.test_real_transports::test_streamable_http_real_server_and_auth_boundaries
     result_files:
     - pytest-results.xml
   - kind: transport
     subject: stdio:write_boundary
     execution_id: test
     selectors:
-    - tests.smoke.test_mcp_transport::*
-    - tests.integration.test_startup_transport_contract::*
-    - tests.unit.test_mutation_dispatch_contract::*
-    - tests.integration.test_config_replay.TestWriteGateReplay::*
+    - tests.compliance.test_real_transports::test_stdio_subprocess_full_lifecycle
+    - tests.integration.test_fastmcp_protocol::*
     result_files:
     - pytest-results.xml
   - kind: transport
     subject: streamable_http:capability_listing
     execution_id: test
     selectors:
-    - tests.integration.test_startup_transport_contract::*
+    - tests.compliance.test_real_transports::test_streamable_http_real_server_and_auth_boundaries
     - tests.integration.test_fastmcp_protocol::*
     result_files:
     - pytest-results.xml
@@ -235,7 +232,7 @@ profiles:
     subject: streamable_http:representative_read
     execution_id: test
     selectors:
-    - tests.integration.test_startup_transport_contract::*
+    - tests.compliance.test_real_transports::test_streamable_http_real_server_and_auth_boundaries
     - tests.integration.test_fastmcp_protocol::*
     result_files:
     - pytest-results.xml
@@ -243,18 +240,37 @@ profiles:
     subject: streamable_http:failure_path
     execution_id: test
     selectors:
-    - tests.integration.test_startup_transport_contract::*
+    - tests.compliance.test_real_transports::test_streamable_http_real_server_and_auth_boundaries
     - tests.integration.test_fastmcp_protocol::*
-    - tests.unit.test_mutation_dispatch_contract::*
     result_files:
     - pytest-results.xml
   - kind: transport
     subject: streamable_http:write_boundary
     execution_id: test
     selectors:
-    - tests.integration.test_startup_transport_contract::*
+    - tests.compliance.test_real_transports::test_streamable_http_real_server_and_auth_boundaries
     - tests.integration.test_fastmcp_protocol::*
-    - tests.unit.test_mutation_dispatch_contract::*
-    - tests.integration.test_config_replay.TestWriteGateReplay::*
     result_files:
     - pytest-results.xml
+  - kind: artifact
+    subject: local_home_devices_mcp-2.0.0-py3-none-any.whl
+    execution_id: wheel
+    selectors:
+    - tests.compliance.test_exact_wheel_smoke::test_exact_wheel_official_client*
+    result_files:
+    - wheel-artifact-junit.xml
+    content_path: evidence/dist/local_home_devices_mcp-2.0.0-py3-none-any.whl
+    commands:
+    - python -m pytest tests/compliance/test_exact_wheel_smoke.py --junitxml=wheel-artifact-junit.xml
+      -q
+  - kind: artifact
+    subject: local-home-devices-mcp exact container image archive
+    execution_id: container
+    selectors:
+    - tests.compliance.test_exact_container_probes::*
+    result_files:
+    - container-probes-junit.xml
+    content_path: evidence/image.tar.gz
+    commands:
+    - python -m pytest tests/compliance/test_exact_container_probes.py --junitxml=container-probes-junit.xml
+      -q
