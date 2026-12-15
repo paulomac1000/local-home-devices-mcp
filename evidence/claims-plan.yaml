@@ -208,8 +208,8 @@ profiles:
     subject: stdio:failure_path
     execution_id: test
     selectors:
-    - tests.compliance.test_real_transports::test_stdio_subprocess_full_lifecycle
-    - tests.integration.test_fastmcp_protocol::*
+    - tests.compliance.test_exact_wheel_smoke::test_exact_wheel_official_client[failure_path]
+    - tests.compliance.test_real_transports::test_streamable_http_real_server_and_auth_boundaries
     result_files:
     - pytest-results.xml
   - kind: transport
@@ -256,12 +256,13 @@ profiles:
     subject: local_home_devices_mcp-2.0.0-py3-none-any.whl
     execution_id: wheel
     selectors:
-    - tests.integration.test_wheel_artifact::*
+    - tests.compliance.test_exact_wheel_smoke::test_exact_wheel_official_client[smoke]
+    - tests.compliance.test_exact_wheel_smoke::test_exact_wheel_official_client[failure_path]
     result_files:
     - wheel-artifact-junit.xml
     content_path: evidence/dist/local_home_devices_mcp-2.0.0-py3-none-any.whl
     commands:
-    - python -m pytest tests/integration/test_wheel_artifact.py --junitxml=wheel-artifact-junit.xml
+    - python -m pytest tests/compliance/test_exact_wheel_smoke.py --junitxml=wheel-artifact-junit.xml
       -q
   - kind: artifact
     subject: local-home-devices-mcp exact container image archive

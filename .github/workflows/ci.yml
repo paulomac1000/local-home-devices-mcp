@@ -452,5 +452,8 @@ jobs:
             evidence/executions/wheel.json
             evidence/executions/container.json
             evidence/content-sha256sums.txt
+            pytest-results.xml
+            wheel-artifact-junit.xml
+            container-probes-junit.xml
           retention-days: 90
           if-no-files-found: error

@@ -235,7 +235,7 @@ def test_repo_claims_plan_format_and_catalog_scope() -> None:
     assert image["content_path"] == "evidence/image.tar.gz"
     assert wheel["execution_id"] == "wheel" and image["execution_id"] == "container"
     assert wheel["commands"] == [
-        "python -m pytest tests/integration/test_wheel_artifact.py"
+        "python -m pytest tests/compliance/test_exact_wheel_smoke.py"
         " --junitxml=wheel-artifact-junit.xml -q",
     ]
     assert image["commands"] == [
