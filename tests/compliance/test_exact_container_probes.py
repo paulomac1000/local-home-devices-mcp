@@ -88,15 +88,15 @@ async def test_exact_container_stdio_official_client() -> None:
         ],
     )
     async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
-        session.initialize()
-        tools = session.list_tools()
+        await session.initialize()
+        tools = await session.list_tools()
         names = {tool.name for tool in tools.tools}
         assert "mock_get_state" in names
-        result = session.call_tool(
+        result = await session.call_tool(
             "mock_set_power", {"identifier": "dev_mock_light", "power": True}
         )
         assert result.isError is not True
-        state = session.call_tool("mock_get_state", {"identifier": "dev_mock_light"})
+        state = await session.call_tool("mock_get_state", {"identifier": "dev_mock_light"})
         assert state.isError is not True
 
 
@@ -141,14 +141,14 @@ async def test_exact_container_streamable_http_official_client() -> None:
             streamable_http_client(f"{base_url}/mcp", http_client=client) as (read, write, _),
             ClientSession(read, write) as session,
         ):
-            session.initialize()
-            tools = session.list_tools()
+            await session.initialize()
+            tools = await session.list_tools()
             names = {tool.name for tool in tools.tools}
             assert "mock_get_state" in names
             assert "mock_set_power" not in names
-            result = session.call_tool("mock_get_state", {"identifier": "dev_mock_light"})
+            result = await session.call_tool("mock_get_state", {"identifier": "dev_mock_light"})
             assert result.isError is not True
-            denied = session.call_tool(
+            denied = await session.call_tool(
                 "mock_set_power", {"identifier": "dev_mock_light", "power": True}
             )
             assert denied.isError is True
