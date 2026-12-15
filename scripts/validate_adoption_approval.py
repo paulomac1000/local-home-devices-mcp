@@ -4,10 +4,16 @@
 The stock CLI constructs ``GitHubEvidenceVerifier`` with
 ``acceptance_authority=None``, which the validator reports as
 "candidate-local verification is diagnostic only". Formal approval therefore
-requires a pinned external verifier and claim catalog. This wrapper is that
-entrypoint — it does not invent authority: every coordinate is supplied by
-the operator together with the independent reviewer decision, and the wrapper
-fails closed on anything that would weaken the standard:
+requires a pinned external verifier and claim catalog.
+
+IMPORTANT LIMITATION: this wrapper is an execution entrypoint, not a
+qualified external verifier. Assigning operator-supplied coordinates to
+``verifier.acceptance_authority`` does not establish their provenance,
+independence, or that the referenced workflow exists. The pins must be
+independently established (existing immutable repositories/workflow,
+provider readback) and the decision must come from an independent reviewer;
+the wrapper only refuses malformed or self-referential coordinate sets and
+runs the unmodified validator.
 
 - both repositories must be external to the assessed repository;
 - both revisions must be full immutable SHAs;
@@ -206,6 +212,11 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError, yaml.YAMLError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    print(
+        "NOTE: authority coordinates are operator-supplied; independence and workflow existence "
+        "are not verified by this wrapper and must be established independently.",
+        file=sys.stderr,
+    )
     status, findings = run_approval_gate(
         args.assessment,
         authority,

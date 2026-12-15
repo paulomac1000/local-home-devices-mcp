@@ -154,6 +154,12 @@ def main(argv: list[str] | None = None) -> int:
     failures: list[str] = []
     skipped_binary: list[str] = []
     scanned = 0
+    if args.staged and (args.paths or args.roots):
+        print(
+            "PRIVACY GATE FAILED:\n  --staged cannot be combined with --paths/--roots: "
+            "mixing would read worktree content instead of the indexed blob",
+        )
+        return 2
     staged_mode = bool(args.staged)
     for path in _iter_paths(args):
         staged_text = None
