@@ -359,7 +359,7 @@ jobs:
               "credential-pair": r"(?i)(?:token|secret|password|api_?key|bearer)[\"']?\s*[:=]\s*[\"'][^\"']{8,}",
           }
           files = sorted(
-              [pathlib.Path("pytest-results.xml")]
+              [pathlib.Path("test-evidence/pytest-results.xml")]
               + [p for p in pathlib.Path("evidence").rglob("*") if p.is_file()]
           )
           hits = []
