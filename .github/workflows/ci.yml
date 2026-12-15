@@ -348,6 +348,7 @@ jobs:
           cp test-evidence/evidence/executions/test.json evidence/executions/test.json
           cp container-record/evidence/executions/container.json evidence/executions/container.json
           cp container-record/container-probes-junit.xml container-probes-junit.xml
+          cp test-evidence/pytest-results.xml pytest-results.xml
           sha256sum evidence/dist/*.whl evidence/image.tar.gz > evidence/content-sha256sums.txt
       - name: Privacy gate (fail-closed)
         run: |
@@ -359,7 +360,7 @@ jobs:
               "credential-pair": r"(?i)(?:token|secret|password|api_?key|bearer)[\"']?\s*[:=]\s*[\"'][^\"']{8,}",
           }
           files = sorted(
-              [pathlib.Path("test-evidence/pytest-results.xml")]
+              [pathlib.Path("pytest-results.xml")]
               + [p for p in pathlib.Path("evidence").rglob("*") if p.is_file()]
           )
           hits = []
