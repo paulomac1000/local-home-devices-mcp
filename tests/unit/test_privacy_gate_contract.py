@@ -7,6 +7,7 @@ used. Assertions check only rule names — matched values are never echoed.
 from __future__ import annotations
 
 import importlib.util
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -263,6 +264,26 @@ def test_staged_mode_preserves_non_ascii_filenames(tmp_path: Path) -> None:
         cwd=repo,
         capture_output=True,
         text=True,
+    )
+    assert result.returncode == 1, result.stdout
+    assert "credential-quoted" in result.stdout
+
+
+def test_staged_mode_preserves_raw_filename_bytes(tmp_path: Path) -> None:
+    """A staged filename with invalid UTF-8 bytes must still be scanned."""
+    repo = tmp_path / "repo"
+    (repo / "evidence").mkdir(parents=True)
+    raw_name = b"evidence/bad\xffname.json"
+    target = repo / os.fsdecode(raw_name)
+    target.write_text('{"token": "synthetic-raw-name-secret"}', encoding="utf-8")
+    for command in (["git", "init", "-q"], ["git", "add", "-A"]):
+        subprocess.run(command, cwd=repo, check=True)
+    result = subprocess.run(
+        [sys.executable, str(GATE), "--staged"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        errors="replace",
     )
     assert result.returncode == 1, result.stdout
     assert "credential-quoted" in result.stdout
