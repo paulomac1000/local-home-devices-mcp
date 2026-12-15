@@ -193,7 +193,6 @@ profiles:
     execution_id: test
     selectors:
     - tests.compliance.test_real_transports::test_stdio_subprocess_full_lifecycle
-    - tests.integration.test_fastmcp_protocol::*
     result_files:
     - pytest-results.xml
   - kind: transport
@@ -201,15 +200,13 @@ profiles:
     execution_id: test
     selectors:
     - tests.compliance.test_real_transports::test_stdio_subprocess_full_lifecycle
-    - tests.integration.test_fastmcp_protocol::*
     result_files:
     - pytest-results.xml
   - kind: transport
     subject: stdio:failure_path
     execution_id: test
     selectors:
-    - tests.compliance.test_exact_wheel_smoke::test_exact_wheel_official_client*
-    - tests.compliance.test_real_transports::test_streamable_http_real_server_and_auth_boundaries
+    - tests.compliance.test_real_transports::test_stdio_failure_path_official_client
     result_files:
     - pytest-results.xml
   - kind: transport
@@ -217,7 +214,6 @@ profiles:
     execution_id: test
     selectors:
     - tests.compliance.test_real_transports::test_stdio_subprocess_full_lifecycle
-    - tests.integration.test_fastmcp_protocol::*
     result_files:
     - pytest-results.xml
   - kind: transport
@@ -225,7 +221,6 @@ profiles:
     execution_id: test
     selectors:
     - tests.compliance.test_real_transports::test_streamable_http_real_server_and_auth_boundaries
-    - tests.integration.test_fastmcp_protocol::*
     result_files:
     - pytest-results.xml
   - kind: transport
@@ -233,7 +228,6 @@ profiles:
     execution_id: test
     selectors:
     - tests.compliance.test_real_transports::test_streamable_http_real_server_and_auth_boundaries
-    - tests.integration.test_fastmcp_protocol::*
     result_files:
     - pytest-results.xml
   - kind: transport
@@ -241,7 +235,6 @@ profiles:
     execution_id: test
     selectors:
     - tests.compliance.test_real_transports::test_streamable_http_real_server_and_auth_boundaries
-    - tests.integration.test_fastmcp_protocol::*
     result_files:
     - pytest-results.xml
   - kind: transport
@@ -249,7 +242,6 @@ profiles:
     execution_id: test
     selectors:
     - tests.compliance.test_real_transports::test_streamable_http_real_server_and_auth_boundaries
-    - tests.integration.test_fastmcp_protocol::*
     result_files:
     - pytest-results.xml
   - kind: artifact
