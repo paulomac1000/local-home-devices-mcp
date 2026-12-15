@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import codecs
 import html
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -79,6 +80,11 @@ def _text_like(path: Path) -> bool:
     return True
 
 
+def _display(path: object) -> str:
+    """Render a path safely even when it carries non-UTF-8 surrogate bytes."""
+    return str(path).encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 def _denylist(denylist_file: str | None) -> list[str]:
     if not denylist_file:
         return []
@@ -127,10 +133,9 @@ def _iter_paths(args: argparse.Namespace) -> list[Path]:
         listing = subprocess.run(
             ["git", "diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"],
             capture_output=True,
-            text=True,
             check=True,
         )
-        staged = [entry for entry in listing.stdout.split("\0") if entry.strip()]
+        staged = [os.fsdecode(entry) for entry in listing.stdout.split(b"\0") if entry.strip()]
         paths.extend(Path(line) for line in staged if not line.startswith(STAGED_EXCLUDES))
     return paths
 
@@ -158,27 +163,29 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             if staged_text == "":
                 if str(path) not in allow_binary:
-                    failures.append(f"{path}: binary file requires explicit --allow-binary")
+                    failures.append(
+                        f"{_display(path)}: binary file requires explicit --allow-binary"
+                    )
                 else:
                     skipped_binary.append(str(path))
                 continue
             hits = scan_text(staged_text, denylist)
             scanned += 1
             for name in sorted(hits):
-                failures.append(f"{path}: {name} (value redacted)")
+                failures.append(f"{_display(path)}: {name} (value redacted)")
             continue
         if not path.is_file():
             continue
         if not _text_like(path):
             if str(path) not in allow_binary:
-                failures.append(f"{path}: binary file requires explicit --allow-binary")
+                failures.append(f"{_display(path)}: binary file requires explicit --allow-binary")
             else:
                 skipped_binary.append(str(path))
             continue
         hits = scan_text(path.read_text(encoding="utf-8", errors="strict"), denylist)
         scanned += 1
         for name in sorted(hits):
-            failures.append(f"{path}: {name} (value redacted)")
+            failures.append(f"{_display(path)}: {name} (value redacted)")
 
     if failures:
         print("PRIVACY GATE FAILED:")
