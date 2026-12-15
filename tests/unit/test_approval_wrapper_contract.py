@@ -225,3 +225,33 @@ def test_wrapper_supplies_authority_and_requires_approval_without_mutating_asses
     assert json.dumps(captured["assessment"], sort_keys=True) == json.dumps(
         original, sort_keys=True
     ), "the wrapper must not mutate the assessed document"
+
+
+def test_non_mapping_repository_is_reported_not_crashing(tmp_path: Path) -> None:
+    path = tmp_path / "assessment.yaml"
+    path.write_text("verification_mode: provider-backed\nrepository: bad\n")
+    status, findings = wrapper.run_approval_gate(
+        path,
+        AUTHORITY,
+        standards_root=STANDARDS,
+        repository_root=tmp_path,
+        skills_root=STANDARDS / "skills",
+        token="synthetic-token",
+    )
+    assert status == 2
+    assert any("repository" in finding for finding in findings), findings
+
+
+def test_yaml_parse_error_is_reported_not_crashing(tmp_path: Path) -> None:
+    path = tmp_path / "assessment.yaml"
+    path.write_text("repository: [unterminated\n")
+    status, findings = wrapper.run_approval_gate(
+        path,
+        AUTHORITY,
+        standards_root=STANDARDS,
+        repository_root=tmp_path,
+        skills_root=STANDARDS / "skills",
+        token="synthetic-token",
+    )
+    assert status == 2
+    assert any("could not be read" in finding for finding in findings), findings

@@ -31,13 +31,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import asyncio  # noqa: F401  (pinned contracts import asyncio lazily)
 import os
 import re
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 WORKFLOW_PATH = re.compile(r"^[.]github/workflows/[A-Za-z0-9._/-]+[.]ya?ml$")
@@ -124,11 +125,16 @@ def run_approval_gate(
 ) -> tuple[int, list[str]]:
     """Execute the pinned validator under the supplied external authority."""
     validator, evidence_module = _load_modules(standards_root)
-    assessment = validator._load_yaml(assessment_path)
+    try:
+        assessment = validator._load_yaml(assessment_path)
+    except (OSError, yaml.YAMLError) as exc:
+        return 2, [f"assessment could not be read: {exc}"]
     if not isinstance(assessment, Mapping):
         return 2, ["assessment must be a mapping"]
 
-    repository = assessment.get("repository") or {}
+    repository = assessment.get("repository")
+    if not isinstance(repository, Mapping):
+        return 2, ["assessment.repository must be a mapping with a name"]
     assessed_repository = str(repository.get("name") or "")
     # Re-validate coordinates against the assessed repository read from the file,
     # so a mismatched CLI value cannot silently pass.
@@ -185,7 +191,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         validator, _ = _load_modules(args.standards_root)
         assessment = validator._load_yaml(args.assessment)
-        assessed_repository = str((assessment.get("repository") or {}).get("name") or "")
+        repository = assessment.get("repository") if isinstance(assessment, Mapping) else None
+        if not isinstance(repository, Mapping):
+            raise ValueError("assessment.repository must be a mapping with a name")
+        assessed_repository = str(repository.get("name") or "")
         authority = build_authority(
             verifier_repository=args.verifier_repository,
             verifier_revision=args.verifier_revision,
@@ -194,7 +203,7 @@ def main(argv: list[str] | None = None) -> int:
             workflow_path=args.workflow_path,
             assessed_repository=assessed_repository,
         )
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, yaml.YAMLError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
     status, findings = run_approval_gate(
