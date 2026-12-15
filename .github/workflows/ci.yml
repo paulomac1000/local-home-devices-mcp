@@ -349,6 +349,7 @@ jobs:
           cp wheel-artifact/evidence/executions/wheel.json evidence/executions/wheel.json
           cp container-record/evidence/executions/container.json evidence/executions/container.json
           cp container-record/container-probes-junit.xml container-probes-junit.xml
+          cp wheel-artifact/wheel-artifact-junit.xml wheel-artifact-junit.xml
           cp test-evidence/pytest-results.xml pytest-results.xml
           sha256sum evidence/dist/*.whl evidence/image.tar.gz > evidence/content-sha256sums.txt
       - name: Privacy gate (fail-closed)
