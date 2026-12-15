@@ -1,0 +1,167 @@
+"""Privacy gate contract tests (synthetic canaries only).
+
+Every canary is synthetic; no real credential, device name or address is
+used. Assertions check only rule names — matched values are never echoed.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+GATE = REPO / "scripts" / "privacy_gate.py"
+
+
+def _load_gate():
+    spec = importlib.util.spec_from_file_location("privacy_gate", GATE)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader
+    spec.loader.exec_module(module)
+    return module
+
+
+gate = _load_gate()
+
+
+def _run_gate(
+    tmp_path: Path, content: str, *, name: str = "evidence.txt", extra: list[str] | None = None
+):
+    target = tmp_path / name
+    target.write_text(content, encoding="utf-8")
+    command = [sys.executable, str(GATE), "--paths", str(target), *(extra or [])]
+    return subprocess.run(command, capture_output=True, text=True)
+
+
+@pytest.mark.parametrize(
+    "content,rule",
+    [
+        ('{"password": "synthetic-hunter2-value"}', "credential-quoted"),
+        ('{"token": "synthetic-unquoted-value"}'.replace('"', ""), "credential-unquoted"),
+        ("api_key=syntheticunquotedvalue123", "credential-unquoted"),
+        ("Authorization: Bearer synthetic.bearer.token.value", "bearer-authorization"),
+        ("token: &quot;synthetic-xml-encoded-secret&quot;", "credential-quoted"),
+        ("api_key: &#115;ynthetic-encoded-value", "credential-unquoted"),
+        ("client connected from 192.168.44.77", "private-ipv4"),
+        ("client connected from 10.44.0.9", "private-ipv4"),
+        ("nic AA:BB:CC:DD:EE:FF", "mac-address"),
+    ],
+)
+def test_red_cases_are_detected(tmp_path: Path, content: str, rule: str) -> None:
+    result = _run_gate(tmp_path, content)
+    assert result.returncode == 1, result.stdout
+    assert rule in result.stdout
+    # values are never printed
+    assert "synthetic-hunter2-value" not in result.stdout
+    assert "192.168.44.77" not in result.stdout
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "MCP_AUTH_READ_TOKEN: ${{ secrets.MCP_AUTH_READ_TOKEN }}",
+        "loopback probe at 127.0.0.1:9102 succeeded",
+        "token_count: 3",
+        "tests.integration.test_real_tools::TestIntegrationMQTT",
+        "mcp.architecture.boundaries",
+    ],
+)
+def test_green_cases_are_clean(tmp_path: Path, content: str) -> None:
+    result = _run_gate(tmp_path, content)
+    assert result.returncode == 0, result.stdout
+
+
+def test_denylist_flags_local_identifiers(tmp_path: Path) -> None:
+    denylist = tmp_path / "deny.txt"
+    denylist.write_text("synthetic-lamp-9000\n", encoding="utf-8")
+    result = _run_gate(
+        tmp_path,
+        "device: synthetic-lamp-9000",
+        extra=["--denylist-file", str(denylist)],
+    )
+    assert result.returncode == 1
+    assert "denylist-local-identifier" in result.stdout
+
+
+def test_denylist_entry_absent_from_public_text_is_clean(tmp_path: Path) -> None:
+    denylist = tmp_path / "deny.txt"
+    denylist.write_text("synthetic-lamp-9000\n", encoding="utf-8")
+    result = _run_gate(
+        tmp_path,
+        "device: dev_mock_light",
+        extra=["--denylist-file", str(denylist)],
+    )
+    assert result.returncode == 0, result.stdout
+
+
+def test_binary_file_requires_explicit_allowlist(tmp_path: Path) -> None:
+    target = tmp_path / "blob.bin"
+    target.write_bytes(b"\x00\x01\x02synthetic")
+    refused = subprocess.run(
+        [sys.executable, str(GATE), "--paths", str(target)],
+        capture_output=True,
+        text=True,
+    )
+    assert refused.returncode == 1
+    assert "binary file requires explicit --allow-binary" in refused.stdout
+    allowed = subprocess.run(
+        [sys.executable, str(GATE), "--paths", str(target), "--allow-binary", str(target)],
+        capture_output=True,
+        text=True,
+    )
+    assert allowed.returncode == 0, allowed.stdout
+    assert "provenance-allowlisted" in allowed.stdout
+
+
+def test_root_scan_covers_nested_files(tmp_path: Path) -> None:
+    nested = tmp_path / "evidence" / "executions"
+    nested.mkdir(parents=True)
+    (nested / "test.json").write_text('{"token": "synthetic-nested-secret"}', encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, str(GATE), "--roots", str(tmp_path / "evidence")],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 1
+    assert "credential-quoted" in result.stdout
+
+
+def test_gate_is_a_single_implementation() -> None:
+    """The CI workflows must invoke the shared script, not inline copies."""
+    findings = gate.scan_text
+    del findings  # ensure module loaded for the assertion below
+    ci = (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert ci.count("scripts/privacy_gate.py") >= 4
+    assert "PRIVACY GATE FAILED" not in ci
+
+
+def test_staged_mode_excludes_source_and_test_canaries(tmp_path: Path) -> None:
+    """Source/test trees hold synthetic canaries; staged mode must skip them
+    while still flagging data files."""
+    import subprocess
+
+    repo = tmp_path / "repo"
+    (repo / "tests").mkdir(parents=True)
+    (repo / "evidence").mkdir()
+    (repo / "tests" / "canary.py").write_text('token = "synthetic-canary-value"', encoding="utf-8")
+    (repo / "evidence" / "report.json").write_text(
+        '{"token": "synthetic-populated-value"}', encoding="utf-8"
+    )
+    for command in (
+        ["git", "init", "-q"],
+        ["git", "add", "-A"],
+    ):
+        subprocess.run(command, cwd=repo, check=True)
+    result = subprocess.run(
+        [sys.executable, str(GATE), "--staged"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 1
+    assert "evidence/report.json" in result.stdout
+    assert "tests/canary.py" not in result.stdout
