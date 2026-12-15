@@ -24,6 +24,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import codecs
 import html
 import re
 import subprocess
@@ -62,15 +63,18 @@ RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 
 def _text_like(path: Path) -> bool:
+    """Classify by streaming the whole file through an incremental UTF-8
+    decoder, so a multibyte character split at a chunk boundary is not
+    mistaken for binary content."""
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
     try:
-        chunk = path.read_bytes()[:8192]
-    except OSError:
-        return False
-    if b"\x00" in chunk:
-        return False
-    try:
-        chunk.decode("utf-8")
-    except UnicodeDecodeError:
+        with path.open("rb") as source:
+            while chunk := source.read(65536):
+                if b"\x00" in chunk:
+                    return False
+                decoder.decode(chunk)
+        decoder.decode(b"", final=True)
+    except (OSError, UnicodeDecodeError):
         return False
     return True
 
@@ -121,12 +125,12 @@ def _iter_paths(args: argparse.Namespace) -> list[Path]:
         paths.extend(sorted(p for p in Path(root).rglob("*") if p.is_file()))
     if args.staged:
         listing = subprocess.run(
-            ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR"],
+            ["git", "diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"],
             capture_output=True,
             text=True,
             check=True,
         )
-        staged = [line for line in listing.stdout.splitlines() if line.strip()]
+        staged = [entry for entry in listing.stdout.split("\0") if entry.strip()]
         paths.extend(Path(line) for line in staged if not line.startswith(STAGED_EXCLUDES))
     return paths
 

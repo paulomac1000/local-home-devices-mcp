@@ -232,3 +232,37 @@ def test_quoted_credential_with_whitespace_is_detected(tmp_path: Path) -> None:
     result = _run_gate(tmp_path, '{"password": "synthetic value with spaces"}')
     assert result.returncode == 1
     assert "credential-quoted" in result.stdout
+
+
+def test_multibyte_character_at_chunk_boundary_is_text(tmp_path: Path) -> None:
+    """A UTF-8 character split at the old 8192-byte boundary must not be
+    classified as binary (and must still be scanned)."""
+    target = tmp_path / "boundary.json"
+    payload = b"a" * 8191 + "é".encode() + b' {"token": "synthetic-boundary-secret"}'
+    target.write_bytes(payload)
+    result = subprocess.run(
+        [sys.executable, str(GATE), "--paths", str(target)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 1
+    assert "credential-quoted" in result.stdout
+    assert "binary file" not in result.stdout
+
+
+def test_staged_mode_preserves_non_ascii_filenames(tmp_path: Path) -> None:
+    """Git quotes non-ASCII names by default; -z mode must still scan them."""
+    repo = tmp_path / "repo"
+    (repo / "evidence").mkdir(parents=True)
+    target = repo / "evidence" / "ünïcode-report.json"
+    target.write_text('{"token": "synthetic-unicode-secret"}', encoding="utf-8")
+    for command in (["git", "init", "-q"], ["git", "add", "-A"]):
+        subprocess.run(command, cwd=repo, check=True)
+    result = subprocess.run(
+        [sys.executable, str(GATE), "--staged"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 1, result.stdout
+    assert "credential-quoted" in result.stdout
