@@ -377,8 +377,7 @@ jobs:
           python scripts/privacy_gate.py \
             --paths pytest-results.xml \
             --roots evidence \
-            --allow-binary evidence/image.tar.gz \
-            --allow-binary evidence/dist/local_home_devices_mcp-2.0.0-py3-none-any.whl
+            --allow-binary evidence/image.tar.gz evidence/dist/local_home_devices_mcp-2.0.0-py3-none-any.whl
       - name: Write canonical evidence reports
         env:
           GITHUB_TOKEN: ${{ github.token }}

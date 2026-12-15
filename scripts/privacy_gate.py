@@ -122,7 +122,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--paths", nargs="*", default=[])
     parser.add_argument("--roots", nargs="*", default=[])
     parser.add_argument("--staged", action="store_true")
-    parser.add_argument("--allow-binary", nargs="*", default=[])
+    parser.add_argument("--allow-binary", nargs="*", action="extend", default=[])
     parser.add_argument("--denylist-file", default=None)
     args = parser.parse_args(argv)
 

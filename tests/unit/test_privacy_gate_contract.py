@@ -177,3 +177,28 @@ def test_staged_mode_excludes_source_and_test_canaries(tmp_path: Path) -> None:
     assert result.returncode == 1
     assert "evidence/report.json" in result.stdout
     assert "tests/canary.py" not in result.stdout
+
+
+def test_repeated_allow_binary_flags_accumulate(tmp_path: Path) -> None:
+    """Two --allow-binary flags must accumulate, not overwrite each other."""
+    first = tmp_path / "a.bin"
+    second = tmp_path / "b.bin"
+    first.write_bytes(b"\x00binary-a")
+    second.write_bytes(b"\x00binary-b")
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(GATE),
+            "--paths",
+            str(first),
+            str(second),
+            "--allow-binary",
+            str(first),
+            "--allow-binary",
+            str(second),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout
+    assert "2 binary files provenance-allowlisted" in result.stdout
