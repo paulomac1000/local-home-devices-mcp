@@ -411,6 +411,8 @@ jobs:
             --claims-plan evidence/claims-plan.yaml \
             --claims-profile lhd-rules \
             --execution-record evidence/executions/test.json \
+            --execution-record evidence/executions/wheel.json \
+            --execution-record evidence/executions/container.json \
             --dynamic-kind compatibility \
             --dynamic-subject "linux|x64|python|3.13|python-compatibility" \
             --dynamic-execution-id test \
