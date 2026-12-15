@@ -287,3 +287,31 @@ def test_staged_mode_preserves_raw_filename_bytes(tmp_path: Path) -> None:
     )
     assert result.returncode == 1, result.stdout
     assert "credential-quoted" in result.stdout
+
+
+def test_modes_cannot_be_mixed(tmp_path: Path) -> None:
+    """Mixing --staged with --paths/--roots must fail closed instead of
+    silently scanning worktree content for indexed files."""
+    repo = tmp_path / "repo"
+    (repo / "evidence").mkdir(parents=True)
+    target = repo / "evidence" / "report.json"
+    target.write_text('{"token": "synthetic-staged-secret"}', encoding="utf-8")
+    for command in (["git", "init", "-q"], ["git", "add", "-A"]):
+        subprocess.run(command, cwd=repo, check=True)
+    target.write_text('{"token": "redacted"}', encoding="utf-8")
+    mixed = subprocess.run(
+        [sys.executable, str(GATE), "--staged", "--roots", str(repo / "evidence")],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+    assert mixed.returncode == 2
+    assert "cannot be combined" in mixed.stdout
+    # staged-only still detects the indexed secret (GREEN control)
+    staged_only = subprocess.run(
+        [sys.executable, str(GATE), "--staged"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+    assert staged_only.returncode == 1
