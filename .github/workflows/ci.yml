@@ -15,7 +15,7 @@ concurrency:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  AI_SKILLS_REVISION: b54fc6b27ea80b36a70d5de73445970e17f55789
+  AI_SKILLS_REVISION: cf8db784abe9a844c6fef406fa2bcd658e77357c
 
 jobs:
   quality:
