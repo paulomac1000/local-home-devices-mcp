@@ -28,7 +28,7 @@ from tools.constants import (
     start_tool_context,
 )
 from tools.device_http_socket import DirectHttpSocket
-from tools.http_session import DeviceConnectionError, _DeviceHttpSession
+from tools.device_http_transport import DeviceConnectionError, _DeviceHttpSession
 from tools.validators import validate_cidr
 
 # =============================================================================
