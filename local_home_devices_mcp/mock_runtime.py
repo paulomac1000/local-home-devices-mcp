@@ -6,6 +6,7 @@ import asyncio
 from copy import deepcopy
 from typing import Any
 
+from .manifests import MANIFEST_SCHEMA_VERSION
 from .targeting import BoundTarget, TargetNotFound
 
 MOCK_DEVICE = {
@@ -68,7 +69,7 @@ MOCK_MANIFESTS: dict[str, dict[str, Any]] = {
         "max_response_bytes": 32 * 1024,
     },
     "mock_wait": {
-        "schema_version": 1,
+        "schema_version": MANIFEST_SCHEMA_VERSION,
         "id": "mock_wait",
         "name": "mock_wait",
         "description": "Wait in-process for exact-artifact timeout and cancellation probes.",

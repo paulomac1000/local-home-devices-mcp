@@ -20,7 +20,7 @@ from local_home_devices_mcp.policy import OperationGate, PolicyError, Principal
 def test_mock_catalog_is_canonical_and_has_no_legacy_top_level_fields():
     catalog = normalize_catalog(MOCK_MANIFESTS)
     for capability_id, manifest in catalog.items():
-        assert manifest["schema_version"] == MANIFEST_SCHEMA_VERSION == 1
+        assert manifest["schema_version"] == MANIFEST_SCHEMA_VERSION == 2
         assert manifest["id"] == capability_id
         assert manifest["active_state"] == "active"
         assert "side_effects" not in manifest

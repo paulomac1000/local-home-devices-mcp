@@ -24,7 +24,7 @@ def test_normalization_adds_canonical_contract():
         "iot_get_device_power",
         raw("iot_get_device_power"),
     )
-    assert manifest["schema_version"] == MANIFEST_SCHEMA_VERSION == 1
+    assert manifest["schema_version"] == MANIFEST_SCHEMA_VERSION == 2
     assert manifest["id"] == "iot_get_device_power"
     assert manifest["operation_kind"] == "read"
     assert manifest["risk"] == "low"

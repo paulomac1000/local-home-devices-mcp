@@ -25,7 +25,7 @@ from .legacy_compat import (
     LegacyToolFailure,
 )
 from .manifests import (
-    MANIFEST_SCHEMA_VERSION,
+    CATALOG_SCHEMA_VERSION,
     SERVER_HARD_MAX_RESPONSE_BYTES,
     ManifestError,
     is_runtime_active,
@@ -790,7 +790,7 @@ def capability_document(settings: Settings | None = None) -> str:
     catalog = build_public_catalog(raw)
     return json.dumps(
         {
-            "schema_version": MANIFEST_SCHEMA_VERSION,
+            "schema_version": CATALOG_SCHEMA_VERSION,
             "server_version": package_version(),
             "sdk_family": "fastmcp",
             "sdk_version": "3.4.6",
