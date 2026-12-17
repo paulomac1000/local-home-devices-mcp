@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import contextlib
-import hashlib
 import json
 import logging
 import os
@@ -16,7 +15,8 @@ from typing import Any, TypeVar
 
 from .artifacts import ArtifactError, ArtifactStore
 from .config import Settings, load_settings
-from .durable_operations import OperationLedger, OperationLedgerError, effect_identity
+from .durable_operations import OperationLedger, OperationLedgerError
+from .effect_identity import canonical_effect_identity
 from .forensics import ForensicStore
 from .http_boundary import HttpBoundaryMiddleware, set_wire_response_limit
 from .legacy_compat import (
@@ -274,10 +274,7 @@ def _effect_identity_for(
     target_id: str,
     arguments: Mapping[str, Any],
 ) -> str:
-    payload = hashlib.sha256(
-        json.dumps(arguments, sort_keys=True, default=str, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    return effect_identity(target_id, capability_name, payload)
+    return canonical_effect_identity(target_id, capability_name, arguments)
 
 
 def _guard_operation_state(
@@ -364,6 +361,46 @@ def _capture_forensic_detail(
     )
 
 
+UNAMBIGUOUS_OUTCOMES = frozenset(
+    {"NO_CHANGE_VERIFIED", "REFUSED_NO_MUTATION", "APPLIED_VERIFIED", "APPLIED_UNVERIFIED"}
+)
+AMBIGUOUS_OUTCOMES = frozenset({"MUTATION_OUTCOME_UNKNOWN", "READBACK_MISMATCH"})
+
+
+def _settlement_for_result(result: Any) -> str:
+    """Map one callback result to a durable settlement decision.
+
+    A normal function return is not proof of a confirmed physical effect: a
+    structured receipt may report an ambiguous outcome, which must keep the
+    effect replay-blocking.
+    """
+    if isinstance(result, Mapping):
+        if result.get("unknown_outcome") is True:
+            return "unresolved"
+        outcome = str(result.get("outcome") or "")
+        if outcome in AMBIGUOUS_OUTCOMES:
+            return "unresolved"
+        if outcome in UNAMBIGUOUS_OUTCOMES or result.get("success") is True:
+            return "resolved"
+    attributes = getattr(result, "outcome", None)
+    if isinstance(attributes, str) and attributes in AMBIGUOUS_OUTCOMES:
+        return "unresolved"
+    return "resolved"
+
+
+def _settle_operation_state(
+    ledger: OperationLedger | None,
+    identity: str | None,
+    result: Any,
+) -> None:
+    if ledger is None or identity is None:
+        return
+    if _settlement_for_result(result) == "unresolved":
+        _mark_operation_unresolved(ledger, identity)
+        return
+    _resolve_operation_state(ledger, identity)
+
+
 async def _invoke_public_component[T](
     gate: OperationGate,
     settings: Settings,
@@ -396,7 +433,7 @@ async def _invoke_public_component[T](
                 active_context,
             )
             result = await callback()
-            _resolve_operation_state(ledger, identity)
+            _settle_operation_state(ledger, identity, result)
             if encoded_response_bytes(result) > maximum:
                 raise PublicInvocationError(
                     "RESPONSE_TOO_LARGE",

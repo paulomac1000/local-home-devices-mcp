@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import inspect
-import json
 import random
 import threading
 import time
@@ -21,6 +20,7 @@ from tools.validators import ValidationError as ToolsValidationError
 
 from . import pilot_grant
 from .config import Settings
+from .effect_identity import canonical_effect_identity
 from .manifests import (
     ManifestError,
     is_runtime_active,
@@ -261,11 +261,7 @@ def derive_identities(
     event (none for a top-level call) and ``trace_id`` is an independent
     observability context.
     """
-    canonical_arguments = json.dumps(
-        dict(arguments), sort_keys=True, default=str, separators=(",", ":")
-    )
-    payload = hashlib.sha256(canonical_arguments.encode("utf-8")).hexdigest()
-    effect = _stable_digest(target_id or "-", capability_name, payload)
+    effect = canonical_effect_identity(target_id, capability_name, arguments)
     mutation = operation_kind in {"write", "destructive"}
     return {
         "trace_id": f"{random.getrandbits(128):032x}",
