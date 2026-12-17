@@ -139,4 +139,4 @@ def test_public_error_exposes_only_opaque_reference() -> None:
     payload = referenced.payload()
     assert payload["raw_detail_ref"] == "forensic:" + "a" * 32
     assert "CANARY" not in json.dumps(payload)
-    assert "/" not in str(payload["raw_detail_ref"])[len("forensic:"):]
+    assert "/" not in str(payload["raw_detail_ref"])[len("forensic:") :]
