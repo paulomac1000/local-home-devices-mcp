@@ -12,7 +12,9 @@ from local_home_devices_mcp.effect_identity import canonical_effect_identity
 
 
 def test_metadata_does_not_change_identity() -> None:
-    base = canonical_effect_identity("openbk:lamp", "iot_set_power", {"identifier": "lamp", "state": "ON"})
+    base = canonical_effect_identity(
+        "openbk:lamp", "iot_set_power", {"identifier": "lamp", "state": "ON"}
+    )
     with_metadata = canonical_effect_identity(
         "openbk:lamp",
         "iot_set_power",
@@ -31,15 +33,29 @@ def test_metadata_does_not_change_identity() -> None:
 
 
 def test_grant_rotation_cannot_replay_effect() -> None:
-    first = canonical_effect_identity("openbk:lamp", "iot_set_power", {"identifier": "lamp", "state": "ON", "pilot_grant_token": "g1"})
-    second = canonical_effect_identity("openbk:lamp", "iot_set_power", {"identifier": "lamp", "state": "ON", "pilot_grant_token": "g2"})
+    first = canonical_effect_identity(
+        "openbk:lamp",
+        "iot_set_power",
+        {"identifier": "lamp", "state": "ON", "pilot_grant_token": "g1"},
+    )
+    second = canonical_effect_identity(
+        "openbk:lamp",
+        "iot_set_power",
+        {"identifier": "lamp", "state": "ON", "pilot_grant_token": "g2"},
+    )
     assert first == second
 
 
 def test_distinct_effects_stay_distinct() -> None:
-    on = canonical_effect_identity("openbk:lamp", "iot_set_power", {"identifier": "lamp", "state": "ON"})
-    off = canonical_effect_identity("openbk:lamp", "iot_set_power", {"identifier": "lamp", "state": "OFF"})
-    other_target = canonical_effect_identity("openbk:fan", "iot_set_power", {"identifier": "lamp", "state": "ON"})
+    on = canonical_effect_identity(
+        "openbk:lamp", "iot_set_power", {"identifier": "lamp", "state": "ON"}
+    )
+    off = canonical_effect_identity(
+        "openbk:lamp", "iot_set_power", {"identifier": "lamp", "state": "OFF"}
+    )
+    other_target = canonical_effect_identity(
+        "openbk:fan", "iot_set_power", {"identifier": "lamp", "state": "ON"}
+    )
     other_capability = canonical_effect_identity(
         "openbk:lamp", "iot_set_brightness", {"identifier": "lamp", "brightness": 50}
     )
@@ -80,7 +96,9 @@ def test_ambiguous_receipt_keeps_effect_blocking(tmp_path: Path) -> None:
     from local_home_devices_mcp.composition import _settle_operation_state
 
     ledger = OperationLedger(tmp_path / "ops.json")
-    identity = canonical_effect_identity("openbk:lamp", "iot_set_power", {"identifier": "lamp", "state": "ON"})
+    identity = canonical_effect_identity(
+        "openbk:lamp", "iot_set_power", {"identifier": "lamp", "state": "ON"}
+    )
     ledger.record_intent(
         identity, target_id="openbk:lamp", operation="iot_set_power", principal="p", request_id="r"
     )

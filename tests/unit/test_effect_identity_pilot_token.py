@@ -29,14 +29,22 @@ def test_effect_bearing_values_change_identity() -> None:
 
 
 def test_whitespace_in_payload_is_significant() -> None:
-    first = canonical_effect_identity("openbk:lamp", "iot_set_power", {"identifier": "lamp", "state": " ON "})
-    second = canonical_effect_identity("openbk:lamp", "iot_set_power", {"identifier": "lamp", "state": "ON"})
+    first = canonical_effect_identity(
+        "openbk:lamp", "iot_set_power", {"identifier": "lamp", "state": " ON "}
+    )
+    second = canonical_effect_identity(
+        "openbk:lamp", "iot_set_power", {"identifier": "lamp", "state": "ON"}
+    )
     assert first != second
 
 
 def test_defaults_and_aliases_are_distinguished_by_projection() -> None:
-    explicit = canonical_effect_identity("openbk:lamp", "iot_set_power", {"identifier": "lamp", "state": "ON", "channel": 1})
-    omitted = canonical_effect_identity("openbk:lamp", "iot_set_power", {"identifier": "lamp", "state": "ON"})
+    explicit = canonical_effect_identity(
+        "openbk:lamp", "iot_set_power", {"identifier": "lamp", "state": "ON", "channel": 1}
+    )
+    omitted = canonical_effect_identity(
+        "openbk:lamp", "iot_set_power", {"identifier": "lamp", "state": "ON"}
+    )
     assert explicit != omitted
 
 
