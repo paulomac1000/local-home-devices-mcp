@@ -76,9 +76,9 @@ def _json(data):
 
 class TestHikvisionDockerClient:
     def test_container_running(self):
-        from tools.hikvision.docker_client import get_container_status
+        from tools.iot_hikvision import get_container_status
 
-        with patch("tools.hikvision.sidecar_client._call") as mock_call:
+        with patch("tools.iot_hikvision._sidecar_call") as mock_call:
             mock_call.return_value = {
                 "running": True,
                 "status": "running",
@@ -91,36 +91,36 @@ class TestHikvisionDockerClient:
             assert result["health"] == "healthy"
 
     def test_invalid_sidecar_status_is_rejected(self):
-        from tools.hikvision.docker_client import SidecarProtocolError, get_container_status
+        from tools.iot_hikvision import SidecarProtocolError, get_container_status
 
         with (
-            patch("tools.hikvision.sidecar_client._call", return_value={"State": {}}),
+            patch("tools.iot_hikvision._sidecar_call", return_value={"State": {}}),
             pytest.raises(SidecarProtocolError),
         ):
             get_container_status()
 
     def test_count_vmd_events_with_events(self):
-        from tools.hikvision.docker_client import count_vmd_events
+        from tools.iot_hikvision import count_vmd_events
 
-        with patch("tools.hikvision.docker_client.get_container_logs") as mock_logs:
+        with patch("tools.iot_hikvision.get_container_logs") as mock_logs:
             mock_logs.return_value = "2026-06-01 Motion detected from Gate\n" * 5
             result = count_vmd_events(since="4h")
             assert result["vmd_count"] == 5
             assert result["isapi_healthy"] is True
 
     def test_count_vmd_events_isapi_dead(self):
-        from tools.hikvision.docker_client import count_vmd_events
+        from tools.iot_hikvision import count_vmd_events
 
-        with patch("tools.hikvision.docker_client.get_container_logs") as mock_logs:
+        with patch("tools.iot_hikvision.get_container_logs") as mock_logs:
             mock_logs.return_value = "(empty - no events)\n"
             result = count_vmd_events(since="4h")
             assert result["vmd_count"] == 0
             assert result["isapi_healthy"] is False
 
     def test_count_call_events_with_calls(self):
-        from tools.hikvision.docker_client import count_call_events
+        from tools.iot_hikvision import count_call_events
 
-        with patch("tools.hikvision.docker_client.get_container_logs") as mock_logs:
+        with patch("tools.iot_hikvision.get_container_logs") as mock_logs:
             mock_logs.return_value = (
                 "Doorbell ringing\nMotion detected from Gate\nDoorbell ringing\nDoorbell ringing"
             )
@@ -129,19 +129,19 @@ class TestHikvisionDockerClient:
             assert result["has_calls"] is True
 
     def test_count_call_events_no_calls(self):
-        from tools.hikvision.docker_client import count_call_events
+        from tools.iot_hikvision import count_call_events
 
-        with patch("tools.hikvision.docker_client.get_container_logs") as mock_logs:
+        with patch("tools.iot_hikvision.get_container_logs") as mock_logs:
             mock_logs.return_value = "Motion detected from Gate"
             result = count_call_events(since="4h")
             assert result["call_count"] == 0
             assert result["has_calls"] is False
 
     def test_get_container_logs_success(self):
-        from tools.hikvision.docker_client import get_container_logs
+        from tools.iot_hikvision import get_container_logs
 
         event = {"event": "Doorbell ringing", "timestamp": "2026-12-04T10:00:00Z"}
-        with patch("tools.hikvision.sidecar_client._call", return_value={"events": [event]}):
+        with patch("tools.iot_hikvision._sidecar_call", return_value={"events": [event]}):
             result = get_container_logs(since="1h", tail=50)
             assert "Doorbell ringing" in result
 
@@ -733,20 +733,20 @@ class TestHikvisionToolRegistration:
 
 class TestHikvisionDockerClientDeep:
     def test_get_container_status_invalid_response(self):
-        from tools.hikvision.docker_client import SidecarProtocolError, get_container_status
+        from tools.iot_hikvision import SidecarProtocolError, get_container_status
 
         with (
-            patch("tools.hikvision.sidecar_client._call", return_value={"State": {}}),
+            patch("tools.iot_hikvision._sidecar_call", return_value={"State": {}}),
             pytest.raises(SidecarProtocolError),
         ):
             get_container_status()
 
     def test_get_container_logs_sidecar_failure(self):
-        from tools.hikvision.docker_client import SidecarError, get_container_logs
+        from tools.iot_hikvision import SidecarError, get_container_logs
 
         with (
             patch(
-                "tools.hikvision.sidecar_client._call",
+                "tools.iot_hikvision._sidecar_call",
                 side_effect=SidecarError("upstream failure"),
             ),
             pytest.raises(SidecarError),
@@ -754,11 +754,11 @@ class TestHikvisionDockerClientDeep:
             get_container_logs(since="1h")
 
     def test_get_container_logs_sidecar_unavailable(self):
-        from tools.hikvision.docker_client import SidecarUnavailable, get_container_logs
+        from tools.iot_hikvision import SidecarUnavailable, get_container_logs
 
         with (
             patch(
-                "tools.hikvision.sidecar_client._call",
+                "tools.iot_hikvision._sidecar_call",
                 side_effect=SidecarUnavailable("unavailable"),
             ),
             pytest.raises(SidecarUnavailable),
@@ -766,28 +766,28 @@ class TestHikvisionDockerClientDeep:
             get_container_logs(since="1h")
 
     def test_restart_client_is_denied_without_sidecar_io(self):
-        from tools.hikvision.docker_client import SidecarAuthorizationError, restart_container
+        from tools.hikvision.sidecar_client import SidecarAuthorizationError, restart_container
 
         with (
-            patch("tools.hikvision.sidecar_transport.UnixHTTPConnection") as connection,
+            patch("tools.iot_hikvision.UnixHTTPConnection") as connection,
             pytest.raises(SidecarAuthorizationError),
         ):
             restart_container()
         connection.assert_not_called()
 
     def test_event_counts_read_bounded_logs(self):
-        from tools.hikvision.docker_client import count_vmd_events
+        from tools.iot_hikvision import count_vmd_events
 
-        with patch("tools.hikvision.docker_client.get_container_logs") as mock_logs:
+        with patch("tools.iot_hikvision.get_container_logs") as mock_logs:
             mock_logs.return_value = "2026-06-01 Motion detected from Gate\n"
             result = count_vmd_events(since="4h")
             assert result["vmd_count"] == 1
 
     def test_non_event_status_is_not_rewritten_as_missing_container(self):
-        from tools.hikvision.docker_client import get_container_status
+        from tools.iot_hikvision import get_container_status
 
         response = {"running": True, "status": "running", "started_at": "", "health": "healthy"}
-        with patch("tools.hikvision.sidecar_client._call", return_value=response):
+        with patch("tools.iot_hikvision._sidecar_call", return_value=response):
             assert get_container_status() == response
 
     def test_log_tool_reports_the_enforced_tail_limit(self):
