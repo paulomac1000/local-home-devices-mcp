@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import hashlib
 import json
 import logging
+import os
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
 from typing import Any, TypeVar
 
 from .artifacts import ArtifactError, ArtifactStore
 from .config import Settings, load_settings
+from .durable_operations import OperationLedger, OperationLedgerError, effect_identity
 from .http_boundary import HttpBoundaryMiddleware, set_wire_response_limit
 from .legacy_compat import (
     LegacyRegistrationProxy,
@@ -247,6 +252,87 @@ def effective_response_limit(
     )
 
 
+def _operation_ledger() -> OperationLedger | None:
+    """Return the durable operation ledger when the operator configured one.
+
+    The path is operator configuration (``MCP_OPERATION_LEDGER_PATH``), never
+    model input. Without it the boundary keeps its previous behaviour; the
+    qualified deployment sets it so unresolved effects stay replay-blocking.
+    """
+    raw = os.environ.get("MCP_OPERATION_LEDGER_PATH", "").strip()
+    return OperationLedger(Path(raw)) if raw else None
+
+
+def _effect_identity_for(
+    capability_name: str,
+    target_id: str,
+    arguments: Mapping[str, Any],
+) -> str:
+    payload = hashlib.sha256(
+        json.dumps(arguments, sort_keys=True, default=str, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return effect_identity(target_id, capability_name, payload)
+
+
+def _guard_operation_state(
+    capability_name: str,
+    operation_kind: str,
+    arguments: Mapping[str, Any],
+    active_context: InvocationContext | None,
+) -> tuple[OperationLedger | None, str | None]:
+    """Refuse a replay before any backend I/O and persist the intent.
+
+    A ledger that is configured but unusable fails closed: an unrecorded
+    mutation would let a later call replay an unresolved effect.
+    """
+    ledger = _operation_ledger()
+    if ledger is None or operation_kind not in {"write", "destructive"}:
+        return None, None
+    if active_context is None or active_context.target is None:
+        return None, None
+    identity = _effect_identity_for(capability_name, active_context.target.target_id, arguments)
+    try:
+        if ledger.blocks_replay(identity):
+            raise PublicInvocationError(
+                "UNRESOLVED_OUTCOME",
+                "an earlier operation on this effect is unresolved; "
+                "reconcile the device state before any retry",
+                unknown_outcome=True,
+            )
+        ledger.record_intent(
+            identity,
+            target_id=active_context.target.target_id,
+            operation=capability_name,
+            principal=active_context.principal.subject,
+            request_id=active_context.request_id,
+        )
+    except OperationLedgerError as exc:
+        raise PublicInvocationError(
+            "OPERATION_STATE_UNAVAILABLE",
+            "durable operation state is unavailable; refusing to mutate",
+        ) from exc
+    return ledger, identity
+
+
+def _resolve_operation_state(ledger: OperationLedger | None, identity: str | None) -> None:
+    if ledger is None or identity is None:
+        return
+    try:
+        ledger.resolve(identity)
+    except OperationLedgerError as exc:  # pragma: no cover - defensive
+        raise PublicInvocationError(
+            "OPERATION_STATE_UNAVAILABLE",
+            "durable operation state could not be updated after success",
+        ) from exc
+
+
+def _mark_operation_unresolved(ledger: OperationLedger | None, identity: str | None) -> None:
+    if ledger is None or identity is None:
+        return
+    with contextlib.suppress(OperationLedgerError):
+        ledger.mark_unresolved(identity)
+
+
 async def _invoke_public_component[T](
     gate: OperationGate,
     settings: Settings,
@@ -272,7 +358,14 @@ async def _invoke_public_component[T](
         ):
             execution_started = True
             active_context = current_context()
+            ledger, identity = _guard_operation_state(
+                capability_name,
+                operation_kind,
+                arguments,
+                active_context,
+            )
             result = await callback()
+            _resolve_operation_state(ledger, identity)
             if encoded_response_bytes(result) > maximum:
                 raise PublicInvocationError(
                     "RESPONSE_TOO_LARGE",
@@ -288,6 +381,7 @@ async def _invoke_public_component[T](
             execution_started and operation_kind in {"write", "destructive"} and may_have_dispatched
         )
         if unknown:
+            _mark_operation_unresolved(locals().get("ledger"), locals().get("identity"))
             raise PublicInvocationError(
                 "UNKNOWN_OUTCOME",
                 "operation deadline exceeded after mutation execution started; "

@@ -188,3 +188,107 @@ def test_ledger_file_is_not_world_readable(tmp_path: Path) -> None:
     _intent(ledger, effect_identity("t", "o", None))
     mode = (tmp_path / "ops" / "operations.json").stat().st_mode & 0o777
     assert mode == 0o600
+
+
+def _context(target_id: str = "openbk:lamp"):
+    from local_home_devices_mcp.policy import InvocationContext, Principal
+    from local_home_devices_mcp.targeting import BoundTarget
+
+    return InvocationContext(
+        principal=Principal(subject="principal:a", scopes=frozenset({"write"}), transport="stdio"),
+        request_id="req_1",
+        deadline=0.0,
+        settings=None,  # type: ignore[arg-type]
+        operation_kind="write",
+        target=BoundTarget(
+            target_id=target_id, address="10.0.0.1", display_name="lamp", fingerprint="f"
+        ),
+    )
+
+
+def test_boundary_guard_blocks_replay_before_io(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_home_devices_mcp import composition
+
+    ledger_path = tmp_path / "ops" / "operations.json"
+    monkeypatch.setenv("MCP_OPERATION_LEDGER_PATH", str(ledger_path))
+    context = _context()
+    ledger, identity = composition._guard_operation_state(
+        "iot_set_power",
+        "write",
+        {"on": True},
+        context,
+    )
+    assert ledger is not None and identity is not None
+    ledger.mark_unresolved(identity)
+
+    with pytest.raises(Exception) as excinfo:
+        composition._guard_operation_state("iot_set_power", "write", {"on": True}, _context())
+    assert getattr(excinfo.value, "code", "") == "UNRESOLVED_OUTCOME"
+
+
+def test_boundary_guard_records_intent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from local_home_devices_mcp import composition
+
+    monkeypatch.setenv("MCP_OPERATION_LEDGER_PATH", str(tmp_path / "ops" / "operations.json"))
+    ledger, identity = composition._guard_operation_state(
+        "iot_set_power",
+        "write",
+        {"on": True},
+        _context(),
+    )
+    assert ledger is not None and identity is not None
+    record = ledger.get(identity)
+    assert record is not None and record.state == "intent"
+    composition._resolve_operation_state(ledger, identity)
+    assert not ledger.blocks_replay(identity)
+
+
+def test_boundary_guard_is_inert_without_ledger(monkeypatch: pytest.MonkeyPatch) -> None:
+    from local_home_devices_mcp import composition
+
+    monkeypatch.delenv("MCP_OPERATION_LEDGER_PATH", raising=False)
+    ledger, identity = composition._guard_operation_state(
+        "iot_set_power",
+        "write",
+        {"on": True},
+        _context(),
+    )
+    assert ledger is None and identity is None
+
+
+def test_boundary_guard_ignores_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from local_home_devices_mcp import composition
+
+    monkeypatch.setenv("MCP_OPERATION_LEDGER_PATH", str(tmp_path / "ops" / "operations.json"))
+    ledger, identity = composition._guard_operation_state(
+        "iot_get_device_info",
+        "read",
+        {},
+        _context(),
+    )
+    assert ledger is None and identity is None
+
+
+def test_boundary_guard_fails_closed_on_corrupt_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_home_devices_mcp import composition
+
+    path = tmp_path / "ops" / "operations.json"
+    path.parent.mkdir(parents=True)
+    path.write_text("{corrupt", encoding="utf-8")
+    monkeypatch.setenv("MCP_OPERATION_LEDGER_PATH", str(path))
+    with pytest.raises(Exception) as excinfo:
+        composition._guard_operation_state("iot_set_power", "write", {"on": True}, _context())
+    assert getattr(excinfo.value, "code", "") == "OPERATION_STATE_UNAVAILABLE"
+
+
+def test_effect_identity_is_payload_sensitive() -> None:
+    from local_home_devices_mcp import composition
+
+    first = composition._effect_identity_for("iot_set_power", "openbk:lamp", {"on": True})
+    second = composition._effect_identity_for("iot_set_power", "openbk:lamp", {"on": False})
+    assert first != second
