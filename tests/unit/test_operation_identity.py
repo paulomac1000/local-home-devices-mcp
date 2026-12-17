@@ -27,8 +27,8 @@ def _ids(
 
 
 def test_independent_operations_have_distinct_operation_ids() -> None:
-    first = _ids(arguments={"on": True})
-    second = _ids(arguments={"on": False})
+    first = _ids(arguments={"identifier": "lamp", "state": "ON"})
+    second = _ids(arguments={"identifier": "lamp", "state": "OFF"})
     assert first["operation_id"] != second["operation_id"]
 
 
@@ -50,8 +50,8 @@ def test_trace_ids_are_unique_per_invocation() -> None:
 
 
 def test_correlation_groups_one_principal_target_capability() -> None:
-    first = _ids(arguments={"on": True})["correlation_id"]
-    second = _ids(arguments={"on": False})["correlation_id"]
+    first = _ids(arguments={"identifier": "lamp", "state": "ON"})["correlation_id"]
+    second = _ids(arguments={"identifier": "lamp", "state": "OFF"})["correlation_id"]
     assert first == second
     other_principal = Principal(
         subject="principal:b",

@@ -361,41 +361,61 @@ def _capture_forensic_detail(
     )
 
 
-UNAMBIGUOUS_OUTCOMES = frozenset(
-    {"NO_CHANGE_VERIFIED", "REFUSED_NO_MUTATION", "APPLIED_VERIFIED", "APPLIED_UNVERIFIED"}
+VERIFIED_OUTCOMES = frozenset({"APPLIED_VERIFIED", "NO_CHANGE_VERIFIED", "REFUSED_NO_MUTATION"})
+UNRESOLVED_OUTCOMES = frozenset(
+    {
+        "MUTATION_OUTCOME_UNKNOWN",
+        "READBACK_MISMATCH",
+        "ACK_SCHEDULED",
+        "APPLIED_UNVERIFIED",
+        "DEADLINE_EXCEEDED",
+        "CANCELLED",
+    }
 )
-AMBIGUOUS_OUTCOMES = frozenset({"MUTATION_OUTCOME_UNKNOWN", "READBACK_MISMATCH"})
 
 
-def _settlement_for_result(result: Any) -> str:
-    """Map one callback result to a durable settlement decision.
-
-    A normal function return is not proof of a confirmed physical effect: a
-    structured receipt may report an ambiguous outcome, which must keep the
-    effect replay-blocking.
-    """
+def _extract_outcome(result: Any) -> str | None:
+    """Read the canonical outcome from top-level, nested error, or attributes."""
     if isinstance(result, Mapping):
-        if result.get("unknown_outcome") is True:
-            return "unresolved"
-        outcome = str(result.get("outcome") or "")
-        if outcome in AMBIGUOUS_OUTCOMES:
-            return "unresolved"
-        if outcome in UNAMBIGUOUS_OUTCOMES or result.get("success") is True:
-            return "resolved"
-    attributes = getattr(result, "outcome", None)
-    if isinstance(attributes, str) and attributes in AMBIGUOUS_OUTCOMES:
+        direct = result.get("outcome")
+        if isinstance(direct, str):
+            return direct
+        nested = result.get("error")
+        if isinstance(nested, Mapping) and isinstance(nested.get("outcome"), str):
+            return str(nested["outcome"])
+    attribute = getattr(result, "outcome", None)
+    return attribute if isinstance(attribute, str) else None
+
+
+def _settlement_for_result(result: Any, *, mutation: bool = True) -> str:
+    """Map one callback result to a durable settlement decision, failing closed.
+
+    A normal return is not proof of a confirmed physical effect. Only an explicit
+    verified outcome settles a mutation; acceptance receipts (ACK_SCHEDULED),
+    unverified application and unknown/ambiguous outcomes keep replay blocking.
+    """
+    if isinstance(result, Mapping) and result.get("unknown_outcome") is True:
         return "unresolved"
-    return "resolved"
+    outcome = _extract_outcome(result)
+    if outcome in VERIFIED_OUTCOMES:
+        return "resolved"
+    if outcome in UNRESOLVED_OUTCOMES:
+        return "unresolved"
+    if not mutation:
+        return "resolved"
+    return "unresolved"
 
 
 def _settle_operation_state(
     ledger: OperationLedger | None,
     identity: str | None,
     result: Any,
+    *,
+    mutation: bool = True,
 ) -> None:
     if ledger is None or identity is None:
         return
-    if _settlement_for_result(result) == "unresolved":
+    if _settlement_for_result(result, mutation=mutation) == "unresolved":
         _mark_operation_unresolved(ledger, identity)
         return
     _resolve_operation_state(ledger, identity)
@@ -433,7 +453,12 @@ async def _invoke_public_component[T](
                 active_context,
             )
             result = await callback()
-            _settle_operation_state(ledger, identity, result)
+            _settle_operation_state(
+                ledger,
+                identity,
+                result,
+                mutation=operation_kind in {"write", "destructive"},
+            )
             if encoded_response_bytes(result) > maximum:
                 raise PublicInvocationError(
                     "RESPONSE_TOO_LARGE",

@@ -289,6 +289,6 @@ def test_boundary_guard_fails_closed_on_corrupt_ledger(
 def test_effect_identity_is_payload_sensitive() -> None:
     from local_home_devices_mcp import composition
 
-    first = composition._effect_identity_for("iot_set_power", "openbk:lamp", {"on": True})
-    second = composition._effect_identity_for("iot_set_power", "openbk:lamp", {"on": False})
+    first = composition._effect_identity_for("iot_set_power", "openbk:lamp", {"state": "ON"})
+    second = composition._effect_identity_for("iot_set_power", "openbk:lamp", {"state": "OFF"})
     assert first != second

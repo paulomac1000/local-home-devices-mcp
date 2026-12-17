@@ -1,61 +1,72 @@
 """Canonical identity of one logical side effect.
 
-The identity must not change when execution metadata changes: a new pilot grant,
-a fresh request id, correlation/trace fields, a timeout or an equivalent
-representation of the same effect cannot create a different key, otherwise an
-unresolved effect could be replayed. Only the normalized target and the
-operation's own payload take part.
+Identity is a projection of the *physical effect* only: the normalized target,
+the capability and the effect-bearing arguments. Execution metadata (pilot grant
+tokens, request/correlation/trace identities, timeouts, retry counters and
+equivalent transport hints) never takes part, so rotating a grant or opening a
+new request cannot make an unresolved effect replayable. Values keep their exact
+bytes: whitespace is significant and is never stripped or reinterpreted.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import Any
 
-METADATA_KEYS = frozenset(
+# Execution/transport metadata that can never change a physical effect.
+EXECUTION_METADATA = frozenset(
     {
+        "pilot_grant_token",
+        "grant",
+        "grant_token",
+        "pilot_grant",
+        "request_id",
+        "client_request_id",
         "operation_id",
         "idempotency_key",
         "correlation_id",
         "causation_id",
         "trace_id",
-        "request_id",
-        "client_request_id",
-        "grant",
-        "grant_token",
-        "pilot_grant",
-        "timeout",
         "timeout_seconds",
+        "timeout",
         "deadline",
         "retry",
         "attempt",
+        "idempotent_retry",
     }
 )
 
-
-def _normalize(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return {
-            str(key): _normalize(item)
-            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
-            if str(key) not in METADATA_KEYS
-        }
-    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
-        return [_normalize(item) for item in value]
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return value
-    if isinstance(value, str):
-        return value.strip()
-    return value
+# Explicit effect-bearing arguments for the mutations this server exposes. A
+# capability that is not listed falls back to "every non-metadata argument".
+EFFECT_ARGUMENTS: dict[str, tuple[str, ...]] = {
+    "iot_set_power": ("identifier", "state", "channel"),
+    "iot_set_brightness": ("identifier", "brightness", "channel"),
+    "iot_set_color": ("identifier", "color", "channel"),
+    "iot_set_color_temp": ("identifier", "kelvin", "channel"),
+    "iot_set_switch": ("identifier", "state", "channel"),
+    "iot_set_cover": ("identifier", "position", "channel"),
+    "iot_tuya_set_power": ("identifier", "state", "channel"),
+    "iot_tuya_set_brightness": ("identifier", "brightness", "channel"),
+    "iot_hikvision_set_enabled": ("identifier", "enabled"),
+}
 
 
-def canonical_payload_digest(arguments: Mapping[str, Any] | None) -> str:
-    payload = _normalize(dict(arguments or {}))
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+def _project(capability_name: str, arguments: Mapping[str, Any] | None) -> dict[str, Any]:
+    payload = dict(arguments or {})
+    explicit = EFFECT_ARGUMENTS.get(capability_name)
+    if explicit is not None:
+        return {key: payload[key] for key in explicit if key in payload}
+    return {key: value for key, value in payload.items() if key not in EXECUTION_METADATA}
+
+
+def canonical_payload_digest(
+    capability_name: str,
+    arguments: Mapping[str, Any] | None,
+) -> str:
+    projected = _project(capability_name, arguments)
+    canonical = json.dumps(projected, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -67,8 +78,8 @@ def canonical_effect_identity(
     canonical = json.dumps(
         {
             "target_id": (target_id or "").strip(),
-            "capability": capability_name.strip(),
-            "payload": canonical_payload_digest(arguments),
+            "capability": capability_name,
+            "payload": canonical_payload_digest(capability_name, arguments),
         },
         sort_keys=True,
         separators=(",", ":"),
