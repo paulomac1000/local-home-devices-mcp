@@ -17,6 +17,7 @@ from typing import Any, TypeVar
 from .artifacts import ArtifactError, ArtifactStore
 from .config import Settings, load_settings
 from .durable_operations import OperationLedger, OperationLedgerError, effect_identity
+from .forensics import ForensicStore
 from .http_boundary import HttpBoundaryMiddleware, set_wire_response_limit
 from .legacy_compat import (
     LegacyRegistrationProxy,
@@ -65,20 +66,25 @@ class PublicInvocationError(RuntimeError):
         *,
         retryable: bool = False,
         unknown_outcome: bool = False,
+        raw_detail_ref: str | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.retryable = retryable
         self.unknown_outcome = unknown_outcome
+        self.raw_detail_ref = raw_detail_ref
 
     def payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "code": self.code,
             "message": self.message,
             "retryable": self.retryable,
             "unknown_outcome": self.unknown_outcome,
         }
+        if self.raw_detail_ref is not None:
+            payload["raw_detail_ref"] = self.raw_detail_ref
+        return payload
 
     def __str__(self) -> str:
         return json.dumps(self.payload(), sort_keys=True, separators=(",", ":"))
@@ -333,6 +339,31 @@ def _mark_operation_unresolved(ledger: OperationLedger | None, identity: str | N
         ledger.mark_unresolved(identity)
 
 
+def _forensic_store() -> ForensicStore | None:
+    raw = os.environ.get("MCP_FORENSIC_ROOT", "").strip()
+    return ForensicStore(Path(raw)) if raw else None
+
+
+def _active_target_id(active_context: InvocationContext | None) -> str | None:
+    if active_context is None or active_context.target is None:
+        return None
+    return active_context.target.target_id
+
+
+def _capture_forensic_detail(
+    exc: BaseException,
+    active_context: InvocationContext | None,
+) -> str | None:
+    store = _forensic_store()
+    if store is None:
+        return None
+    return store.capture(
+        exc,
+        operation_id=getattr(active_context, "operation_id", "") or "-",
+        target_id=_active_target_id(active_context),
+    )
+
+
 async def _invoke_public_component[T](
     gate: OperationGate,
     settings: Settings,
@@ -422,7 +453,12 @@ async def _invoke_public_component[T](
             capability_name,
             type(exc).__name__,
         )
-        raise PublicInvocationError("INTERNAL", "internal component failure") from exc
+        detail_ref = _capture_forensic_detail(exc, active_context)
+        raise PublicInvocationError(
+            "INTERNAL",
+            "internal component failure",
+            raw_detail_ref=detail_ref,
+        ) from exc
 
 
 def _unwrap_legacy_failure(exc: BaseException) -> LegacyToolFailure | None:

@@ -1,0 +1,156 @@
+"""Authorized forensic detail for unexpected exceptions.
+
+The public MCP boundary must stay sanitized, but an operator needs the original
+cause and stack to diagnose a failure. This store keeps that detail behind an
+explicit operator-controlled root, returns only an opaque ``forensic:<id>``
+reference to the caller, and refuses reads without operator authority.
+Records are bounded, ``0600``, confined to the root, and never written to
+public responses, logs, the durable operation ledger or CI evidence.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import re
+import tempfile
+import traceback
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+REFERENCE = re.compile(r"^forensic:([0-9a-f]{32})$")
+MAX_RECORD_BYTES = 64 * 1024
+MAX_RECORDS = 500
+RETENTION = timedelta(days=7)
+
+
+class ForensicError(Exception):
+    """The forensic store cannot serve the request."""
+
+
+def _cause_chain(exc: BaseException) -> list[str]:
+    chain: list[str] = []
+    current: BaseException | None = exc
+    while current is not None and len(chain) < 8:
+        chain.append(f"{type(current).__name__}: {current}")
+        current = current.__cause__ or current.__context__
+    return chain
+
+
+class ForensicStore:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        max_record_bytes: int = MAX_RECORD_BYTES,
+        max_records: int = MAX_RECORDS,
+        retention: timedelta = RETENTION,
+    ) -> None:
+        self.root = Path(root)
+        self.max_record_bytes = max_record_bytes
+        self.max_records = max_records
+        self.retention = retention
+
+    def _path(self, identifier: str) -> Path:
+        return self.root / f"{identifier}.json"
+
+    def capture(
+        self,
+        exc: BaseException,
+        *,
+        operation_id: str,
+        target_id: str | None = None,
+    ) -> str | None:
+        """Persist the original cause and stack; return an opaque reference.
+
+        A failure to store cannot change the public failure semantics: the
+        caller gets ``None`` and keeps its sanitized error.
+        """
+        identifier = os.urandom(16).hex()
+        record: dict[str, object] = {
+            "captured_at": datetime.now(UTC).isoformat(),
+            "operation_id": operation_id,
+            "target_id": target_id,
+            "exception_type": type(exc).__name__,
+            "causes": _cause_chain(exc),
+            "traceback": "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)),
+        }
+        payload = json.dumps(record, sort_keys=True).encode("utf-8")
+        if len(payload) > self.max_record_bytes:
+            # Truncate by shrinking fields and re-serializing so the stored
+            # record stays valid JSON (never slice the encoded bytes).
+            trace = str(record["traceback"])
+            while len(payload) > self.max_record_bytes and trace:
+                trace = trace[: len(trace) // 2]
+                record["truncated"] = True
+                record["traceback"] = trace
+                payload = json.dumps(record, sort_keys=True).encode("utf-8")
+            if len(payload) > self.max_record_bytes:
+                record["causes"] = []
+                payload = json.dumps(record, sort_keys=True).encode("utf-8")
+        try:
+            self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            self._enforce_capacity()
+            descriptor, temporary = tempfile.mkstemp(dir=str(self.root), prefix=".forensic-")
+            try:
+                os.fchmod(descriptor, 0o600)
+                with os.fdopen(descriptor, "wb") as handle:
+                    handle.write(payload)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temporary, self._path(identifier))
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(temporary)
+                raise
+        except OSError:
+            return None
+        return f"forensic:{identifier}"
+
+    def _enforce_capacity(self) -> None:
+        entries = sorted(p for p in self.root.glob("*.json") if p.is_file())
+        for stale in entries[: max(0, len(entries) - self.max_records + 1)]:
+            with contextlib.suppress(OSError):
+                stale.unlink()
+
+    def read(self, reference: str, *, authority: str) -> dict[str, object]:
+        if not authority.startswith("operator:"):
+            raise ForensicError("forensic detail requires operator authority")
+        match = REFERENCE.fullmatch(reference)
+        if match is None:
+            raise ForensicError("forensic reference is not valid")
+        target = self._path(match.group(1))
+        if target.is_symlink():
+            raise ForensicError("forensic reference must not be a symlink")
+        try:
+            resolved = target.resolve(strict=True)
+        except OSError as exc:
+            raise ForensicError(f"forensic detail is unavailable: {exc}") from exc
+        if not resolved.is_relative_to(self.root.resolve()):
+            raise ForensicError("forensic reference escapes the store")
+        payload = resolved.read_bytes()
+        if len(payload) > self.max_record_bytes:
+            raise ForensicError("forensic detail exceeds the size limit")
+        document = json.loads(payload)
+        if not isinstance(document, dict):
+            raise ForensicError("forensic detail is not an object")
+        return document
+
+    def purge_expired(self, *, now: datetime | None = None) -> int:
+        """Remove only forensic records; durable operation state is untouched."""
+        moment = now or datetime.now(UTC)
+        removed = 0
+        for path in self.root.glob("*.json"):
+            if not path.is_file() or path.is_symlink():
+                continue
+            try:
+                document = json.loads(path.read_bytes())
+                captured = datetime.fromisoformat(str(document.get("captured_at")))
+            except (OSError, ValueError, json.JSONDecodeError):
+                continue
+            if moment - captured >= self.retention:
+                with contextlib.suppress(OSError):
+                    path.unlink()
+                    removed += 1
+        return removed
