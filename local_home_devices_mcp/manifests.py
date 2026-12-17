@@ -213,17 +213,6 @@ _EXPLICIT_SCOPE_OVERRIDES: dict[str, tuple[str, ...]] = {
 ARTIFACT_READ_MANIFEST: dict[str, Any] = {
     "schema_version": 2,
     "contract_revision": 2,
-    "idempotency": {"mode": "none", "scope": "invocation"},
-    "async_model": "synchronous",
-    "outcome_contract": "simple",
-    "reconciliation": {
-        "supported": False,
-        "required_after_ambiguous_dispatch": False,
-        "method": "none",
-    },
-    "publication": {"model": "none", "implies_verification": False},
-    "result_bounded": True,
-    "runtime_identity": {"supported": False, "level": "none"},
     "id": "artifact_read",
     "name": "artifact_read",
     "description": "Read a principal-bound artifact by opaque identifier.",
@@ -234,12 +223,23 @@ ARTIFACT_READ_MANIFEST: dict[str, Any] = {
     "impact": "none",
     "active_state": "active",
     "retryable": False,
-    "idempotent": False,
+    "idempotent": True,
     "reversible": False,
     "requires_confirmation": False,
     "idempotency_key_required": False,
+    "idempotency": {"mode": "intrinsic", "scope": "invocation"},
+    "async_model": "synchronous",
+    "outcome_contract": "simple",
+    "reconciliation": {
+        "supported": False,
+        "required_after_ambiguous_dispatch": False,
+        "method": "none",
+    },
+    "publication": {"model": "none", "implies_verification": False},
+    "result_bounded": True,
+    "runtime_identity": {"supported": False, "level": "none"},
     "authorization_scopes": ["devices:sensitive"],
-    "concurrency": {"scope": "resource", "limit": 4},
+    "concurrency": {"scope": "capability", "limit": 4, "queue_limit": 1},
     "max_response_bytes": SERVER_HARD_MAX_RESPONSE_BYTES,
     "extensions": {
         "confidentiality": "sensitive",
@@ -392,6 +392,8 @@ def _concurrency(name: str, raw: Mapping[str, Any]) -> dict[str, int | str]:
             or limit < 1
         ):
             raise ManifestError(f"{name}: invalid concurrency declaration")
+        if "queue_limit" not in declared:
+            declared = {**dict(declared), "queue_limit": 1}
         return dict(declared)
     scope = "capability" if name in _NON_TARGET_BOUND_CAPABILITIES else "target"
     legacy_scope = raw.get("concurrency_scope")
@@ -402,7 +404,7 @@ def _concurrency(name: str, raw: Mapping[str, Any]) -> dict[str, int | str]:
             scope = "capability"
         else:
             scope = str(legacy_scope)
-    return {"scope": scope, "limit": 1}
+    return {"scope": scope, "limit": 1, "queue_limit": 1}
 
 
 def _legacy_lifecycle(name: str, raw: Mapping[str, Any], operation_kind: str) -> tuple[str, str]:
@@ -450,7 +452,9 @@ def _canonical_manifest(name: str, raw: Mapping[str, Any]) -> dict[str, Any]:
     is_mock = name.startswith("mock_")
     retryable = bool(raw.get("retryable", False)) if is_mock and operation_kind != "read" else False
     idempotent = (
-        bool(raw.get("idempotent", False)) if is_mock and operation_kind != "read" else False
+        True
+        if operation_kind == "read"
+        else (bool(raw.get("idempotent", False)) if is_mock else False)
     )
     reversible = (
         bool(raw.get("reversible", False)) if is_mock and operation_kind != "read" else False
@@ -509,7 +513,9 @@ def _canonical_manifest(name: str, raw: Mapping[str, Any]) -> dict[str, Any]:
         "idempotency_key_required": retryable,
         "contract_revision": 2,
         "idempotency": {
-            "mode": "keyed" if retryable else ("intrinsic" if idempotent else "none"),
+            "mode": "intrinsic"
+            if operation_kind == "read"
+            else ("keyed" if retryable else ("intrinsic" if idempotent else "none")),
             "scope": "target" if bool(raw.get("target_required", False)) else "invocation",
         },
         "async_model": "synchronous",
@@ -541,11 +547,20 @@ def _upgrade_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
     operation_kind = str(manifest.get("operation_kind", "read"))
     mutation = operation_kind in {"write", "destructive"}
     retryable = bool(manifest.get("retryable", False))
-    idempotent = bool(manifest.get("idempotent", False))
+    idempotent = True if operation_kind == "read" else bool(manifest.get("idempotent", False))
+    if operation_kind == "read":
+        manifest["idempotent"] = True
+    concurrency = manifest.get("concurrency")
+    if isinstance(concurrency, dict) and "queue_limit" not in concurrency:
+        manifest["concurrency"] = {**concurrency, "queue_limit": 1}
+    if isinstance(concurrency, dict) and concurrency.get("scope") == "resource":
+        manifest["concurrency"] = {**manifest["concurrency"], "scope": "capability"}
     manifest.setdefault(
         "idempotency",
         {
-            "mode": "keyed" if retryable else ("intrinsic" if idempotent else "none"),
+            "mode": "intrinsic"
+            if operation_kind == "read"
+            else ("keyed" if retryable else ("intrinsic" if idempotent else "none")),
             "scope": "target" if bool(manifest.get("target_required", False)) else "invocation",
         },
     )
@@ -629,9 +644,10 @@ def validate_manifest(manifest: Mapping[str, Any]) -> None:
     if operation == "read":
         if manifest["impact"] != "none":
             raise ManifestError("read capability impact must be none")
+        if manifest["idempotent"] is not True:
+            raise ManifestError("read capability requires idempotent=true")
         for flag in (
             "retryable",
-            "idempotent",
             "reversible",
             "requires_confirmation",
             "idempotency_key_required",

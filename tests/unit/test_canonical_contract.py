@@ -139,5 +139,5 @@ def test_non_target_capability_uses_capability_concurrency() -> None:
     manifest = normalize_manifest(
         "describe_iot_capabilities", TOOL_MANIFESTS["describe_iot_capabilities"]
     )
-    assert manifest["concurrency"] == {"scope": "capability", "limit": 1}
+    assert manifest["concurrency"] == {"scope": "capability", "limit": 1, "queue_limit": 1}
     assert manifest["extensions"]["target_binding"]["selector"] == "none"
