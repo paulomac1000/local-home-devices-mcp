@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 import json
@@ -447,11 +448,13 @@ async def _invoke_public_component[T](
     active_context: InvocationContext | None = None
     admitted: list[tuple[OperationLedger | None, str | None]] = []
 
-    def _admit() -> None:
+    async def _admit() -> None:
         # Runs inside the guard after target resolution and identity derivation
-        # but before the one-shot grant is consumed.
+        # but before the one-shot grant is consumed. Ledger I/O is blocking, so
+        # it runs outside the event loop.
         admitted.append(
-            _guard_operation_state(
+            await asyncio.to_thread(
+                _guard_operation_state,
                 capability_name,
                 operation_kind,
                 arguments,
@@ -471,7 +474,8 @@ async def _invoke_public_component[T](
             active_context = current_context()
             ledger, identity = admitted[0] if admitted else (None, None)
             result = await callback()
-            _settle_operation_state(
+            await asyncio.to_thread(
+                _settle_operation_state,
                 ledger,
                 identity,
                 result,

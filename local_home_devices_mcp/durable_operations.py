@@ -24,6 +24,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 LEDGER_VERSION = 1
+LOCK_TIMEOUT_SECONDS = 2.0
 MAX_ENTRIES = 10_000
 BLOCKING_STATES = frozenset({"intent", "dispatched", "unresolved"})
 KNOWN_STATES = frozenset({"intent", "dispatched", "unresolved", "resolved", "reconciled"})
@@ -81,8 +82,19 @@ class OperationLedger:
             raise OperationLedgerError(f"cannot open operation ledger lock: {exc}") from exc
         try:
             import fcntl
+            import time as _time
 
-            fcntl.flock(handle, fcntl.LOCK_EX)
+            give_up = _time.monotonic() + LOCK_TIMEOUT_SECONDS
+            while True:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if _time.monotonic() >= give_up:
+                        raise OperationLedgerError(
+                            "operation ledger lock is held by another transaction"
+                        ) from None
+                    _time.sleep(0.005)
             yield
         finally:
             with contextlib.suppress(OSError):

@@ -642,7 +642,7 @@ class OperationGate:
         principal: Principal,
         *,
         deadline: float | None = None,
-        admission: Callable[[], None] | None = None,
+        admission: Callable[[], Any] | None = None,
     ) -> AsyncIterator[Mapping[str, Any]]:
         manifest = self.manifest(capability_name)
         budget = manifest_timeout_seconds(manifest)
@@ -690,7 +690,9 @@ class OperationGate:
                 # Durable admission precedes grant consumption: a ledger
                 # refusal must not burn the operator's one-shot grant.
                 if admission is not None:
-                    admission()
+                    outcome = admission()
+                    if inspect.isawaitable(outcome):
+                        await outcome
                 # Consume the one-shot grant only now: every authorization
                 # and target-validation step has succeeded (GH_Y). The
                 # ledger flock makes concurrent consumption race-safe.
