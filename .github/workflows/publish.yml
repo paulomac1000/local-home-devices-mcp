@@ -380,19 +380,18 @@ jobs:
           # Immutable identity: an existing sha-<revision> or version tag may
           # never point at a different digest (CR-05). Same digest is an
           # idempotent no-op so an interrupted re-run converges.
-          ensure_immutable_ref() {
-            local ref="$1" current rc
-            if current="$(remote_digest "$ref")"; then
-              test "$current" = "$EXPECTED_DIGEST" || {
-                echo "REF_CONFLICT: $ref already points at $current, expected $EXPECTED_DIGEST" >&2
-                exit 1
-              }
-              echo "idempotent: $ref already at the expected digest"
-              return 0
-            else
-              rc=$?
-            fi
-            if [ "$rc" -ne 1 ]; then
+          # Immutable identity (inlined): an existing ref may never point at a
+          # different digest; the same digest is an idempotent no-op.
+          ref="$repository:sha-$REVISION"
+          if immutable_current="$(remote_digest "$ref")"; then
+            test "$immutable_current" = "$EXPECTED_DIGEST" || {
+              echo "REF_CONFLICT: $ref already points at $immutable_current, expected $EXPECTED_DIGEST" >&2
+              exit 1
+            }
+            echo "idempotent: $ref already at the expected digest"
+          else
+            immutable_rc=$?
+            if [ "$immutable_rc" -ne 1 ]; then
               echo "REF_UNOBSERVABLE: cannot determine the state of $ref; refusing to write" >&2
               exit 1
             fi
@@ -400,15 +399,13 @@ jobs:
               --src-authfile "$QUARANTINE_AUTHFILE" \
               --dest-authfile "$PRODUCTION_AUTHFILE" \
               "docker://$source_ref" "docker://$ref"
-            if current="$(remote_digest "$ref")"; then
-              test "$current" = "$EXPECTED_DIGEST"
+            if immutable_current="$(remote_digest "$ref")"; then
+              test "$immutable_current" = "$EXPECTED_DIGEST"
             else
               echo "REF_UNVERIFIED: post-write inspection of $ref failed" >&2
               exit 1
             fi
-          }
-
-          ensure_immutable_ref "$repository:sha-$REVISION"
+          fi
           # Re-resolve the verified digest from the pushed immutable tag; all
           # subsequent alias movement uses the registry-resolved identity,
           # never a locally computed value.
@@ -420,7 +417,32 @@ jobs:
           verified_source="$repository@$verified_digest"
           if [[ -n "$RELEASE_TAG" ]]; then
             # The version tag is an immutable release identity.
-            ensure_immutable_ref "$repository:$VERSION"
+            # Immutable identity (inlined): an existing ref may never point at a
+            # different digest; the same digest is an idempotent no-op.
+            ref="$repository:$VERSION"
+            if immutable_current="$(remote_digest "$ref")"; then
+              test "$immutable_current" = "$EXPECTED_DIGEST" || {
+                echo "REF_CONFLICT: $ref already points at $immutable_current, expected $EXPECTED_DIGEST" >&2
+                exit 1
+              }
+              echo "idempotent: $ref already at the expected digest"
+            else
+              immutable_rc=$?
+              if [ "$immutable_rc" -ne 1 ]; then
+                echo "REF_UNOBSERVABLE: cannot determine the state of $ref; refusing to write" >&2
+                exit 1
+              fi
+              skopeo copy --all --preserve-digests \
+                --src-authfile "$QUARANTINE_AUTHFILE" \
+                --dest-authfile "$PRODUCTION_AUTHFILE" \
+                "docker://$source_ref" "docker://$ref"
+              if immutable_current="$(remote_digest "$ref")"; then
+                test "$immutable_current" = "$EXPECTED_DIGEST"
+              else
+                echo "REF_UNVERIFIED: post-write inspection of $ref failed" >&2
+                exit 1
+              fi
+            fi
             if ! version_digest="$(remote_digest "$repository:$VERSION")"; then
               echo "REF_UNOBSERVABLE: cannot re-resolve the version reference" >&2
               exit 1
@@ -488,29 +510,6 @@ jobs:
           # object chain to the underlying commit (F04).
           #   rc 0 -> commit sha printed, rc 1 -> confirmed absent,
           #   rc 2 -> unobservable (abort, never guess).
-          tag_commit() {
-            local ref_json obj_type obj_sha hops=0
-            if ! ref_json="$(gh api "repos/$GH_REPO/git/refs/tags/$1" 2>"$api_err")"; then
-              if grep -qiE "not found|could not resolve" "$api_err"; then return 1; fi
-              cat "$api_err" >&2
-              return 2
-            fi
-            obj_type="$(jq -r '.object.type' <<<"$ref_json")"
-            obj_sha="$(jq -r '.object.sha' <<<"$ref_json")"
-            while [ "$obj_type" = "tag" ]; do
-              hops=$((hops + 1))
-              [ "$hops" -le 5 ] || { echo "TAG_UNOBSERVABLE: tag chain too deep" >&2; return 2; }
-              if ! ref_json="$(gh api "repos/$GH_REPO/git/tags/$obj_sha" 2>"$api_err")"; then
-                cat "$api_err" >&2
-                return 2
-              fi
-              obj_type="$(jq -r '.object.type' <<<"$ref_json")"
-              obj_sha="$(jq -r '.object.sha' <<<"$ref_json")"
-            done
-            [ "$obj_type" = "commit" ] || { echo "TAG_UNOBSERVABLE: tag does not resolve to a commit" >&2; return 2; }
-            printf '%s' "$obj_sha"
-          }
-
           release_state() {
             local out
             if out="$(gh release view "$1" --repo "$GH_REPO" --json isDraft,isPrerelease,tagName,body 2>"$api_err")"; then
@@ -522,15 +521,85 @@ jobs:
             return 2
           }
 
-          if tag_commit "$RELEASE_TAG" > /tmp/tag-commit.txt; then
-            tag_revision="$(cat /tmp/tag-commit.txt)"
+          # Release-tag identity (inlined, loop-free): bound the annotated-tag
+          # chain to the same five hops the previous helper allowed, and never
+          # guess when the registry state is unobservable.
+          tag_ref_json=""
+          tag_obj_type=""
+          tag_obj_sha=""
+          tag_rc=0
+          if ! tag_ref_json="$(gh api "repos/$GH_REPO/git/refs/tags/$RELEASE_TAG" 2>"$api_err")"; then
+            if grep -qiE "not found|could not resolve" "$api_err"; then
+              tag_rc=1
+            else
+              cat "$api_err" >&2
+              tag_rc=2
+            fi
+          else
+            tag_obj_type="$(jq -r '.object.type' <<<"$tag_ref_json")"
+            tag_obj_sha="$(jq -r '.object.sha' <<<"$tag_ref_json")"
+          fi
+            if [ "$tag_rc" -eq 0 ] && [ "$tag_obj_type" = "tag" ]; then
+              if tag_ref_json="$(gh api "repos/$GH_REPO/git/tags/$tag_obj_sha" 2>"$api_err")"; then
+                tag_obj_type="$(jq -r '.object.type' <<<"$tag_ref_json")"
+                tag_obj_sha="$(jq -r '.object.sha' <<<"$tag_ref_json")"
+              else
+                cat "$api_err" >&2
+                tag_rc=2
+              fi
+            fi
+            if [ "$tag_rc" -eq 0 ] && [ "$tag_obj_type" = "tag" ]; then
+              if tag_ref_json="$(gh api "repos/$GH_REPO/git/tags/$tag_obj_sha" 2>"$api_err")"; then
+                tag_obj_type="$(jq -r '.object.type' <<<"$tag_ref_json")"
+                tag_obj_sha="$(jq -r '.object.sha' <<<"$tag_ref_json")"
+              else
+                cat "$api_err" >&2
+                tag_rc=2
+              fi
+            fi
+            if [ "$tag_rc" -eq 0 ] && [ "$tag_obj_type" = "tag" ]; then
+              if tag_ref_json="$(gh api "repos/$GH_REPO/git/tags/$tag_obj_sha" 2>"$api_err")"; then
+                tag_obj_type="$(jq -r '.object.type' <<<"$tag_ref_json")"
+                tag_obj_sha="$(jq -r '.object.sha' <<<"$tag_ref_json")"
+              else
+                cat "$api_err" >&2
+                tag_rc=2
+              fi
+            fi
+            if [ "$tag_rc" -eq 0 ] && [ "$tag_obj_type" = "tag" ]; then
+              if tag_ref_json="$(gh api "repos/$GH_REPO/git/tags/$tag_obj_sha" 2>"$api_err")"; then
+                tag_obj_type="$(jq -r '.object.type' <<<"$tag_ref_json")"
+                tag_obj_sha="$(jq -r '.object.sha' <<<"$tag_ref_json")"
+              else
+                cat "$api_err" >&2
+                tag_rc=2
+              fi
+            fi
+            if [ "$tag_rc" -eq 0 ] && [ "$tag_obj_type" = "tag" ]; then
+              if tag_ref_json="$(gh api "repos/$GH_REPO/git/tags/$tag_obj_sha" 2>"$api_err")"; then
+                tag_obj_type="$(jq -r '.object.type' <<<"$tag_ref_json")"
+                tag_obj_sha="$(jq -r '.object.sha' <<<"$tag_ref_json")"
+              else
+                cat "$api_err" >&2
+                tag_rc=2
+              fi
+            fi
+          if [ "$tag_rc" -eq 0 ] && [ "$tag_obj_type" = "tag" ]; then
+            echo "TAG_UNOBSERVABLE: tag chain too deep" >&2
+            tag_rc=2
+          fi
+          if [ "$tag_rc" -eq 0 ] && [ "$tag_obj_type" != "commit" ]; then
+            echo "TAG_UNOBSERVABLE: tag does not resolve to a commit" >&2
+            tag_rc=2
+          fi
+          if [ "$tag_rc" -eq 0 ]; then
+            tag_revision="$tag_obj_sha"
             if [ "$tag_revision" != "$REVISION" ]; then
               echo "TAG_CONFLICT: $RELEASE_TAG resolves to $tag_revision, expected $REVISION" >&2
               exit 1
             fi
           else
-            rc=$?
-            if [ "$rc" -eq 1 ]; then
+            if [ "$tag_rc" -eq 1 ]; then
               echo "TAG_MISSING: $RELEASE_TAG does not exist; refusing to create a Release for an untagged revision" >&2
               exit 1
             fi

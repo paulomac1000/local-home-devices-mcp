@@ -260,10 +260,9 @@ jobs:
             -e MCP_HTTP_DEVELOPMENT_MODE=1 \
             local-home-devices-mcp:${GITHUB_SHA}
           trap 'docker logs local-home-devices-mcp-test; docker rm -f local-home-devices-mcp-test' EXIT
-          for attempt in $(seq 1 50); do
-            curl --fail --silent http://127.0.0.1:9102/health && break
-            sleep 0.2
-          done
+          curl --fail --silent --show-error --max-time 20 \
+            --retry 50 --retry-delay 0 --retry-connrefused --retry-all-errors \
+            http://127.0.0.1:9102/health
           python scripts/mcp_transport_probe.py http http://127.0.0.1:9102/mcp --token "${READ_TOKEN}"
       - name: Export already tested image
         run: |
