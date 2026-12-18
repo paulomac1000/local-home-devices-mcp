@@ -38,6 +38,7 @@ stored_command = sys.argv[5] if len(sys.argv) > 5 else "startDriver NTP"
 os.environ["MCP_MOCK_MODE"] = "0"
 os.environ["MCP_TRANSPORT"] = "stdio"
 os.environ["MCP_ARTIFACT_ROOT"] = artifact_root
+os.environ["MCP_OPERATION_LEDGER_PATH"] = os.path.join(artifact_root, "operations.json")
 os.environ["MCP_PILOT_MUTATIONS_ENABLED"] = "1"
 os.environ["MCP_PILOT_MUTATION_GRANT"] = grant_json
 os.environ.pop("ENABLE_WRITE_OPERATIONS", None)

@@ -871,3 +871,27 @@ async def test_durable_admission_refusal_does_not_consume_the_pilot_grant(tmp_pa
     assert "consume" not in order
     # Consume never ran, so nothing was written to the grant ledger.
     assert not runtime.settings.pilot_grant_ledger_path.exists()
+
+
+def test_write_enabled_runtime_without_ledger_refuses_to_mutate(tmp_path, monkeypatch) -> None:
+    """A qualified write runtime must not mutate without replay protection."""
+    from dataclasses import replace
+
+    from local_home_devices_mcp.composition import (
+        PublicInvocationError,
+        _require_replay_protection,
+    )
+
+    monkeypatch.delenv("MCP_OPERATION_LEDGER_PATH", raising=False)
+    settings = replace(real_gate(tmp_path, write_enabled=True).settings, mock_mode=False)
+
+    with pytest.raises(PublicInvocationError) as raised:
+        _require_replay_protection(settings, "write")
+    assert raised.value.code == "OPERATION_STATE_UNAVAILABLE"
+    assert raised.value.unknown_outcome is True
+
+    # Reads and mock runtimes are unaffected, and a configured ledger passes.
+    _require_replay_protection(settings, "read")
+    _require_replay_protection(replace(settings, mock_mode=True), "write")
+    monkeypatch.setenv("MCP_OPERATION_LEDGER_PATH", str(tmp_path / "ops.json"))
+    _require_replay_protection(settings, "write")

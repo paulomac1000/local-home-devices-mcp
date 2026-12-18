@@ -270,6 +270,20 @@ def _operation_ledger() -> OperationLedger | None:
     return OperationLedger(Path(raw)) if raw else None
 
 
+def _require_replay_protection(settings: Settings, operation_kind: str) -> None:
+    """A qualified write runtime must not mutate without a durable ledger."""
+    if operation_kind not in {"write", "destructive"} or settings.mock_mode:
+        return
+    if os.environ.get("MCP_OPERATION_LEDGER_PATH", "").strip():
+        return
+    raise PublicInvocationError(
+        "OPERATION_STATE_UNAVAILABLE",
+        "this write-enabled runtime has no durable operation ledger configured; "
+        "refusing to mutate without replay protection",
+        unknown_outcome=True,
+    )
+
+
 def _effect_identity_for(
     capability_name: str,
     target_id: str,
@@ -447,6 +461,8 @@ async def _invoke_public_component[T](
     execution_started = False
     active_context: InvocationContext | None = None
     admitted: list[tuple[OperationLedger | None, str | None]] = []
+
+    _require_replay_protection(settings, operation_kind)
 
     async def _admit() -> None:
         # Runs inside the guard after target resolution and identity derivation

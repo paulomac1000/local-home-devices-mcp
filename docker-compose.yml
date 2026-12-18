@@ -8,6 +8,11 @@ services:
       MCP_PORT: 9102
       MCP_PATH: /mcp
       MCP_ARTIFACT_ROOT: /app/data/artifacts
+      # Durable replay protection and forensic detail live on the persistent
+      # volume, never on tmpfs: an unresolved effect must survive restart and
+      # the deployment must not start write-enabled without these paths.
+      MCP_OPERATION_LEDGER_PATH: /app/data/state/operations.json
+      MCP_FORENSIC_ROOT: /app/data/state/forensics
       HIKVISION_DOCKER_SIDECAR_ENABLED: ${HIKVISION_DOCKER_SIDECAR_ENABLED:-0}
       HIKVISION_DOCKER_SIDECAR_TOKEN: ${HIKVISION_DOCKER_SIDECAR_TOKEN:-}
     network_mode: host
