@@ -24,13 +24,13 @@ def test_normalization_adds_canonical_contract():
         "iot_get_device_power",
         raw("iot_get_device_power"),
     )
-    assert manifest["schema_version"] == MANIFEST_SCHEMA_VERSION == 1
+    assert manifest["schema_version"] == MANIFEST_SCHEMA_VERSION == 2
     assert manifest["id"] == "iot_get_device_power"
     assert manifest["operation_kind"] == "read"
     assert manifest["risk"] == "low"
     assert manifest["active_state"] == "active"
     assert manifest["authorization_scopes"] == ["devices:read"]
-    assert manifest["concurrency"] == {"scope": "target", "limit": 1}
+    assert manifest["concurrency"] == {"scope": "target", "limit": 1, "queue_limit": 1}
     assert manifest["extensions"]["confidentiality"] == "public"
     assert manifest["extensions"]["target_binding"]["silent_fallback"] is False
     assert "side_effects" not in manifest
@@ -43,7 +43,7 @@ def test_read_positive_mutation_claims_are_forced_fail_closed():
         "iot_get_device_power",
         raw("iot_get_device_power"),
     )
-    assert manifest["idempotent"] is False
+    assert manifest["idempotent"] is True
     assert manifest["retryable"] is False
     assert manifest["reversible"] is False
     assert manifest["idempotency_key_required"] is False

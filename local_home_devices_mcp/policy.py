@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
+import random
 import threading
 import time
 from collections import deque
@@ -18,6 +20,7 @@ from tools.validators import ValidationError as ToolsValidationError
 
 from . import pilot_grant
 from .config import Settings
+from .effect_identity import canonical_effect_identity
 from .manifests import (
     ManifestError,
     is_runtime_active,
@@ -76,6 +79,11 @@ class InvocationContext:
     dispatch_lock: threading.Lock = field(default_factory=threading.Lock)
     mutation_dispatched: bool = False
     mutation_dispatch_tracked: bool = False
+    trace_id: str = ""
+    correlation_id: str = ""
+    operation_id: str = ""
+    idempotency_key: str | None = None
+    causation_id: str | None = None
 
 
 _current_context: ContextVar[InvocationContext | None] = ContextVar(
@@ -226,6 +234,43 @@ class AsyncConcurrencyManager:
     @property
     def entry_count(self) -> int:
         return len(self._entries)
+
+
+def _stable_digest(*parts: object) -> str:
+    canonical = "|".join(str(part) for part in parts)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def derive_identities(
+    *,
+    principal: Principal,
+    capability_name: str,
+    arguments: Mapping[str, Any],
+    target_id: str | None,
+    operation_kind: str,
+    request_id: str,
+) -> dict[str, str | None]:
+    """Return the server-owned identity set for one invocation.
+
+    The model never supplies these values; any caller-provided copy inside
+    ``arguments`` is ignored. Each identity keeps a distinct lifecycle:
+    ``request_id`` is one call, ``operation_id`` is the logical operation
+    (stable across retries of the same effect), ``idempotency_key`` is the
+    dedup/replay key for mutations, ``correlation_id`` groups related events
+    for one principal/target/capability, ``causation_id`` names the parent
+    event (none for a top-level call) and ``trace_id`` is an independent
+    observability context.
+    """
+    effect = canonical_effect_identity(target_id, capability_name, arguments)
+    mutation = operation_kind in {"write", "destructive"}
+    return {
+        "trace_id": f"{random.getrandbits(128):032x}",
+        "correlation_id": "cor_"
+        + _stable_digest(principal.subject, target_id or "-", capability_name)[:32],
+        "operation_id": ("op_" + effect[:32]) if mutation else f"op_{request_id}",
+        "idempotency_key": effect if mutation else None,
+        "causation_id": None,
+    }
 
 
 class OperationGate:
@@ -597,6 +642,7 @@ class OperationGate:
         principal: Principal,
         *,
         deadline: float | None = None,
+        admission: Callable[[], Any] | None = None,
     ) -> AsyncIterator[Mapping[str, Any]]:
         manifest = self.manifest(capability_name)
         budget = manifest_timeout_seconds(manifest)
@@ -623,6 +669,15 @@ class OperationGate:
                 self.authorize_target(target, principal)
                 self._authorize_pilot_target(capability_name, target)
                 context.target = target
+                for name, value in derive_identities(
+                    principal=principal,
+                    capability_name=capability_name,
+                    arguments=arguments,
+                    target_id=target.target_id if target else None,
+                    operation_kind=context.operation_kind,
+                    request_id=context.request_id,
+                ).items():
+                    setattr(context, name, value)
                 leases = await self._acquire_permits(
                     manifest,
                     principal,
@@ -632,6 +687,12 @@ class OperationGate:
                 )
                 if target and self.target_resolver:
                     await self.target_resolver.revalidate(target)
+                # Durable admission precedes grant consumption: a ledger
+                # refusal must not burn the operator's one-shot grant.
+                if admission is not None:
+                    outcome = admission()
+                    if inspect.isawaitable(outcome):
+                        await outcome
                 # Consume the one-shot grant only now: every authorization
                 # and target-validation step has succeeded (GH_Y). The
                 # ledger flock makes concurrent consumption race-safe.

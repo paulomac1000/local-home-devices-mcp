@@ -1,0 +1,158 @@
+"""Forensic detail stays behind an operator boundary and never reaches public output."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from local_home_devices_mcp.composition import PublicInvocationError
+from local_home_devices_mcp.forensics import ForensicError, ForensicStore
+
+
+def _store(tmp_path: Path, **kwargs: object) -> ForensicStore:
+    return ForensicStore(tmp_path / "forensic", **kwargs)  # type: ignore[arg-type]
+
+
+def _failure() -> BaseException:
+    try:
+        raise ValueError("synthetic-secret-CANARY")
+    except ValueError as inner:
+        try:
+            raise RuntimeError("outer") from inner
+        except RuntimeError as outer:
+            return outer
+
+
+def test_capture_preserves_cause_and_stack(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    ref = store.capture(_failure(), operation_id="op_1", target_id="openbk:lamp")
+    assert ref is not None and ref.startswith("forensic:")
+    record = store.read(ref, authority="operator:release-engineer")
+    assert record["exception_type"] == "RuntimeError"
+    causes = record["causes"]
+    assert isinstance(causes, list) and any("ValueError" in str(cause) for cause in causes)
+    assert "RuntimeError" in str(record["traceback"])
+
+
+def test_authorized_read_returns_record(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    ref = store.capture(_failure(), operation_id="op_1")
+    assert store.read(ref, authority="operator:a")["operation_id"] == "op_1"  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("authority", ["", "principal:a", "model", "operator", "Operator:a"])
+def test_unauthorized_read_is_refused(tmp_path: Path, authority: str) -> None:
+    store = _store(tmp_path)
+    ref = store.capture(_failure(), operation_id="op_1")
+    assert ref is not None
+    with pytest.raises(ForensicError, match="operator authority"):
+        store.read(ref, authority=authority)
+
+
+def test_invalid_reference_is_refused(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    with pytest.raises(ForensicError, match="not valid"):
+        store.read("forensic:../../etc/passwd", authority="operator:a")
+
+
+def test_symlink_reference_is_refused(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    root = tmp_path / "forensic"
+    root.mkdir(parents=True)
+    outside = tmp_path / "outside.json"
+    outside.write_text("{}", encoding="utf-8")
+    ref_id = "0" * 32
+    (root / f"{ref_id}.json").symlink_to(outside)
+    with pytest.raises(ForensicError, match="symlink"):
+        store.read(f"forensic:{ref_id}", authority="operator:a")
+
+
+def test_oversized_record_is_truncated(tmp_path: Path) -> None:
+    store = _store(tmp_path, max_record_bytes=512)
+    exc = RuntimeError("x" * 5000)
+    ref = store.capture(exc, operation_id="op_1")
+    assert ref is not None
+    record = store.read(ref, authority="operator:a")
+    assert record.get("truncated") is True
+    assert len(json.dumps(record).encode()) <= 4096
+
+
+def test_unavailable_storage_does_not_change_failure_semantics(tmp_path: Path) -> None:
+    blocked = tmp_path / "blocked"
+    blocked.write_text("not a directory", encoding="utf-8")
+    store = ForensicStore(blocked)
+    assert store.capture(_failure(), operation_id="op_1") is None
+
+
+def test_purge_removes_expired_records(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    ref = store.capture(_failure(), operation_id="op_1")
+    assert ref is not None
+    removed = store.purge_expired(now=datetime.now(UTC) + timedelta(days=8))
+    assert removed == 1
+    with pytest.raises(ForensicError):
+        store.read(ref, authority="operator:a")
+
+
+def test_purge_never_touches_durable_operation_state(tmp_path: Path) -> None:
+    from local_home_devices_mcp.durable_operations import OperationLedger, effect_identity
+
+    ledger_path = tmp_path / "ops" / "operations.json"
+    ledger = OperationLedger(ledger_path)
+    identity = effect_identity("openbk:lamp", "set_power", None)
+    ledger.record_intent(
+        identity, target_id="openbk:lamp", operation="set_power", principal="p", request_id="r"
+    )
+    ledger.mark_unresolved(identity)
+    store = _store(tmp_path)
+    store.capture(_failure(), operation_id="op_1")
+    store.purge_expired(now=datetime.now(UTC) + timedelta(days=30))
+    assert ledger_path.exists()
+    assert OperationLedger(ledger_path).blocks_replay(identity)
+
+
+def test_reference_does_not_leak_path_or_payload(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    ref = store.capture(_failure(), operation_id="op_1")
+    assert ref is not None
+    assert "/" not in ref and "CANARY" not in ref and str(tmp_path) not in ref
+
+
+def test_record_file_is_private(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    ref = store.capture(_failure(), operation_id="op_1")
+    assert ref is not None
+    identifier = ref.split(":", 1)[1]
+    mode = (tmp_path / "forensic" / f"{identifier}.json").stat().st_mode & 0o777
+    assert mode == 0o600
+
+
+def test_public_error_exposes_only_opaque_reference() -> None:
+    plain = PublicInvocationError("INTERNAL", "internal component failure")
+    assert "raw_detail_ref" not in plain.payload()
+    referenced = PublicInvocationError(
+        "INTERNAL", "internal component failure", raw_detail_ref="forensic:" + "a" * 32
+    )
+    payload = referenced.payload()
+    assert payload["raw_detail_ref"] == "forensic:" + "a" * 32
+    assert "CANARY" not in json.dumps(payload)
+    assert "/" not in str(payload["raw_detail_ref"])[len("forensic:") :]
+
+
+def test_capacity_never_evicts_non_forensic_files_in_the_same_root(tmp_path):
+    """A ledger, grant store or artifact metadata sharing the root is not ours to delete."""
+    import json
+
+    shared = tmp_path / "state"
+    shared.mkdir()
+    ledger = shared / "operations.json"
+    ledger.write_text(json.dumps({"version": 1, "entries": {}}))
+    store = ForensicStore(shared, max_records=1)
+
+    for index in range(3):
+        store.capture(RuntimeError(f"boom-{index}"), operation_id=f"op-{index}")
+
+    assert ledger.exists(), "forensic capacity evicted durable operation state"

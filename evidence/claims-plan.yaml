@@ -266,3 +266,32 @@ profiles:
     commands:
     - python -m pytest tests/compliance/test_exact_container_probes.py --junitxml=container-probes-junit.xml
       -q
+  - kind: rule
+    subject: mcp.failure.contract
+    execution_id: test
+    selectors:
+    - tests.compliance.test_legacy_results::*
+    - tests.unit.test_forensic_boundary::*
+    result_files:
+    - pytest-results.xml
+  - kind: rule
+    subject: mcp.idempotency.unresolved-blocking
+    execution_id: test
+    selectors:
+    - tests.unit.test_durable_operations::*
+    result_files:
+    - pytest-results.xml
+  - kind: rule
+    subject: mcp.identity.operation-separation
+    execution_id: test
+    selectors:
+    - tests.unit.test_operation_identity::*
+    result_files:
+    - pytest-results.xml
+  - kind: rule
+    subject: mcp.diagnostics.exception-preservation
+    execution_id: test
+    selectors:
+    - tests.unit.test_forensic_boundary::*
+    result_files:
+    - pytest-results.xml

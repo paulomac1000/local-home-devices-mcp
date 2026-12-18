@@ -6,7 +6,9 @@ from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any
 
-MANIFEST_SCHEMA_VERSION = 1
+MANIFEST_SCHEMA_VERSION = 2
+# Public capability-catalog response contract; independent of the manifest schema.
+CATALOG_SCHEMA_VERSION = 1
 SERVER_HARD_MAX_RESPONSE_BYTES = 1024 * 1024
 DEFAULT_MAX_RESPONSE_BYTES = 256 * 1024
 
@@ -43,6 +45,14 @@ _REQUIRED_FIELDS = {
     "reversible",
     "requires_confirmation",
     "idempotency_key_required",
+    "idempotency",
+    "async_model",
+    "outcome_contract",
+    "reconciliation",
+    "publication",
+    "result_bounded",
+    "runtime_identity",
+    "contract_revision",
     "authorization_scopes",
     "concurrency",
     "max_response_bytes",
@@ -201,7 +211,8 @@ _EXPLICIT_SCOPE_OVERRIDES: dict[str, tuple[str, ...]] = {
 }
 
 ARTIFACT_READ_MANIFEST: dict[str, Any] = {
-    "schema_version": 1,
+    "schema_version": 2,
+    "contract_revision": 2,
     "id": "artifact_read",
     "name": "artifact_read",
     "description": "Read a principal-bound artifact by opaque identifier.",
@@ -212,12 +223,23 @@ ARTIFACT_READ_MANIFEST: dict[str, Any] = {
     "impact": "none",
     "active_state": "active",
     "retryable": False,
-    "idempotent": False,
+    "idempotent": True,
     "reversible": False,
     "requires_confirmation": False,
     "idempotency_key_required": False,
+    "idempotency": {"mode": "intrinsic", "scope": "invocation"},
+    "async_model": "synchronous",
+    "outcome_contract": "simple",
+    "reconciliation": {
+        "supported": False,
+        "required_after_ambiguous_dispatch": False,
+        "method": "none",
+    },
+    "publication": {"model": "none", "implies_verification": False},
+    "result_bounded": True,
+    "runtime_identity": {"supported": False, "level": "none"},
     "authorization_scopes": ["devices:sensitive"],
-    "concurrency": {"scope": "resource", "limit": 4},
+    "concurrency": {"scope": "capability", "limit": 4, "queue_limit": 1},
     "max_response_bytes": SERVER_HARD_MAX_RESPONSE_BYTES,
     "extensions": {
         "confidentiality": "sensitive",
@@ -370,6 +392,8 @@ def _concurrency(name: str, raw: Mapping[str, Any]) -> dict[str, int | str]:
             or limit < 1
         ):
             raise ManifestError(f"{name}: invalid concurrency declaration")
+        if "queue_limit" not in declared:
+            declared = {**dict(declared), "queue_limit": 1}
         return dict(declared)
     scope = "capability" if name in _NON_TARGET_BOUND_CAPABILITIES else "target"
     legacy_scope = raw.get("concurrency_scope")
@@ -380,7 +404,7 @@ def _concurrency(name: str, raw: Mapping[str, Any]) -> dict[str, int | str]:
             scope = "capability"
         else:
             scope = str(legacy_scope)
-    return {"scope": scope, "limit": 1}
+    return {"scope": scope, "limit": 1, "queue_limit": 1}
 
 
 def _legacy_lifecycle(name: str, raw: Mapping[str, Any], operation_kind: str) -> tuple[str, str]:
@@ -428,7 +452,9 @@ def _canonical_manifest(name: str, raw: Mapping[str, Any]) -> dict[str, Any]:
     is_mock = name.startswith("mock_")
     retryable = bool(raw.get("retryable", False)) if is_mock and operation_kind != "read" else False
     idempotent = (
-        bool(raw.get("idempotent", False)) if is_mock and operation_kind != "read" else False
+        True
+        if operation_kind == "read"
+        else (bool(raw.get("idempotent", False)) if is_mock else False)
     )
     reversible = (
         bool(raw.get("reversible", False)) if is_mock and operation_kind != "read" else False
@@ -485,6 +511,25 @@ def _canonical_manifest(name: str, raw: Mapping[str, Any]) -> dict[str, Any]:
         "reversible": reversible,
         "requires_confirmation": requires_confirmation,
         "idempotency_key_required": retryable,
+        "contract_revision": 2,
+        "idempotency": {
+            "mode": "intrinsic"
+            if operation_kind == "read"
+            else ("keyed" if retryable else ("intrinsic" if idempotent else "none")),
+            "scope": "target" if bool(raw.get("target_required", False)) else "invocation",
+        },
+        "async_model": "synchronous",
+        "outcome_contract": "layered" if operation_kind in {"write", "destructive"} else "simple",
+        "reconciliation": {
+            "supported": operation_kind in {"write", "destructive"},
+            "required_after_ambiguous_dispatch": operation_kind in {"write", "destructive"},
+            "method": "authoritative-read"
+            if operation_kind in {"write", "destructive"}
+            else "none",
+        },
+        "publication": {"model": "none", "implies_verification": False},
+        "result_bounded": True,
+        "runtime_identity": {"supported": False, "level": "none"},
         "authorization_scopes": _authorization_scopes(name, raw, operation_kind, confidentiality),
         "concurrency": _concurrency(name, raw),
         "max_response_bytes": int(raw.get("max_response_bytes", DEFAULT_MAX_RESPONSE_BYTES)),
@@ -495,12 +540,52 @@ def _canonical_manifest(name: str, raw: Mapping[str, Any]) -> dict[str, Any]:
     return result
 
 
-def normalize_manifest(name: str, raw: Mapping[str, Any]) -> dict[str, Any]:
-    manifest = (
-        deepcopy(dict(raw))
-        if raw.get("schema_version") == MANIFEST_SCHEMA_VERSION
-        else _canonical_manifest(name, raw)
+def _upgrade_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
+    """Fill schema_version 2 blocks for an already-canonical manifest."""
+    manifest["schema_version"] = MANIFEST_SCHEMA_VERSION
+    manifest.setdefault("contract_revision", 2)
+    operation_kind = str(manifest.get("operation_kind", "read"))
+    mutation = operation_kind in {"write", "destructive"}
+    retryable = bool(manifest.get("retryable", False))
+    idempotent = True if operation_kind == "read" else bool(manifest.get("idempotent", False))
+    if operation_kind == "read":
+        manifest["idempotent"] = True
+    concurrency = manifest.get("concurrency")
+    if isinstance(concurrency, dict) and "queue_limit" not in concurrency:
+        manifest["concurrency"] = {**concurrency, "queue_limit": 1}
+    if isinstance(concurrency, dict) and concurrency.get("scope") == "resource":
+        manifest["concurrency"] = {**manifest["concurrency"], "scope": "capability"}
+    manifest.setdefault(
+        "idempotency",
+        {
+            "mode": "intrinsic"
+            if operation_kind == "read"
+            else ("keyed" if retryable else ("intrinsic" if idempotent else "none")),
+            "scope": "target" if bool(manifest.get("target_required", False)) else "invocation",
+        },
     )
+    manifest.setdefault("async_model", "synchronous")
+    manifest.setdefault("outcome_contract", "layered" if mutation else "simple")
+    manifest.setdefault(
+        "reconciliation",
+        {
+            "supported": mutation,
+            "required_after_ambiguous_dispatch": mutation,
+            "method": "authoritative-read" if mutation else "none",
+        },
+    )
+    manifest.setdefault("publication", {"model": "none", "implies_verification": False})
+    manifest.setdefault("result_bounded", True)
+    manifest.setdefault("runtime_identity", {"supported": False, "level": "none"})
+    return manifest
+
+
+def normalize_manifest(name: str, raw: Mapping[str, Any]) -> dict[str, Any]:
+    canonical_marker = "determinism" in raw and "latency" in raw
+    if canonical_marker and raw.get("schema_version") in {1, MANIFEST_SCHEMA_VERSION}:
+        manifest = _upgrade_manifest(deepcopy(dict(raw)))
+    else:
+        manifest = _canonical_manifest(name, raw)
     if manifest.get("id") != name:
         raise ManifestError(f"{name}: manifest id mismatch")
     validate_manifest(manifest)
@@ -508,6 +593,10 @@ def normalize_manifest(name: str, raw: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def validate_manifest(manifest: Mapping[str, Any]) -> None:
+    if manifest.get("schema_version") == 1 and "determinism" in manifest:
+        # Validate an already-canonical v1 manifest against the v2 contract
+        # without mutating the caller's object.
+        manifest = _upgrade_manifest(dict(manifest))
     missing = _REQUIRED_FIELDS - set(manifest)
     if missing:
         raise ManifestError(f"missing {sorted(missing)}")
@@ -555,9 +644,10 @@ def validate_manifest(manifest: Mapping[str, Any]) -> None:
     if operation == "read":
         if manifest["impact"] != "none":
             raise ManifestError("read capability impact must be none")
+        if manifest["idempotent"] is not True:
+            raise ManifestError("read capability requires idempotent=true")
         for flag in (
             "retryable",
-            "idempotent",
             "reversible",
             "requires_confirmation",
             "idempotency_key_required",
