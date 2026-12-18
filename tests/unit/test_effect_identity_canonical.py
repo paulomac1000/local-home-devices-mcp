@@ -112,3 +112,16 @@ def test_ambiguous_receipt_keeps_effect_blocking(tmp_path: Path) -> None:
             principal="p",
             request_id="r2",
         )
+
+
+def test_fastmcp_toolresult_receipt_is_settled_from_structured_content() -> None:
+    """The real FastMCP envelope carries the receipt in structured_content."""
+    from fastmcp.tools.base import ToolResult
+
+    verified = ToolResult(structured_content={"success": True, "outcome": "APPLIED_VERIFIED"})
+    unresolved = ToolResult(structured_content={"success": False, "outcome": "ACK_SCHEDULED"})
+    bare = ToolResult(content=[])
+
+    assert _settlement_for_result(verified) == "resolved"
+    assert _settlement_for_result(unresolved) == "unresolved"
+    assert _settlement_for_result(bare) == "unresolved"

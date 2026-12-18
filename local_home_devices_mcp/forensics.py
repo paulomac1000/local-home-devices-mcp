@@ -20,6 +20,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 REFERENCE = re.compile(r"^forensic:([0-9a-f]{32})$")
+_OWNED_NAME = re.compile(r"^[0-9a-f]{32}[.]json$")
 MAX_RECORD_BYTES = 64 * 1024
 MAX_RECORDS = 500
 RETENTION = timedelta(days=7)
@@ -108,8 +109,20 @@ class ForensicStore:
             return None
         return f"forensic:{identifier}"
 
+    def _owned_records(self) -> list[Path]:
+        """Only files in the forensic namespace may ever be evicted or purged.
+
+        Durable operation ledgers, pilot grants and artifact metadata may live in
+        the same directory; they are not forensic-owned and are never candidates.
+        """
+        return sorted(
+            path
+            for path in self.root.iterdir()
+            if path.is_file() and not path.is_symlink() and _OWNED_NAME.fullmatch(path.name)
+        )
+
     def _enforce_capacity(self) -> None:
-        entries = sorted(p for p in self.root.glob("*.json") if p.is_file())
+        entries = self._owned_records()
         for stale in entries[: max(0, len(entries) - self.max_records + 1)]:
             with contextlib.suppress(OSError):
                 stale.unlink()
@@ -141,9 +154,7 @@ class ForensicStore:
         """Remove only forensic records; durable operation state is untouched."""
         moment = now or datetime.now(UTC)
         removed = 0
-        for path in self.root.glob("*.json"):
-            if not path.is_file() or path.is_symlink():
-                continue
+        for path in self._owned_records():
             try:
                 document = json.loads(path.read_bytes())
                 captured = datetime.fromisoformat(str(document.get("captured_at")))

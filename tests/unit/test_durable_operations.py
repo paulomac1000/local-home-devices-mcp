@@ -292,3 +292,52 @@ def test_effect_identity_is_payload_sensitive() -> None:
     first = composition._effect_identity_for("iot_set_power", "openbk:lamp", {"state": "ON"})
     second = composition._effect_identity_for("iot_set_power", "openbk:lamp", {"state": "OFF"})
     assert first != second
+
+
+def test_malformed_entry_state_is_refused_not_treated_as_nonblocking(tmp_path: Path) -> None:
+    """A misspelled or nulled state must fail closed, never admit the effect again."""
+    import json
+
+    ledger = _ledger(tmp_path)
+    identity = effect_identity("openbk:lamp", "set_power", "a" * 64)
+    _intent(ledger, identity)
+    document = json.loads(ledger.path.read_text())
+    document["entries"][identity]["state"] = "unresolvd"
+    ledger.path.write_text(json.dumps(document))
+
+    with pytest.raises(OperationLedgerError):
+        ledger.record_intent(
+            identity,
+            target_id="openbk:lamp",
+            operation="set_power",
+            principal="principal:a",
+            request_id="req_2",
+        )
+
+    document["entries"][identity]["state"] = None
+    ledger.path.write_text(json.dumps(document))
+    with pytest.raises(OperationLedgerError):
+        ledger.blocks_replay(identity)
+
+
+def test_capacity_refuses_only_new_identities(tmp_path: Path) -> None:
+    """A resolved identity already stored stays usable at the entry ceiling."""
+    from local_home_devices_mcp import durable_operations
+
+    ledger = _ledger(tmp_path)
+    identity = effect_identity("openbk:lamp", "set_power", "b" * 64)
+    _intent(ledger, identity)
+    ledger.resolve(identity)
+
+    original = durable_operations.MAX_ENTRIES
+    durable_operations.MAX_ENTRIES = 1
+    try:
+        ledger.record_intent(
+            identity,
+            target_id="openbk:lamp",
+            operation="set_power",
+            principal="principal:a",
+            request_id="req_3",
+        )
+    finally:
+        durable_operations.MAX_ENTRIES = original

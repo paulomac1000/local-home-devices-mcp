@@ -375,7 +375,7 @@ UNRESOLVED_OUTCOMES = frozenset(
 
 
 def _extract_outcome(result: Any) -> str | None:
-    """Read the canonical outcome from top-level, nested error, or attributes."""
+    """Read the canonical outcome from FastMCP's envelope, a mapping, or attributes."""
     if isinstance(result, Mapping):
         direct = result.get("outcome")
         if isinstance(direct, str):
@@ -383,6 +383,14 @@ def _extract_outcome(result: Any) -> str | None:
         nested = result.get("error")
         if isinstance(nested, Mapping) and isinstance(nested.get("outcome"), str):
             return str(nested["outcome"])
+        return None
+    # FastMCP returns ToolResult from call_next; the receipt lives in
+    # structured_content, so the bare envelope must never read as "no receipt".
+    structured = getattr(result, "structured_content", None)
+    if isinstance(structured, Mapping):
+        found = _extract_outcome(structured)
+        if found is not None:
+            return found
     attribute = getattr(result, "outcome", None)
     return attribute if isinstance(attribute, str) else None
 

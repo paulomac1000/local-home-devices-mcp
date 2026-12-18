@@ -26,6 +26,7 @@ from pathlib import Path
 LEDGER_VERSION = 1
 MAX_ENTRIES = 10_000
 BLOCKING_STATES = frozenset({"intent", "dispatched", "unresolved"})
+KNOWN_STATES = frozenset({"intent", "dispatched", "unresolved", "resolved", "reconciled"})
 
 
 class OperationLedgerError(Exception):
@@ -106,6 +107,35 @@ class OperationLedger:
         entries = document.get("entries")
         if not isinstance(entries, dict):
             raise OperationLedgerError("operation ledger entries are not an object")
+        for identity, entry in entries.items():
+            if not isinstance(identity, str) or not isinstance(entry, dict):
+                raise OperationLedgerError("operation ledger holds a malformed entry")
+            state = entry.get("state")
+            if not isinstance(state, str) or state not in KNOWN_STATES:
+                raise OperationLedgerError(
+                    f"operation ledger holds an unknown state for {identity!r}"
+                )
+            for field in ("target_id", "operation", "principal", "request_id", "updated_at"):
+                if not isinstance(entry.get(field), str) or not entry[field]:
+                    raise OperationLedgerError(
+                        f"operation ledger entry {identity!r} is missing {field}"
+                    )
+            detail_ref = entry.get("detail_ref")
+            if detail_ref is not None and not isinstance(detail_ref, str):
+                raise OperationLedgerError(
+                    f"operation ledger entry {identity!r} has a malformed detail_ref"
+                )
+            reconciliation = entry.get("reconciliation")
+            if reconciliation is not None and not (
+                isinstance(reconciliation, dict)
+                and all(
+                    isinstance(key, str) and isinstance(value, str)
+                    for key, value in reconciliation.items()
+                )
+            ):
+                raise OperationLedgerError(
+                    f"operation ledger entry {identity!r} has malformed reconciliation"
+                )
         return entries
 
     def _store(self, entries: dict[str, dict[str, object]]) -> None:
@@ -122,6 +152,11 @@ class OperationLedger:
                     handle.flush()
                     os.fsync(handle.fileno())
                 os.replace(temporary, self.path)
+                directory = os.open(self.path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
             except BaseException:
                 with contextlib.suppress(OSError):
                     os.unlink(temporary)
@@ -165,7 +200,7 @@ class OperationLedger:
                 raise OperationLedgerError(
                     "effect identity already has an unresolved operation; reconcile it first"
                 )
-            if len(entries) >= MAX_ENTRIES:
+            if identity not in entries and len(entries) >= MAX_ENTRIES:
                 raise OperationLedgerError("operation ledger is full; refusing a new intent")
             entries[identity] = {
                 "state": "intent",

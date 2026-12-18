@@ -140,3 +140,19 @@ def test_public_error_exposes_only_opaque_reference() -> None:
     assert payload["raw_detail_ref"] == "forensic:" + "a" * 32
     assert "CANARY" not in json.dumps(payload)
     assert "/" not in str(payload["raw_detail_ref"])[len("forensic:") :]
+
+
+def test_capacity_never_evicts_non_forensic_files_in_the_same_root(tmp_path):
+    """A ledger, grant store or artifact metadata sharing the root is not ours to delete."""
+    import json
+
+    shared = tmp_path / "state"
+    shared.mkdir()
+    ledger = shared / "operations.json"
+    ledger.write_text(json.dumps({"version": 1, "entries": {}}))
+    store = ForensicStore(shared, max_records=1)
+
+    for index in range(3):
+        store.capture(RuntimeError(f"boom-{index}"), operation_id=f"op-{index}")
+
+    assert ledger.exists(), "forensic capacity evicted durable operation state"
