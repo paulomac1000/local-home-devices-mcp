@@ -445,21 +445,31 @@ async def _invoke_public_component[T](
     operation_kind = str(manifest["operation_kind"])
     execution_started = False
     active_context: InvocationContext | None = None
+    admitted: list[tuple[OperationLedger | None, str | None]] = []
+
+    def _admit() -> None:
+        # Runs inside the guard after target resolution and identity derivation
+        # but before the one-shot grant is consumed.
+        admitted.append(
+            _guard_operation_state(
+                capability_name,
+                operation_kind,
+                arguments,
+                current_context(),
+            )
+        )
+
     try:
         async with gate.guard_async(
             capability_name,
             arguments,
             principal,
             deadline=deadline,
+            admission=_admit,
         ):
             execution_started = True
             active_context = current_context()
-            ledger, identity = _guard_operation_state(
-                capability_name,
-                operation_kind,
-                arguments,
-                active_context,
-            )
+            ledger, identity = admitted[0] if admitted else (None, None)
             result = await callback()
             _settle_operation_state(
                 ledger,

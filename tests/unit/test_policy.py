@@ -829,3 +829,45 @@ class TestPilotChannelBindInGate:
         assert len(ledger["grants"]) == 1
 
         set_active_grant(None)
+
+
+@pytest.mark.asyncio
+async def test_durable_admission_refusal_does_not_consume_the_pilot_grant(tmp_path) -> None:
+    """A ledger refusal must happen before the one-shot grant is spent."""
+
+    runtime = real_gate(tmp_path, write_enabled=True, pilot_mutations_enabled=True)
+    order: list[str] = []
+
+    class _Target:
+        target_id = "dev_pilot"
+
+    async def _resolve_target(arguments, principal):
+        return _Target()
+
+    async def _acquire_permits(*args, **kwargs):
+        return []
+
+    runtime._resolve_target = _resolve_target  # type: ignore[method-assign]
+    runtime._acquire_permits = _acquire_permits  # type: ignore[method-assign]
+    runtime.authorize_target = lambda *a, **k: order.append("authorize_target")  # type: ignore[method-assign]
+    runtime._authorize_pilot_target = lambda *a, **k: order.append("pilot_target")  # type: ignore[method-assign]
+    runtime._consume_pilot_grant = lambda: order.append("consume")  # type: ignore[method-assign]
+    runtime.authorize = lambda *a, **k: order.append("authorize")  # type: ignore[method-assign]
+
+    def _refuse() -> None:
+        order.append("admission")
+        raise RuntimeError("operation ledger is unavailable")
+
+    with pytest.raises(RuntimeError, match="unavailable"):
+        async with runtime.guard_async(
+            "iot_set_startup_command",
+            {"pilot_grant_token": "p" * 32, "command": "startDriver NTP"},
+            PILOT_WRITER,
+            admission=_refuse,
+        ):
+            pytest.fail("the guard must not yield after a durable admission refusal")
+
+    assert order == ["authorize", "authorize_target", "pilot_target", "admission"]
+    assert "consume" not in order
+    # Consume never ran, so nothing was written to the grant ledger.
+    assert not runtime.settings.pilot_grant_ledger_path.exists()
