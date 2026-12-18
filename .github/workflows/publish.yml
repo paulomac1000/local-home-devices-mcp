@@ -69,11 +69,14 @@ jobs:
           if [[ "$requested" =~ ^[0-9a-f]{40}$ ]]; then
             revision="$requested"
           else
-            case "$requested" in
-              refs/tags/v*) release_tag="${requested#refs/tags/}" ;;
-              v*) release_tag="$requested" ;;
-              *) echo "release_ref must be an existing v* tag or full SHA" >&2; exit 1 ;;
-            esac
+            if [[ "$requested" == refs/tags/v* ]]; then
+              release_tag="${requested#refs/tags/}"
+            elif [[ "$requested" == v* ]]; then
+              release_tag="$requested"
+            else
+              echo "release_ref must be an existing v* tag or full SHA" >&2
+              exit 1
+            fi
             git show-ref --verify --quiet "refs/tags/$release_tag"
             revision="$(git rev-parse "refs/tags/$release_tag^{commit}")"
           fi
@@ -184,13 +187,10 @@ jobs:
           #    credential-scoped *-quarantine repository namespace and its own
           #    credentials (never the production repository or GITHUB_TOKEN).
           if [ "${QUARANTINE_REGISTRY,,}" = "ghcr.io" ]; then
-            case "${QUARANTINE_REPOSITORY,,}" in
-              *-quarantine) ;;
-              *)
-                echo "QUARANTINE_INVALID: ghcr.io quarantine must use a distinct *-quarantine repository namespace" >&2
-                exit 1
-                ;;
-            esac
+            if [[ "${QUARANTINE_REPOSITORY,,}" != *-quarantine ]]; then
+              echo "QUARANTINE_INVALID: ghcr.io quarantine must use a distinct *-quarantine repository namespace" >&2
+              exit 1
+            fi
           fi
           test "${QUARANTINE_REPOSITORY,,}" != "${PRODUCTION_REPOSITORY,,}"
           echo "quarantine target: ${QUARANTINE_REGISTRY}/${QUARANTINE_REPOSITORY}"
