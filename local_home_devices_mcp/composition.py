@@ -284,6 +284,28 @@ def _require_replay_protection(settings: Settings, operation_kind: str) -> None:
     )
 
 
+def _settle_abandoned_admission(
+    task: asyncio.Task[tuple[OperationLedger | None, str | None]],
+    context: InvocationContext | None,
+) -> None:
+    """A cancelled invocation never dispatched; release the intent it reserved."""
+    if task.cancelled():
+        return
+    if task.exception() is not None:
+        return
+    ledger, identity = task.result()
+    if ledger is None or identity is None:
+        return
+    if context is not None:
+        with context.dispatch_lock:
+            if context.mutation_dispatched or context.mutation_dispatch_tracked:
+                return
+    with contextlib.suppress(OperationLedgerError):
+        ledger.resolve(identity)
+    if context is not None and context.ownership.completion is task:
+        context.ownership.completion = None
+
+
 def _effect_identity_for(
     capability_name: str,
     target_id: str,
@@ -467,16 +489,42 @@ async def _invoke_public_component[T](
     async def _admit() -> None:
         # Runs inside the guard after target resolution and identity derivation
         # but before the one-shot grant is consumed. Ledger I/O is blocking, so
-        # it runs outside the event loop.
-        admitted.append(
-            await asyncio.to_thread(
+        # it runs in a worker; the worker is owned by the invocation so a
+        # cancellation cannot orphan its result.
+        context = current_context()
+        worker = asyncio.create_task(
+            asyncio.to_thread(
                 _guard_operation_state,
                 capability_name,
                 operation_kind,
                 arguments,
-                current_context(),
+                context,
             )
         )
+        if context is not None:
+            context.ownership.completion = worker
+        try:
+            # Shield: cancelling the invocation must not cancel the ledger worker
+            # mid-write; ownership is kept and its result is settled on completion.
+            admitted.append(await asyncio.shield(worker))
+            if context is not None:
+                context.ownership.completion = None
+        except asyncio.CancelledError:
+
+            def _on_done(
+                task: asyncio.Task[tuple[OperationLedger | None, str | None]],
+                ctx: InvocationContext | None = context,
+            ) -> None:
+                _settle_abandoned_admission(task, ctx)
+
+            worker.add_done_callback(_on_done)
+            raise
+
+    async def _release_admission() -> None:
+        if admitted and admitted[0][0] is not None and admitted[0][1] is not None:
+            ledger, identity = admitted[0]
+            assert ledger is not None and identity is not None
+            await asyncio.to_thread(ledger.resolve, identity)
 
     try:
         async with gate.guard_async(
@@ -485,6 +533,7 @@ async def _invoke_public_component[T](
             principal,
             deadline=deadline,
             admission=_admit,
+            release_admission=_release_admission,
         ):
             execution_started = True
             active_context = current_context()

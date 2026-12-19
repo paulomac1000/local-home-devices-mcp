@@ -895,3 +895,106 @@ def test_write_enabled_runtime_without_ledger_refuses_to_mutate(tmp_path, monkey
     _require_replay_protection(replace(settings, mock_mode=True), "write")
     monkeypatch.setenv("MCP_OPERATION_LEDGER_PATH", str(tmp_path / "ops.json"))
     _require_replay_protection(settings, "write")
+
+
+@pytest.mark.asyncio
+async def test_cancelled_admission_worker_still_releases_its_reservation(
+    tmp_path, monkeypatch
+) -> None:
+    """A cancelled invocation never dispatches, so its reserved intent must not block."""
+    import asyncio
+    import threading
+    import time as _time
+
+    from local_home_devices_mcp import composition
+    from local_home_devices_mcp.durable_operations import OperationLedger
+
+    ledger_path = tmp_path / "ops.json"
+    monkeypatch.setenv("MCP_OPERATION_LEDGER_PATH", str(ledger_path))
+    runtime = gate(write_enabled=True)
+    started = threading.Event()
+
+    def slow_admission(*args, **kwargs):
+        started.set()
+        _time.sleep(0.3)
+        ledger = OperationLedger(ledger_path)
+        identity = composition._effect_identity_for(
+            "mock_set_power", "dev_mock_light", {"identifier": "dev_mock_light", "power": True}
+        )
+        ledger.record_intent(
+            identity,
+            target_id="dev_mock_light",
+            operation="mock_set_power",
+            principal="power",
+            request_id="req_1",
+        )
+        return ledger, identity
+
+    monkeypatch.setattr(composition, "_guard_operation_state", slow_admission)
+
+    async def callback() -> None:
+        pytest.fail("a cancelled invocation must not dispatch")
+
+    task = asyncio.create_task(
+        composition._invoke_public_component(
+            runtime,
+            runtime.settings,
+            "mock_set_power",
+            {"identifier": "dev_mock_light", "power": True},
+            POWER_WRITER,
+            callback,
+        )
+    )
+    await asyncio.to_thread(started.wait, 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0.5)
+
+    ledger = OperationLedger(ledger_path)
+    identity = composition._effect_identity_for(
+        "mock_set_power", "dev_mock_light", {"identifier": "dev_mock_light", "power": True}
+    )
+    record = ledger.get(identity)
+    assert record is not None
+    assert record.blocks_replay is False
+
+
+@pytest.mark.asyncio
+async def test_failed_grant_consumption_releases_the_admitted_reservation(tmp_path) -> None:
+    """Admission happened but the grant was refused: no dispatch, so unblock."""
+    runtime = real_gate(tmp_path, write_enabled=True, pilot_mutations_enabled=True)
+    order: list[str] = []
+
+    class _Target:
+        target_id = "dev_pilot"
+
+    async def _resolve_target(arguments, principal):
+        return _Target()
+
+    async def _acquire_permits(*args, **kwargs):
+        return []
+
+    runtime._resolve_target = _resolve_target  # type: ignore[method-assign]
+    runtime._acquire_permits = _acquire_permits  # type: ignore[method-assign]
+    runtime.authorize = lambda *a, **k: None  # type: ignore[method-assign]
+    runtime.authorize_target = lambda *a, **k: None  # type: ignore[method-assign]
+    runtime._authorize_pilot_target = lambda *a, **k: None  # type: ignore[method-assign]
+
+    def _consume() -> None:
+        order.append("consume")
+        raise PolicyError("pilot grant already consumed")
+
+    runtime._consume_pilot_grant = _consume  # type: ignore[method-assign]
+
+    with pytest.raises(PolicyError, match="already consumed"):
+        async with runtime.guard_async(
+            "iot_set_startup_command",
+            {"pilot_grant_token": "p" * 32, "command": "startDriver NTP"},
+            PILOT_WRITER,
+            admission=lambda: order.append("admission"),
+            release_admission=lambda: order.append("release"),
+        ):
+            pytest.fail("the guard must not yield when consumption fails")
+
+    assert order == ["admission", "consume", "release"]

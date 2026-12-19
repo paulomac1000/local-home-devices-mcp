@@ -643,6 +643,7 @@ class OperationGate:
         *,
         deadline: float | None = None,
         admission: Callable[[], Any] | None = None,
+        release_admission: Callable[[], Any] | None = None,
     ) -> AsyncIterator[Mapping[str, Any]]:
         manifest = self.manifest(capability_name)
         budget = manifest_timeout_seconds(manifest)
@@ -700,7 +701,14 @@ class OperationGate:
                 if isinstance(manifest_extensions, Mapping) and bool(
                     manifest_extensions.get("pilot_mutation")
                 ):
-                    self._consume_pilot_grant()
+                    try:
+                        self._consume_pilot_grant()
+                    except BaseException:
+                        if release_admission is not None:
+                            outcome = release_admission()
+                            if inspect.isawaitable(outcome):
+                                await outcome
+                        raise
                 yield manifest
         finally:
             _current_context.reset(token)
