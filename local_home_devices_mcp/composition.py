@@ -300,10 +300,16 @@ def _settle_abandoned_admission(
         with context.dispatch_lock:
             if context.mutation_dispatched or context.mutation_dispatch_tracked:
                 return
-    with contextlib.suppress(OperationLedgerError):
-        ledger.resolve(identity)
-    if context is not None and context.ownership.completion is task:
-        context.ownership.completion = None
+    def _finish() -> None:
+        with contextlib.suppress(OperationLedgerError):
+            ledger.resolve(identity)
+        if context is not None and context.ownership.completion is task:
+            context.ownership.completion = None
+
+    try:
+        asyncio.get_running_loop().create_task(asyncio.to_thread(_finish))
+    except RuntimeError:
+        _finish()
 
 
 def _effect_identity_for(
@@ -561,7 +567,11 @@ async def _invoke_public_component[T](
             execution_started and operation_kind in {"write", "destructive"} and may_have_dispatched
         )
         if unknown:
-            _mark_operation_unresolved(locals().get("ledger"), locals().get("identity"))
+            await asyncio.to_thread(
+                _mark_operation_unresolved,
+                locals().get("ledger"),
+                locals().get("identity"),
+            )
             raise PublicInvocationError(
                 "UNKNOWN_OUTCOME",
                 "operation deadline exceeded after mutation execution started; "
