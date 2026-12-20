@@ -341,3 +341,67 @@ def test_capacity_refuses_only_new_identities(tmp_path: Path) -> None:
         )
     finally:
         durable_operations.MAX_ENTRIES = original
+
+
+def test_lock_wait_is_bounded_by_the_invocation_deadline(tmp_path: Path) -> None:
+    """A contended lock must give up at the invocation deadline, not a fixed 2 s."""
+    import fcntl
+    import os
+    import time
+
+    ledger = _ledger(tmp_path)
+    ledger.lock_path.parent.mkdir(parents=True, exist_ok=True)
+    holder = os.open(ledger.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    try:
+        started = time.monotonic()
+        with pytest.raises(OperationLedgerError, match="held by another transaction"):
+            ledger.record_intent(
+                effect_identity("openbk:lamp", "set_power", "c" * 64),
+                target_id="openbk:lamp",
+                operation="set_power",
+                principal="principal:a",
+                request_id="req_1",
+                deadline=time.monotonic() + 0.05,
+            )
+        assert time.monotonic() - started < 1.0
+    finally:
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        os.close(holder)
+
+
+def test_late_attempt_cannot_settle_a_newer_attempt(tmp_path: Path) -> None:
+    """Attempt fencing: a stale worker must not change a later attempt's record."""
+    ledger = _ledger(tmp_path)
+    identity = effect_identity("openbk:lamp", "set_power", "d" * 64)
+    ledger.record_intent(
+        identity,
+        target_id="openbk:lamp",
+        operation="set_power",
+        principal="principal:a",
+        request_id="req_a",
+        attempt="attempt-a",
+    )
+    ledger.reconcile(
+        identity,
+        authority="operator:alice",
+        decision="confirmed-not-applied",
+        evidence_ref="ev_1",
+    )
+    ledger.record_intent(
+        identity,
+        target_id="openbk:lamp",
+        operation="set_power",
+        principal="principal:a",
+        request_id="req_b",
+        attempt="attempt-b",
+    )
+
+    with pytest.raises(OperationLedgerError, match="stale attempt"):
+        ledger.resolve(identity, attempt="attempt-a")
+    with pytest.raises(OperationLedgerError, match="stale attempt"):
+        ledger.mark_unresolved(identity, attempt="attempt-a")
+
+    ledger.resolve(identity, attempt="attempt-b")
+    record = ledger.get(identity)
+    assert record is not None and record.state == "resolved"

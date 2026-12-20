@@ -921,12 +921,17 @@ async def test_cancelled_admission_worker_still_releases_its_reservation(
         identity = composition._effect_identity_for(
             "mock_set_power", "dev_mock_light", {"identifier": "dev_mock_light", "power": True}
         )
+        from local_home_devices_mcp.policy import current_context
+
+        context = current_context()
+        request_id = context.request_id if context is not None else "req_1"
         ledger.record_intent(
             identity,
             target_id="dev_mock_light",
             operation="mock_set_power",
             principal="power",
-            request_id="req_1",
+            request_id=request_id,
+            attempt=request_id,
         )
         return ledger, identity
 
@@ -1022,12 +1027,17 @@ async def test_permits_wait_for_admission_and_settlement_worker(tmp_path, monkey
         identity = composition._effect_identity_for(
             "mock_set_power", "dev_mock_light", {"identifier": "dev_mock_light", "power": True}
         )
+        from local_home_devices_mcp.policy import current_context
+
+        context = current_context()
+        request_id = context.request_id if context is not None else "req_1"
         ledger.record_intent(
             identity,
             target_id="dev_mock_light",
             operation="mock_set_power",
             principal="power",
-            request_id="req_1",
+            request_id=request_id,
+            attempt=request_id,
         )
         return ledger, identity
 

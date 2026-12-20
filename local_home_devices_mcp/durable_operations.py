@@ -74,7 +74,7 @@ class OperationLedger:
 
     # -- plumbing ---------------------------------------------------------
     @contextlib.contextmanager
-    def _exclusive(self) -> Iterator[None]:
+    def _exclusive(self, deadline: float | None = None) -> Iterator[None]:
         try:
             self.lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             handle = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
@@ -84,7 +84,10 @@ class OperationLedger:
             import fcntl
             import time as _time
 
-            give_up = _time.monotonic() + LOCK_TIMEOUT_SECONDS
+            now = _time.monotonic()
+            give_up = now + LOCK_TIMEOUT_SECONDS
+            if deadline is not None:
+                give_up = min(give_up, deadline)
             while True:
                 try:
                     fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -203,9 +206,11 @@ class OperationLedger:
         operation: str,
         principal: str,
         request_id: str,
+        attempt: str | None = None,
+        deadline: float | None = None,
     ) -> None:
         """Persist the intent before dispatch; refuse when the effect is blocking."""
-        with self._exclusive():
+        with self._exclusive(deadline):
             entries = self._load()
             existing = entries.get(identity)
             if isinstance(existing, dict) and self._record(existing).blocks_replay:
@@ -220,25 +225,52 @@ class OperationLedger:
                 "operation": operation,
                 "principal": principal,
                 "request_id": request_id,
+                "attempt": attempt or request_id,
                 "updated_at": datetime.now(UTC).isoformat(),
             }
             self._store(entries)
 
-    def mark_dispatched(self, identity: str) -> None:
-        self._transition(identity, "dispatched")
+    def mark_dispatched(
+        self, identity: str, *, attempt: str | None = None, deadline: float | None = None
+    ) -> None:
+        self._transition(identity, "dispatched", attempt=attempt, deadline=deadline)
 
-    def mark_unresolved(self, identity: str, *, detail_ref: str | None = None) -> None:
-        self._transition(identity, "unresolved", detail_ref=detail_ref)
+    def mark_unresolved(
+        self,
+        identity: str,
+        *,
+        detail_ref: str | None = None,
+        attempt: str | None = None,
+        deadline: float | None = None,
+    ) -> None:
+        self._transition(
+            identity, "unresolved", detail_ref=detail_ref, attempt=attempt, deadline=deadline
+        )
 
-    def resolve(self, identity: str) -> None:
-        self._transition(identity, "resolved")
+    def resolve(
+        self, identity: str, *, attempt: str | None = None, deadline: float | None = None
+    ) -> None:
+        self._transition(identity, "resolved", attempt=attempt, deadline=deadline)
 
-    def _transition(self, identity: str, state: str, *, detail_ref: str | None = None) -> None:
-        with self._exclusive():
+    def _transition(
+        self,
+        identity: str,
+        state: str,
+        *,
+        detail_ref: str | None = None,
+        attempt: str | None = None,
+        deadline: float | None = None,
+    ) -> None:
+        with self._exclusive(deadline):
             entries = self._load()
             entry = entries.get(identity)
             if not isinstance(entry, dict):
                 raise OperationLedgerError("unknown effect identity")
+            owner = entry.get("attempt")
+            if attempt is not None and owner is not None and owner != attempt:
+                raise OperationLedgerError(
+                    "stale attempt cannot change an operation owned by a later attempt"
+                )
             if self._record(entry).state == "reconciled":
                 raise OperationLedgerError("reconciled effects are immutable")
             entry["state"] = state
@@ -247,13 +279,13 @@ class OperationLedger:
                 entry["detail_ref"] = detail_ref
             self._store(entries)
 
-    def get(self, identity: str) -> OperationRecord | None:
-        with self._exclusive():
+    def get(self, identity: str, *, deadline: float | None = None) -> OperationRecord | None:
+        with self._exclusive(deadline):
             entry = self._load().get(identity)
             return self._record(entry) if isinstance(entry, dict) else None
 
-    def blocks_replay(self, identity: str) -> bool:
-        record = self.get(identity)
+    def blocks_replay(self, identity: str, *, deadline: float | None = None) -> bool:
+        record = self.get(identity, deadline=deadline)
         return bool(record and record.blocks_replay)
 
     def reconcile(
