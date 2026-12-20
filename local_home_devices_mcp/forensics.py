@@ -68,28 +68,34 @@ class ForensicStore:
         A failure to store cannot change the public failure semantics: the
         caller gets ``None`` and keeps its sanitized error.
         """
-        identifier = os.urandom(16).hex()
-        record: dict[str, object] = {
-            "captured_at": datetime.now(UTC).isoformat(),
-            "operation_id": operation_id,
-            "target_id": target_id,
-            "exception_type": type(exc).__name__,
-            "causes": _cause_chain(exc),
-            "traceback": "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)),
-        }
-        payload = json.dumps(record, sort_keys=True).encode("utf-8")
-        if len(payload) > self.max_record_bytes:
-            # Truncate by shrinking fields and re-serializing so the stored
-            # record stays valid JSON (never slice the encoded bytes).
-            trace = str(record["traceback"])
-            while len(payload) > self.max_record_bytes and trace:
-                trace = trace[: len(trace) // 2]
-                record["truncated"] = True
-                record["traceback"] = trace
-                payload = json.dumps(record, sort_keys=True).encode("utf-8")
+        # Record preparation is inside the containment boundary: a hostile
+        # exception __str__ or an unencodable value must not escape the
+        # forensic store and change the public failure semantics.
+        try:
+            identifier = os.urandom(16).hex()
+            record: dict[str, object] = {
+                "captured_at": datetime.now(UTC).isoformat(),
+                "operation_id": operation_id,
+                "target_id": target_id,
+                "exception_type": type(exc).__name__,
+                "causes": _cause_chain(exc),
+                "traceback": "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)),
+            }
+            payload = json.dumps(record, sort_keys=True, default=str).encode("utf-8")
             if len(payload) > self.max_record_bytes:
-                record["causes"] = []
-                payload = json.dumps(record, sort_keys=True).encode("utf-8")
+                # Truncate by shrinking fields and re-serializing so the stored
+                # record stays valid JSON (never slice the encoded bytes).
+                trace = str(record["traceback"])
+                while len(payload) > self.max_record_bytes and trace:
+                    trace = trace[: len(trace) // 2]
+                    record["truncated"] = True
+                    record["traceback"] = trace
+                    payload = json.dumps(record, sort_keys=True, default=str).encode("utf-8")
+                if len(payload) > self.max_record_bytes:
+                    record["causes"] = []
+                    payload = json.dumps(record, sort_keys=True, default=str).encode("utf-8")
+        except Exception:
+            return None
         try:
             self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
             self._enforce_capacity()

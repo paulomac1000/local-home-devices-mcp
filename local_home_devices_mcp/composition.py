@@ -598,6 +598,24 @@ async def _invoke_public_component[T](
         unknown = (
             execution_started and operation_kind in {"write", "destructive"} and may_have_dispatched
         )
+        if (
+            not unknown
+            and execution_started
+            and operation_kind in {"write", "destructive"}
+            and active_context is not None
+            and active_context.mutation_dispatch_tracked
+            and not active_context.mutation_dispatched
+        ):
+            # Preflight ended without dispatch: the reserved intent can be released.
+            ledger_value = locals().get("ledger")
+            identity_value = locals().get("identity")
+            if ledger_value is not None and identity_value is not None:
+                with contextlib.suppress(OperationLedgerError):
+                    await asyncio.to_thread(
+                        ledger_value.resolve,
+                        identity_value,
+                        attempt=active_context.request_id,
+                    )
         if unknown:
             await asyncio.to_thread(
                 _mark_operation_unresolved,

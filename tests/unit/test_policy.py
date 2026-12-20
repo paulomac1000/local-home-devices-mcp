@@ -1076,3 +1076,49 @@ async def test_permits_wait_for_admission_and_settlement_worker(tmp_path, monkey
     )
     record = ledger.get(identity)
     assert record is not None and record.blocks_replay is False
+
+
+@pytest.mark.asyncio
+async def test_preflight_timeout_releases_the_reserved_intent(tmp_path, monkeypatch) -> None:
+    """A tracked preflight that timed out before dispatch leaves no blocking intent."""
+    import asyncio
+
+    from local_home_devices_mcp.composition import PublicInvocationError, _invoke_public_component
+    from local_home_devices_mcp.durable_operations import OperationLedger
+
+    ledger_path = tmp_path / "ops.json"
+    monkeypatch.setenv("MCP_OPERATION_LEDGER_PATH", str(ledger_path))
+    runtime = gate(write_enabled=True)
+    runtime.catalog["mock_set_power"]["extensions"]["timeout_ms"] = 200
+
+    async def callback() -> None:
+        from local_home_devices_mcp.policy import current_context
+
+        context = current_context()
+        assert context is not None
+        context.mutation_dispatch_tracked = True
+        await asyncio.sleep(5)
+
+    with pytest.raises(PublicInvocationError) as raised:
+        await _invoke_public_component(
+            runtime,
+            runtime.settings,
+            "mock_set_power",
+            {"identifier": "dev_mock_light", "power": True},
+            POWER_WRITER,
+            callback,
+        )
+    assert raised.value.code == "DEADLINE_EXCEEDED"
+
+    ledger = OperationLedger(ledger_path)
+    identity = _canonical_identity()
+    record = ledger.get(identity)
+    assert record is not None and record.blocks_replay is False
+
+
+def _canonical_identity() -> str:
+    from local_home_devices_mcp.composition import _effect_identity_for
+
+    return _effect_identity_for(
+        "mock_set_power", "dev_mock_light", {"identifier": "dev_mock_light", "power": True}
+    )

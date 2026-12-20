@@ -156,3 +156,17 @@ def test_capacity_never_evicts_non_forensic_files_in_the_same_root(tmp_path):
         store.capture(RuntimeError(f"boom-{index}"), operation_id=f"op-{index}")
 
     assert ledger.exists(), "forensic capacity evicted durable operation state"
+
+
+def test_hostile_exception_str_never_escapes_capture(tmp_path):
+    """Record preparation is contained: a raising __str__ yields no reference."""
+
+    class Hostile(Exception):
+        def __str__(self) -> str:
+            raise RuntimeError("boom in __str__")
+
+        def __repr__(self) -> str:
+            raise RuntimeError("boom in __repr__")
+
+    store = ForensicStore(tmp_path / "forensics")
+    assert store.capture(Hostile(), operation_id="op-hostile") is None
