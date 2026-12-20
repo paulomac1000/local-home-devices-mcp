@@ -50,6 +50,17 @@ EFFECT_ARGUMENTS: dict[str, tuple[str, ...]] = {
     "iot_tuya_set_power": ("identifier", "state", "channel"),
     "iot_tuya_set_brightness": ("identifier", "brightness", "channel"),
     "iot_hikvision_set_enabled": ("identifier", "enabled"),
+    "iot_set_startup_command": ("identifier", "command", "allow_empty_clear"),
+    "iot_set_flashvars_channel": ("identifier", "channel", "value"),
+    "iot_pilot_restart": ("identifier",),
+}
+
+# Argument defaults declared by the real tool schemas. An omitted argument has
+# the same effect as the explicit default, so identity must be identical.
+CAPABILITY_DEFAULTS: dict[str, dict[str, Any]] = {
+    "iot_set_startup_command": {"allow_empty_clear": False},
+    "iot_set_power": {"channel": 1},
+    "iot_set_brightness": {"channel": 1},
 }
 
 
@@ -57,7 +68,10 @@ def _project(capability_name: str, arguments: Mapping[str, Any] | None) -> dict[
     payload = dict(arguments or {})
     explicit = EFFECT_ARGUMENTS.get(capability_name)
     if explicit is not None:
-        return {key: payload[key] for key in explicit if key in payload}
+        projected = {key: payload[key] for key in explicit if key in payload}
+        for key, default in CAPABILITY_DEFAULTS.get(capability_name, {}).items():
+            projected.setdefault(key, default)
+        return projected
     return {key: value for key, value in payload.items() if key not in EXECUTION_METADATA}
 
 

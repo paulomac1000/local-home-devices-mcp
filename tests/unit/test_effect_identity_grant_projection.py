@@ -38,14 +38,15 @@ def test_whitespace_in_payload_is_significant() -> None:
     assert first != second
 
 
-def test_defaults_and_aliases_are_distinguished_by_projection() -> None:
+def test_defaults_and_aliases_share_the_same_effect_identity() -> None:
+    """An explicit default and an omitted argument are the same physical effect."""
     explicit = canonical_effect_identity(
         "openbk:lamp", "iot_set_power", {"identifier": "lamp", "state": "ON", "channel": 1}
     )
     omitted = canonical_effect_identity(
         "openbk:lamp", "iot_set_power", {"identifier": "lamp", "state": "ON"}
     )
-    assert explicit != omitted
+    assert explicit == omitted
 
 
 def test_unlisted_capability_keeps_effect_arguments() -> None:

@@ -170,3 +170,61 @@ def test_receipt_normalization_handles_conflicts_and_nested_flags() -> None:
         )
         == "unresolved"
     )
+
+
+def test_omitted_default_and_explicit_default_share_identity() -> None:
+    from local_home_devices_mcp.effect_identity import canonical_effect_identity
+
+    omitted = canonical_effect_identity(
+        "openbk:plug",
+        "iot_set_startup_command",
+        {"identifier": "plug", "command": "startDriver NTP"},
+    )
+    explicit = canonical_effect_identity(
+        "openbk:plug",
+        "iot_set_startup_command",
+        {"identifier": "plug", "command": "startDriver NTP", "allow_empty_clear": False},
+    )
+    assert omitted == explicit
+
+    power_default = canonical_effect_identity(
+        "openbk:lamp", "iot_set_power", {"identifier": "lamp", "state": "ON"}
+    )
+    power_channel = canonical_effect_identity(
+        "openbk:lamp",
+        "iot_set_power",
+        {"identifier": "lamp", "state": "ON", "channel": 1},
+    )
+    assert power_default == power_channel
+
+
+def test_preconditions_do_not_gate_effect_identity_but_effect_args_do() -> None:
+    from local_home_devices_mcp.effect_identity import canonical_effect_identity
+
+    base = canonical_effect_identity(
+        "openbk:plug",
+        "iot_set_startup_command",
+        {
+            "identifier": "plug",
+            "command": "startDriver NTP",
+            "expected_current_sha256": "a" * 64,
+            "pilot_grant_token": "p" * 32,
+        },
+    )
+    other_precondition = canonical_effect_identity(
+        "openbk:plug",
+        "iot_set_startup_command",
+        {
+            "identifier": "plug",
+            "command": "startDriver NTP",
+            "expected_current_sha256": "b" * 64,
+            "pilot_grant_token": "q" * 32,
+        },
+    )
+    different_command = canonical_effect_identity(
+        "openbk:plug",
+        "iot_set_startup_command",
+        {"identifier": "plug", "command": "startDriver NTP ", "expected_current_sha256": "a" * 64},
+    )
+    assert base == other_precondition
+    assert base != different_command
