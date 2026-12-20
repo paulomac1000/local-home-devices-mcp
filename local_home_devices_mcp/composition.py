@@ -437,12 +437,12 @@ def _receipt_sources(result: Any) -> tuple[list[Mapping[str, Any]], Any]:
     return sources, envelope
 
 
-def _normalize_receipt(result: Any) -> tuple[set[str], bool, bool | None]:
-    """Collect outcomes, unknown flags and the success flag from one receipt."""
+def _normalize_receipt(result: Any) -> tuple[set[str], bool, set[bool]]:
+    """Collect outcomes, unknown flags and every success flag from one receipt."""
     sources, envelope = _receipt_sources(result)
     outcomes: set[str] = set()
     unknown = False
-    success: bool | None = None
+    successes: set[bool] = set()
     for source in sources:
         outcome = source.get("outcome")
         if isinstance(outcome, str):
@@ -450,14 +450,14 @@ def _normalize_receipt(result: Any) -> tuple[set[str], bool, bool | None]:
         if source.get("unknown_outcome") is True:
             unknown = True
         if isinstance(source.get("success"), bool):
-            success = source["success"]
+            successes.add(source["success"])
     if envelope is not None:
         attribute = getattr(envelope, "outcome", None)
         if isinstance(attribute, str):
             outcomes.add(attribute)
         if getattr(envelope, "unknown_outcome", None) is True:
             unknown = True
-    return outcomes, unknown, success
+    return outcomes, unknown, successes
 
 
 def _settlement_for_result(result: Any, *, mutation: bool = True) -> str:
@@ -468,9 +468,10 @@ def _settlement_for_result(result: Any, *, mutation: bool = True) -> str:
     unknown flags, conflicting receipts and acceptance/unverified outcomes keep
     replay blocking.
     """
-    outcomes, unknown, success = _normalize_receipt(result)
-    if unknown or len(outcomes) > 1:
+    outcomes, unknown, successes = _normalize_receipt(result)
+    if unknown or len(outcomes) > 1 or len(successes) > 1:
         return "unresolved"
+    success = next(iter(successes), None)
     outcome = next(iter(outcomes), None)
     if outcome in UNRESOLVED_OUTCOMES:
         return "unresolved"

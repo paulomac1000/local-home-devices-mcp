@@ -41,18 +41,21 @@ EXECUTION_METADATA = frozenset(
 # Explicit effect-bearing arguments for the mutations this server exposes. A
 # capability that is not listed falls back to "every non-metadata argument".
 EFFECT_ARGUMENTS: dict[str, tuple[str, ...]] = {
-    "iot_set_power": ("identifier", "state", "channel"),
-    "iot_set_brightness": ("identifier", "brightness", "channel"),
-    "iot_set_color": ("identifier", "color", "channel"),
-    "iot_set_color_temp": ("identifier", "kelvin", "channel"),
-    "iot_set_switch": ("identifier", "state", "channel"),
-    "iot_set_cover": ("identifier", "position", "channel"),
-    "iot_tuya_set_power": ("identifier", "state", "channel"),
-    "iot_tuya_set_brightness": ("identifier", "brightness", "channel"),
-    "iot_hikvision_set_enabled": ("identifier", "enabled"),
-    "iot_set_startup_command": ("identifier", "command", "allow_empty_clear"),
-    "iot_set_flashvars_channel": ("identifier", "channel", "value"),
-    "iot_pilot_restart": ("identifier",),
+    # ``identifier`` is only the selector of the already resolved bound target;
+    # the target is part of the identity itself, so aliases of the same target
+    # must not split one physical effect into several identities.
+    "iot_set_power": ("state", "channel"),
+    "iot_set_brightness": ("brightness", "channel"),
+    "iot_set_color": ("color", "channel"),
+    "iot_set_color_temp": ("kelvin", "channel"),
+    "iot_set_switch": ("state", "channel"),
+    "iot_set_cover": ("position", "channel"),
+    "iot_tuya_set_power": ("state", "channel"),
+    "iot_tuya_set_brightness": ("brightness", "channel"),
+    "iot_hikvision_set_enabled": ("enabled",),
+    "iot_set_startup_command": ("command", "allow_empty_clear"),
+    "iot_set_flashvars_channel": ("channel", "value"),
+    "iot_pilot_restart": (),
 }
 
 # Argument defaults declared by the real tool schemas. An omitted argument has

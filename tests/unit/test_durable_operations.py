@@ -474,3 +474,20 @@ def test_restart_between_admission_and_settlement_keeps_replay_blocking(tmp_path
     restarted.resolve(identity, attempt="req_1")
     after_settlement = OperationLedger(ledger.path)
     assert after_settlement.blocks_replay(identity) is False
+
+
+def test_admission_is_refused_after_the_invocation_deadline(tmp_path: Path) -> None:
+    """An already expired authority cannot admit a mutation even with a free lock."""
+    import time
+
+    ledger = _ledger(tmp_path)
+    with pytest.raises(OperationLedgerError, match="deadline expired"):
+        ledger.record_intent(
+            effect_identity("openbk:lamp", "set_power", "a" * 64),
+            target_id="openbk:lamp",
+            operation="set_power",
+            principal="principal:a",
+            request_id="req_1",
+            deadline=time.monotonic() - 1.0,
+        )
+    assert not ledger.path.exists()

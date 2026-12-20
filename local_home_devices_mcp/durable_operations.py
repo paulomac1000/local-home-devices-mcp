@@ -88,12 +88,20 @@ class OperationLedger:
             import time as _time
 
             now = _time.monotonic()
+            if deadline is not None and now >= deadline:
+                raise OperationLedgerError(
+                    "invocation deadline expired before durable state could be updated"
+                )
             give_up = now + LOCK_TIMEOUT_SECONDS
             if deadline is not None:
                 give_up = min(give_up, deadline)
             while True:
                 try:
                     fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if deadline is not None and _time.monotonic() >= deadline:
+                        raise OperationLedgerError(
+                            "invocation deadline expired while acquiring the ledger lock"
+                        )
                     break
                 except BlockingIOError:
                     if _time.monotonic() >= give_up:

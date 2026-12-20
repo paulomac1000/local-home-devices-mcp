@@ -228,3 +228,30 @@ def test_preconditions_do_not_gate_effect_identity_but_effect_args_do() -> None:
     )
     assert base == other_precondition
     assert base != different_command
+
+
+def test_identifier_alias_for_the_same_bound_target_shares_identity() -> None:
+    from local_home_devices_mcp.effect_identity import canonical_effect_identity
+
+    by_name = canonical_effect_identity(
+        "openbk:plug", "iot_set_power", {"identifier": "kitchen-plug", "state": "ON"}
+    )
+    by_address = canonical_effect_identity(
+        "openbk:plug", "iot_set_power", {"identifier": "192.168.0.42", "state": "ON"}
+    )
+    without_identifier = canonical_effect_identity("openbk:plug", "iot_set_power", {"state": "ON"})
+    assert by_name == by_address == without_identifier
+
+
+def test_contradictory_success_flags_in_one_receipt_stay_unresolved() -> None:
+    from fastmcp.tools.base import ToolResult
+
+    # Outer success=false with nested success=true is self-contradictory.
+    outer = ToolResult(
+        structured_content={
+            "success": False,
+            "outcome": "APPLIED_VERIFIED",
+            "error": {"success": True, "outcome": "APPLIED_VERIFIED"},
+        }
+    )
+    assert _settlement_for_result(outer) == "unresolved"

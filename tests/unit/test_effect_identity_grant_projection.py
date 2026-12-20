@@ -25,7 +25,8 @@ def test_request_id_and_timeout_keep_identity() -> None:
 def test_effect_bearing_values_change_identity() -> None:
     assert _identity() != _identity(state="OFF")
     assert _identity() != _identity(channel=2)
-    assert _identity() != _identity(identifier="fan")
+    # identifier is a selector alias only; the bound target is the effect identity
+    assert _identity() == _identity(identifier="fan")
 
 
 def test_whitespace_in_payload_is_significant() -> None:
