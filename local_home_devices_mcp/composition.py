@@ -421,41 +421,63 @@ UNRESOLVED_OUTCOMES = frozenset(
 )
 
 
-def _extract_outcome(result: Any) -> str | None:
-    """Read the canonical outcome from FastMCP's envelope, a mapping, or attributes."""
+def _receipt_sources(result: Any) -> tuple[list[Mapping[str, Any]], Any]:
+    """Return every canonical receipt mapping plus the bare envelope, if any."""
     if isinstance(result, Mapping):
-        direct = result.get("outcome")
-        if isinstance(direct, str):
-            return direct
-        nested = result.get("error")
-        if isinstance(nested, Mapping) and isinstance(nested.get("outcome"), str):
-            return str(nested["outcome"])
-        return None
-    # FastMCP returns ToolResult from call_next; the receipt lives in
-    # structured_content, so the bare envelope must never read as "no receipt".
-    structured = getattr(result, "structured_content", None)
-    if isinstance(structured, Mapping):
-        found = _extract_outcome(structured)
-        if found is not None:
-            return found
-    attribute = getattr(result, "outcome", None)
-    return attribute if isinstance(attribute, str) else None
+        sources: list[Mapping[str, Any]] = [result]
+        envelope = None
+    else:
+        structured = getattr(result, "structured_content", None)
+        sources = [structured] if isinstance(structured, Mapping) else []
+        envelope = result
+    for source in list(sources):
+        error = source.get("error")
+        if isinstance(error, Mapping):
+            sources.append(error)
+    return sources, envelope
+
+
+def _normalize_receipt(result: Any) -> tuple[set[str], bool, bool | None]:
+    """Collect outcomes, unknown flags and the success flag from one receipt."""
+    sources, envelope = _receipt_sources(result)
+    outcomes: set[str] = set()
+    unknown = False
+    success: bool | None = None
+    for source in sources:
+        outcome = source.get("outcome")
+        if isinstance(outcome, str):
+            outcomes.add(outcome)
+        if source.get("unknown_outcome") is True:
+            unknown = True
+        if isinstance(source.get("success"), bool):
+            success = source["success"]
+    if envelope is not None:
+        attribute = getattr(envelope, "outcome", None)
+        if isinstance(attribute, str):
+            outcomes.add(attribute)
+        if getattr(envelope, "unknown_outcome", None) is True:
+            unknown = True
+    return outcomes, unknown, success
 
 
 def _settlement_for_result(result: Any, *, mutation: bool = True) -> str:
     """Map one callback result to a durable settlement decision, failing closed.
 
-    A normal return is not proof of a confirmed physical effect. Only an explicit
-    verified outcome settles a mutation; acceptance receipts (ACK_SCHEDULED),
-    unverified application and unknown/ambiguous outcomes keep replay blocking.
+    A normal return is not proof of a confirmed physical effect. Only one
+    unambiguous, non-contradictory verified outcome settles a mutation; nested
+    unknown flags, conflicting receipts and acceptance/unverified outcomes keep
+    replay blocking.
     """
-    if isinstance(result, Mapping) and result.get("unknown_outcome") is True:
+    outcomes, unknown, success = _normalize_receipt(result)
+    if unknown or len(outcomes) > 1:
         return "unresolved"
-    outcome = _extract_outcome(result)
-    if outcome in VERIFIED_OUTCOMES:
-        return "resolved"
+    outcome = next(iter(outcomes), None)
     if outcome in UNRESOLVED_OUTCOMES:
         return "unresolved"
+    if outcome in VERIFIED_OUTCOMES:
+        if outcome in {"APPLIED_VERIFIED", "NO_CHANGE_VERIFIED"} and success is False:
+            return "unresolved"
+        return "resolved"
     if not mutation:
         return "resolved"
     return "unresolved"

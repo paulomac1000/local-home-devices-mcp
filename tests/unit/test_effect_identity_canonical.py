@@ -125,3 +125,48 @@ def test_fastmcp_toolresult_receipt_is_settled_from_structured_content() -> None
     assert _settlement_for_result(verified) == "resolved"
     assert _settlement_for_result(unresolved) == "unresolved"
     assert _settlement_for_result(bare) == "unresolved"
+
+
+def test_receipt_normalization_handles_conflicts_and_nested_flags() -> None:
+    from fastmcp.tools.base import ToolResult
+
+    # A verified outcome contradicted by an explicit success=false is not proof.
+    assert _settlement_for_result({"success": False, "outcome": "APPLIED_VERIFIED"}) == "unresolved"
+    # Two different outcomes in one receipt are contradictory.
+    assert (
+        _settlement_for_result(
+            {
+                "success": True,
+                "outcome": "APPLIED_VERIFIED",
+                "error": {"outcome": "MUTATION_OUTCOME_UNKNOWN"},
+            }
+        )
+        == "unresolved"
+    )
+    # unknown_outcome nested inside the FastMCP envelope or the error object blocks.
+    assert (
+        _settlement_for_result(
+            ToolResult(structured_content={"success": True, "unknown_outcome": True})
+        )
+        == "unresolved"
+    )
+    assert (
+        _settlement_for_result(
+            {
+                "success": True,
+                "outcome": "APPLIED_VERIFIED",
+                "error": {"unknown_outcome": True},
+            }
+        )
+        == "unresolved"
+    )
+    # A confirmed refusal settles even though success is false.
+    assert (
+        _settlement_for_result({"success": False, "outcome": "REFUSED_NO_MUTATION"}) == "resolved"
+    )
+    assert (
+        _settlement_for_result(
+            ToolResult(structured_content={"success": True, "unknown_outcome": False})
+        )
+        == "unresolved"
+    )
