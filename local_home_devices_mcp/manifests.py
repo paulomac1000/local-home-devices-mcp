@@ -252,6 +252,10 @@ ARTIFACT_READ_MANIFEST: dict[str, Any] = {
     },
 }
 PUBLIC_RESOURCE_COMPONENTS = {"artifact://{artifact_id}": "artifact_read"}
+# Capabilities that persist an artifact and return its identifier. Their
+# publication model is an artifact, and they cannot promise an authoritative
+# read-back reconciliation because the caller may never learn the identifier.
+_ARTIFACT_PUBLISHING = frozenset({"mock_capture_snapshot"})
 
 
 class ManifestError(ValueError):
@@ -592,6 +596,13 @@ def normalize_manifest(name: str, raw: Mapping[str, Any]) -> dict[str, Any]:
         manifest = _canonical_manifest(name, raw)
     if manifest.get("id") != name:
         raise ManifestError(f"{name}: manifest id mismatch")
+    if name in _ARTIFACT_PUBLISHING:
+        manifest["publication"] = {"model": "artifact", "implies_verification": False}
+        manifest["reconciliation"] = {
+            "supported": False,
+            "required_after_ambiguous_dispatch": True,
+            "method": "none",
+        }
     validate_manifest(manifest)
     return manifest
 

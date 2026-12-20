@@ -199,3 +199,16 @@ def test_missing_idempotent_is_rejected_before_upgrade() -> None:
     raw["schema_version"] = 1
     with pytest.raises(ManifestError, match="idempotent"):
         normalize_manifest("mock_get_state", raw)
+
+
+def test_snapshot_creation_declares_artifact_publication_without_fake_reconciliation() -> None:
+    from local_home_devices_mcp.manifests import normalize_manifest
+    from local_home_devices_mcp.mock_runtime import MOCK_MANIFESTS
+
+    manifest = normalize_manifest("mock_capture_snapshot", MOCK_MANIFESTS["mock_capture_snapshot"])
+    assert manifest["publication"] == {"model": "artifact", "implies_verification": False}
+    assert manifest["reconciliation"] == {
+        "supported": False,
+        "required_after_ambiguous_dispatch": True,
+        "method": "none",
+    }
