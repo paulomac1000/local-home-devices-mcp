@@ -451,3 +451,26 @@ def test_reconciliation_requires_the_reconcile_scope_not_a_string_prefix(tmp_pat
                 decision="confirmed-not-applied",
                 evidence_ref="e",
             )
+
+
+def test_restart_between_admission_and_settlement_keeps_replay_blocking(tmp_path: Path) -> None:
+    """A new process reading the same ledger still sees the unresolved effect."""
+    ledger = _ledger(tmp_path)
+    identity = effect_identity("openbk:lamp", "set_power", "9" * 64)
+    _intent(ledger, identity)
+    ledger.mark_dispatched(identity)
+
+    restarted = OperationLedger(ledger.path)
+    assert restarted.blocks_replay(identity) is True
+    with pytest.raises(OperationLedgerError, match="unresolved"):
+        restarted.record_intent(
+            identity,
+            target_id="openbk:lamp",
+            operation="set_power",
+            principal="principal:a",
+            request_id="req_2",
+        )
+
+    restarted.resolve(identity, attempt="req_1")
+    after_settlement = OperationLedger(ledger.path)
+    assert after_settlement.blocks_replay(identity) is False
