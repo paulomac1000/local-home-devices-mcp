@@ -547,9 +547,13 @@ def _upgrade_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
     operation_kind = str(manifest.get("operation_kind", "read"))
     mutation = operation_kind in {"write", "destructive"}
     retryable = bool(manifest.get("retryable", False))
-    idempotent = True if operation_kind == "read" else bool(manifest.get("idempotent", False))
     if operation_kind == "read":
+        if "idempotent" not in manifest:
+            raise ManifestError("read capability manifest is missing the required idempotent field")
+        idempotent = True
         manifest["idempotent"] = True
+    else:
+        idempotent = bool(manifest.get("idempotent", False))
     concurrency = manifest.get("concurrency")
     if isinstance(concurrency, dict) and "queue_limit" not in concurrency:
         manifest["concurrency"] = {**concurrency, "queue_limit": 1}
@@ -637,6 +641,44 @@ def validate_manifest(manifest: Mapping[str, Any]) -> None:
             not isinstance(value, int) or isinstance(value, bool) or value < minimum
         ):
             raise ManifestError(f"concurrency.{optional} is outside canonical bounds")
+    contract_revision = manifest.get("contract_revision")
+    if (
+        not isinstance(contract_revision, int)
+        or isinstance(contract_revision, bool)
+        or contract_revision < 1
+    ):
+        raise ManifestError("contract_revision must be a positive integer")
+    idempotency = manifest.get("idempotency")
+    if (
+        not isinstance(idempotency, Mapping)
+        or idempotency.get("mode") not in {"intrinsic", "keyed", "none"}
+        or idempotency.get("scope") not in {"invocation", "target"}
+    ):
+        raise ManifestError("invalid idempotency block")
+    reconciliation = manifest.get("reconciliation")
+    if (
+        not isinstance(reconciliation, Mapping)
+        or not isinstance(reconciliation.get("supported"), bool)
+        or not isinstance(reconciliation.get("required_after_ambiguous_dispatch"), bool)
+        or reconciliation.get("method") not in {"none", "authoritative-read"}
+    ):
+        raise ManifestError("invalid reconciliation block")
+    publication = manifest.get("publication")
+    if (
+        not isinstance(publication, Mapping)
+        or publication.get("model") not in {"none", "artifact"}
+        or not isinstance(publication.get("implies_verification"), bool)
+    ):
+        raise ManifestError("invalid publication block")
+    if not isinstance(manifest.get("result_bounded"), bool):
+        raise ManifestError("result_bounded must be a boolean")
+    runtime_identity = manifest.get("runtime_identity")
+    if (
+        not isinstance(runtime_identity, Mapping)
+        or not isinstance(runtime_identity.get("supported"), bool)
+        or not isinstance(runtime_identity.get("level"), str)
+    ):
+        raise ManifestError("invalid runtime_identity block")
     maximum = manifest["max_response_bytes"]
     if not isinstance(maximum, int) or isinstance(maximum, bool) or not 1 <= maximum <= 16_777_216:
         raise ManifestError("max_response_bytes is outside canonical bounds")
@@ -646,6 +688,13 @@ def validate_manifest(manifest: Mapping[str, Any]) -> None:
             raise ManifestError("read capability impact must be none")
         if manifest["idempotent"] is not True:
             raise ManifestError("read capability requires idempotent=true")
+        if manifest["idempotency"]["mode"] != "intrinsic":
+            raise ManifestError("read capability requires intrinsic idempotency")
+        if (
+            manifest["reconciliation"]["supported"]
+            or manifest["reconciliation"]["method"] != "none"
+        ):
+            raise ManifestError("read capability cannot advertise reconciliation")
         for flag in (
             "retryable",
             "reversible",

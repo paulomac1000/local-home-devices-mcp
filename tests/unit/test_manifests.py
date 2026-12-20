@@ -159,3 +159,43 @@ def test_hikvision_restart_stays_inactive_when_sidecar_is_enabled(
     manifest = normalize_manifest("hikvision_restart_container", raw("hikvision_restart_container"))
 
     assert manifest["active_state"] == "inactive"
+
+
+def _valid_v2_manifest() -> dict:
+    from copy import deepcopy
+
+    from local_home_devices_mcp.manifests import normalize_manifest
+    from local_home_devices_mcp.mock_runtime import MOCK_MANIFESTS
+
+    return deepcopy(normalize_manifest("mock_get_state", MOCK_MANIFESTS["mock_get_state"]))
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("idempotency", {}),
+        ("reconciliation", None),
+        ("result_bounded", "yes"),
+        ("contract_revision", None),
+        ("publication", {"model": "unknown", "implies_verification": False}),
+        ("runtime_identity", {"supported": "no", "level": "none"}),
+    ],
+)
+def test_v2_blocks_are_validated_semantically(field: str, value: object) -> None:
+    from local_home_devices_mcp.manifests import ManifestError, validate_manifest
+
+    manifest = _valid_v2_manifest()
+    manifest[field] = value
+    with pytest.raises(ManifestError):
+        validate_manifest(manifest)
+
+
+def test_missing_idempotent_is_rejected_before_upgrade() -> None:
+    """A canonical read without idempotent is refused, not silently repaired."""
+    from local_home_devices_mcp.manifests import ManifestError, normalize_manifest
+
+    raw = _valid_v2_manifest()
+    raw.pop("idempotent")
+    raw["schema_version"] = 1
+    with pytest.raises(ManifestError, match="idempotent"):
+        normalize_manifest("mock_get_state", raw)
