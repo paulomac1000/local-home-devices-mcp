@@ -19,6 +19,8 @@ import traceback
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from .authority import DIAGNOSTICS_SCOPE, OperatorAuthority
+
 REFERENCE = re.compile(r"^forensic:([0-9a-f]{32})$")
 _OWNED_NAME = re.compile(r"^[0-9a-f]{32}[.]json$")
 MAX_RECORD_BYTES = 64 * 1024
@@ -133,8 +135,8 @@ class ForensicStore:
             with contextlib.suppress(OSError):
                 stale.unlink()
 
-    def read(self, reference: str, *, authority: str) -> dict[str, object]:
-        if not authority.startswith("operator:"):
+    def read(self, reference: str, *, authority: OperatorAuthority) -> dict[str, object]:
+        if not isinstance(authority, OperatorAuthority) or not authority.allows(DIAGNOSTICS_SCOPE):
             raise ForensicError("forensic detail requires operator authority")
         match = REFERENCE.fullmatch(reference)
         if match is None:

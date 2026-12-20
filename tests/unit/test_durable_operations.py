@@ -13,6 +13,12 @@ from local_home_devices_mcp.durable_operations import (
 )
 
 
+def _reconcile_authority():
+    from local_home_devices_mcp.authority import RECONCILE_SCOPE, OperatorAuthority
+
+    return OperatorAuthority("release-engineer", frozenset({RECONCILE_SCOPE}))
+
+
 def _ledger(tmp_path: Path) -> OperationLedger:
     return OperationLedger(tmp_path / "ops" / "operations.json")
 
@@ -129,7 +135,7 @@ def test_authorized_reconciliation_unblocks(tmp_path: Path) -> None:
     ledger.mark_unresolved(identity)
     ledger.reconcile(
         identity,
-        authority="operator:release-engineer",
+        authority=_reconcile_authority(),
         decision="confirmed-applied",
         evidence_ref="device-readback:lamp=on",
     )
@@ -146,7 +152,7 @@ def test_reconciled_effect_is_immutable(tmp_path: Path) -> None:
     _intent(ledger, identity)
     ledger.reconcile(
         identity,
-        authority="operator:a",
+        authority=_reconcile_authority(),
         decision="confirmed-not-applied",
         evidence_ref="e",
     )
@@ -384,7 +390,7 @@ def test_late_attempt_cannot_settle_a_newer_attempt(tmp_path: Path) -> None:
     )
     ledger.reconcile(
         identity,
-        authority="operator:alice",
+        authority=_reconcile_authority(),
         decision="confirmed-not-applied",
         evidence_ref="ev_1",
     )
@@ -405,3 +411,43 @@ def test_late_attempt_cannot_settle_a_newer_attempt(tmp_path: Path) -> None:
     ledger.resolve(identity, attempt="attempt-b")
     record = ledger.get(identity)
     assert record is not None and record.state == "resolved"
+
+
+def test_missing_ledger_after_initialization_is_refused(tmp_path: Path) -> None:
+    """A ledger deleted after initialisation must not read as an empty state."""
+    ledger = _ledger(tmp_path)
+    identity = effect_identity("openbk:lamp", "set_power", "e" * 64)
+    _intent(ledger, identity)
+    ledger.resolve(identity)
+
+    ledger.path.unlink()
+    with pytest.raises(OperationLedgerError, match="missing after it was initialized"):
+        ledger.blocks_replay(identity)
+    with pytest.raises(OperationLedgerError, match="missing after it was initialized"):
+        ledger.record_intent(
+            identity,
+            target_id="openbk:lamp",
+            operation="set_power",
+            principal="principal:a",
+            request_id="req_2",
+        )
+
+
+def test_reconciliation_requires_the_reconcile_scope_not_a_string_prefix(tmp_path: Path) -> None:
+    from local_home_devices_mcp.authority import DIAGNOSTICS_SCOPE, OperatorAuthority
+
+    ledger = _ledger(tmp_path)
+    identity = effect_identity("openbk:lamp", "set_power", "f" * 64)
+    _intent(ledger, identity)
+
+    for authority in (
+        "operator:release-engineer",
+        OperatorAuthority("alice", frozenset({DIAGNOSTICS_SCOPE})),
+    ):
+        with pytest.raises(OperationLedgerError, match="operator authority"):
+            ledger.reconcile(
+                identity,
+                authority=authority,  # type: ignore[arg-type]
+                decision="confirmed-not-applied",
+                evidence_ref="e",
+            )

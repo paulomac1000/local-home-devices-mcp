@@ -12,6 +12,12 @@ from local_home_devices_mcp.composition import PublicInvocationError
 from local_home_devices_mcp.forensics import ForensicError, ForensicStore
 
 
+def _diagnostics_authority():
+    from local_home_devices_mcp.authority import DIAGNOSTICS_SCOPE, OperatorAuthority
+
+    return OperatorAuthority("release-engineer", frozenset({DIAGNOSTICS_SCOPE}))
+
+
 def _store(tmp_path: Path, **kwargs: object) -> ForensicStore:
     return ForensicStore(tmp_path / "forensic", **kwargs)  # type: ignore[arg-type]
 
@@ -30,7 +36,7 @@ def test_capture_preserves_cause_and_stack(tmp_path: Path) -> None:
     store = _store(tmp_path)
     ref = store.capture(_failure(), operation_id="op_1", target_id="openbk:lamp")
     assert ref is not None and ref.startswith("forensic:")
-    record = store.read(ref, authority="operator:release-engineer")
+    record = store.read(ref, authority=_diagnostics_authority())
     assert record["exception_type"] == "RuntimeError"
     causes = record["causes"]
     assert isinstance(causes, list) and any("ValueError" in str(cause) for cause in causes)
@@ -40,7 +46,7 @@ def test_capture_preserves_cause_and_stack(tmp_path: Path) -> None:
 def test_authorized_read_returns_record(tmp_path: Path) -> None:
     store = _store(tmp_path)
     ref = store.capture(_failure(), operation_id="op_1")
-    assert store.read(ref, authority="operator:a")["operation_id"] == "op_1"  # type: ignore[arg-type]
+    assert store.read(ref, authority=_diagnostics_authority())["operation_id"] == "op_1"  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("authority", ["", "principal:a", "model", "operator", "Operator:a"])
@@ -55,7 +61,7 @@ def test_unauthorized_read_is_refused(tmp_path: Path, authority: str) -> None:
 def test_invalid_reference_is_refused(tmp_path: Path) -> None:
     store = _store(tmp_path)
     with pytest.raises(ForensicError, match="not valid"):
-        store.read("forensic:../../etc/passwd", authority="operator:a")
+        store.read("forensic:../../etc/passwd", authority=_diagnostics_authority())
 
 
 def test_symlink_reference_is_refused(tmp_path: Path) -> None:
@@ -67,7 +73,7 @@ def test_symlink_reference_is_refused(tmp_path: Path) -> None:
     ref_id = "0" * 32
     (root / f"{ref_id}.json").symlink_to(outside)
     with pytest.raises(ForensicError, match="symlink"):
-        store.read(f"forensic:{ref_id}", authority="operator:a")
+        store.read(f"forensic:{ref_id}", authority=_diagnostics_authority())
 
 
 def test_oversized_record_is_truncated(tmp_path: Path) -> None:
@@ -75,7 +81,7 @@ def test_oversized_record_is_truncated(tmp_path: Path) -> None:
     exc = RuntimeError("x" * 5000)
     ref = store.capture(exc, operation_id="op_1")
     assert ref is not None
-    record = store.read(ref, authority="operator:a")
+    record = store.read(ref, authority=_diagnostics_authority())
     assert record.get("truncated") is True
     assert len(json.dumps(record).encode()) <= 4096
 
@@ -94,7 +100,7 @@ def test_purge_removes_expired_records(tmp_path: Path) -> None:
     removed = store.purge_expired(now=datetime.now(UTC) + timedelta(days=8))
     assert removed == 1
     with pytest.raises(ForensicError):
-        store.read(ref, authority="operator:a")
+        store.read(ref, authority=_diagnostics_authority())
 
 
 def test_purge_never_touches_durable_operation_state(tmp_path: Path) -> None:

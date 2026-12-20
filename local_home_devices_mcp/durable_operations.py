@@ -23,6 +23,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from .authority import RECONCILE_SCOPE, OperatorAuthority
+
 LEDGER_VERSION = 1
 LOCK_TIMEOUT_SECONDS = 2.0
 MAX_ENTRIES = 10_000
@@ -71,6 +73,7 @@ class OperationLedger:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self.lock_path = self.path.with_suffix(self.path.suffix + ".lock")
+        self.initialized_path = self.path.with_name(self.path.name + ".initialized")
 
     # -- plumbing ---------------------------------------------------------
     @contextlib.contextmanager
@@ -110,6 +113,11 @@ class OperationLedger:
         try:
             raw = self.path.read_bytes()
         except FileNotFoundError:
+            if self.initialized_path.exists():
+                raise OperationLedgerError(
+                    "operation ledger is missing after it was initialized; "
+                    "refusing to treat it as empty"
+                ) from None
             return {}
         except OSError as exc:
             raise OperationLedgerError(f"operation ledger is unreadable: {exc}") from exc
@@ -167,6 +175,11 @@ class OperationLedger:
                     handle.flush()
                     os.fsync(handle.fileno())
                 os.replace(temporary, self.path)
+                if not self.initialized_path.exists():
+                    marker = os.open(
+                        self.initialized_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+                    )
+                    os.close(marker)
                 directory = os.open(self.path.parent, os.O_RDONLY)
                 try:
                     os.fsync(directory)
@@ -292,12 +305,12 @@ class OperationLedger:
         self,
         identity: str,
         *,
-        authority: str,
+        authority: OperatorAuthority,
         decision: str,
         evidence_ref: str,
     ) -> None:
-        """Authorized reconciliation: only the operator principal may decide."""
-        if not authority or not authority.startswith("operator:"):
+        """Authorized reconciliation: only a scoped operator authority may decide."""
+        if not isinstance(authority, OperatorAuthority) or not authority.allows(RECONCILE_SCOPE):
             raise OperationLedgerError("reconciliation requires explicit operator authority")
         if decision not in {"confirmed-applied", "confirmed-not-applied"}:
             raise OperationLedgerError("reconciliation decision is not supported")
@@ -309,7 +322,7 @@ class OperationLedger:
             entry["state"] = "reconciled"
             entry["updated_at"] = datetime.now(UTC).isoformat()
             entry["reconciliation"] = {
-                "authority": authority,
+                "authority": authority.subject,
                 "decision": decision,
                 "evidence_ref": evidence_ref,
                 "at": datetime.now(UTC).isoformat(),
