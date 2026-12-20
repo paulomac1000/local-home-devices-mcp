@@ -300,6 +300,7 @@ def _settle_abandoned_admission(
         with context.dispatch_lock:
             if context.mutation_dispatched or context.mutation_dispatch_tracked:
                 return
+
     def _finish() -> None:
         with contextlib.suppress(OperationLedgerError):
             ledger.resolve(identity)
