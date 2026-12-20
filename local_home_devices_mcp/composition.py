@@ -284,33 +284,28 @@ def _require_replay_protection(settings: Settings, operation_kind: str) -> None:
     )
 
 
-def _settle_abandoned_admission(
-    task: asyncio.Task[tuple[OperationLedger | None, str | None]],
+async def _settle_abandoned_admission(
+    worker: asyncio.Task[tuple[OperationLedger | None, str | None]],
     context: InvocationContext | None,
 ) -> None:
-    """A cancelled invocation never dispatched; release the intent it reserved."""
-    if task.cancelled():
+    """Wait for the owned admission worker and release the intent it reserved.
+
+    The whole responsibility (waiting for the worker and settling) is one
+    completion task; leases are held until it finishes, and the intent is
+    resolved only when no dispatch could have happened.
+    """
+    try:
+        ledger, identity = await worker
+    except BaseException:
         return
-    if task.exception() is not None:
-        return
-    ledger, identity = task.result()
     if ledger is None or identity is None:
         return
     if context is not None:
         with context.dispatch_lock:
             if context.mutation_dispatched or context.mutation_dispatch_tracked:
                 return
-
-    def _finish() -> None:
-        with contextlib.suppress(OperationLedgerError):
-            ledger.resolve(identity)
-        if context is not None and context.ownership.completion is task:
-            context.ownership.completion = None
-
-    try:
-        asyncio.get_running_loop().create_task(asyncio.to_thread(_finish))
-    except RuntimeError:
-        _finish()
+    with contextlib.suppress(OperationLedgerError):
+        await asyncio.to_thread(ledger.resolve, identity)
 
 
 def _effect_identity_for(
@@ -517,14 +512,15 @@ async def _invoke_public_component[T](
             if context is not None:
                 context.ownership.completion = None
         except asyncio.CancelledError:
+            settle = asyncio.create_task(_settle_abandoned_admission(worker, context))
+            if context is not None:
+                context.ownership.completion = settle
 
-            def _on_done(
-                task: asyncio.Task[tuple[OperationLedger | None, str | None]],
-                ctx: InvocationContext | None = context,
-            ) -> None:
-                _settle_abandoned_admission(task, ctx)
+            def _clear(task: asyncio.Task[None], ctx: InvocationContext | None = context) -> None:
+                if ctx is not None and ctx.ownership.completion is task:
+                    ctx.ownership.completion = None
 
-            worker.add_done_callback(_on_done)
+            settle.add_done_callback(_clear)
             raise
 
     async def _release_admission() -> None:

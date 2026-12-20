@@ -998,3 +998,71 @@ async def test_failed_grant_consumption_releases_the_admitted_reservation(tmp_pa
             pytest.fail("the guard must not yield when consumption fails")
 
     assert order == ["admission", "consume", "release"]
+
+
+@pytest.mark.asyncio
+async def test_permits_wait_for_admission_and_settlement_worker(tmp_path, monkeypatch) -> None:
+    """Ownership spans admission and its settlement; leases release only after both."""
+    import asyncio
+    import threading
+
+    from local_home_devices_mcp import composition
+    from local_home_devices_mcp.durable_operations import OperationLedger
+
+    ledger_path = tmp_path / "ops.json"
+    monkeypatch.setenv("MCP_OPERATION_LEDGER_PATH", str(ledger_path))
+    runtime = gate(write_enabled=True)
+    worker_started = threading.Event()
+    release_worker = threading.Event()
+
+    def slow_admission(*args, **kwargs):
+        worker_started.set()
+        release_worker.wait(5)
+        ledger = OperationLedger(ledger_path)
+        identity = composition._effect_identity_for(
+            "mock_set_power", "dev_mock_light", {"identifier": "dev_mock_light", "power": True}
+        )
+        ledger.record_intent(
+            identity,
+            target_id="dev_mock_light",
+            operation="mock_set_power",
+            principal="power",
+            request_id="req_1",
+        )
+        return ledger, identity
+
+    monkeypatch.setattr(composition, "_guard_operation_state", slow_admission)
+
+    async def callback() -> None:
+        pytest.fail("a cancelled invocation must not dispatch")
+
+    task = asyncio.create_task(
+        composition._invoke_public_component(
+            runtime,
+            runtime.settings,
+            "mock_set_power",
+            {"identifier": "dev_mock_light", "power": True},
+            POWER_WRITER,
+            callback,
+        )
+    )
+    await asyncio.to_thread(worker_started.wait, 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # The admission worker is still running: its permit must still be held.
+    assert runtime.concurrency.entry_count == 1
+    release_worker.set()
+    for _ in range(100):
+        if runtime.concurrency.entry_count == 0:
+            break
+        await asyncio.sleep(0.01)
+    assert runtime.concurrency.entry_count == 0
+
+    ledger = OperationLedger(ledger_path)
+    identity = composition._effect_identity_for(
+        "mock_set_power", "dev_mock_light", {"identifier": "dev_mock_light", "power": True}
+    )
+    record = ledger.get(identity)
+    assert record is not None and record.blocks_replay is False
