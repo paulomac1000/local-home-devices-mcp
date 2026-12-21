@@ -40,5 +40,5 @@ def test_fastmcp_security_floor_and_v3_visibility_api():
 def test_major_version_and_ai_skills_diagnostic_pin():
     project = Path("pyproject.toml").read_text(encoding="utf-8")
     workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
-    assert 'version = "2.0.0"' in project
+    assert 'version = "2.1.0"' in project
     assert "AI_SKILLS_REVISION: a94d46f13f5ce4b91c1ec43d61211f0045073a70" in workflow

@@ -361,7 +361,7 @@ jobs:
       - name: Assemble evidence workspace
         run: |
           mkdir -p evidence/dist evidence/executions
-          cp wheel-artifact/dist/local_home_devices_mcp-2.0.0-py3-none-any.whl evidence/dist/
+          cp wheel-artifact/dist/local_home_devices_mcp-2.1.0-py3-none-any.whl evidence/dist/
           cp image-artifact/image.tar.gz evidence/image.tar.gz
           cp test-evidence/evidence/executions/test.json evidence/executions/test.json
           cp wheel-artifact/evidence/executions/wheel.json evidence/executions/wheel.json
@@ -376,7 +376,7 @@ jobs:
           python scripts/privacy_gate.py \
             --paths pytest-results.xml \
             --roots evidence \
-            --allow-binary evidence/image.tar.gz evidence/dist/local_home_devices_mcp-2.0.0-py3-none-any.whl
+            --allow-binary evidence/image.tar.gz evidence/dist/local_home_devices_mcp-2.1.0-py3-none-any.whl
       - name: Write canonical evidence reports
         env:
           GITHUB_TOKEN: ${{ github.token }}

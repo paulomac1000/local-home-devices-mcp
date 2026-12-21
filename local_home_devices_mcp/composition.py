@@ -95,7 +95,7 @@ def package_version() -> str:
     try:
         return version("local-home-devices-mcp")
     except PackageNotFoundError:
-        return "2.0.0"
+        return "2.1.0"
 
 
 def _build_auth(settings: Settings) -> Any | None:

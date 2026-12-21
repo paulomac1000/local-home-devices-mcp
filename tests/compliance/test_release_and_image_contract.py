@@ -56,7 +56,7 @@ def test_container_installs_only_from_hash_locked_wheelhouse() -> None:
 
 def test_major_version_matches_breaking_contract() -> None:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert project["project"]["version"] == "2.0.0"
+    assert project["project"]["version"] == "2.1.0"
 
 
 def test_release_uses_quarantine_digest_and_non_executing_publisher() -> None:

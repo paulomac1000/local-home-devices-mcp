@@ -245,13 +245,13 @@ profiles:
     result_files:
     - pytest-results.xml
   - kind: artifact
-    subject: local_home_devices_mcp-2.0.0-py3-none-any.whl
+    subject: local_home_devices_mcp-2.1.0-py3-none-any.whl
     execution_id: wheel
     selectors:
     - tests.compliance.test_exact_wheel_smoke::test_exact_wheel_official_client*
     result_files:
     - wheel-artifact-junit.xml
-    content_path: evidence/dist/local_home_devices_mcp-2.0.0-py3-none-any.whl
+    content_path: evidence/dist/local_home_devices_mcp-2.1.0-py3-none-any.whl
     commands:
     - python -m pytest tests/compliance/test_exact_wheel_smoke.py --junitxml=wheel-artifact-junit.xml
       -q
@@ -270,28 +270,56 @@ profiles:
     subject: mcp.failure.contract
     execution_id: test
     selectors:
-    - tests.compliance.test_legacy_results::*
-    - tests.unit.test_forensic_boundary::*
+    - tests.compliance.test_legacy_results::test_legacy_success_becomes_typed_data
+    - tests.compliance.test_legacy_results::test_legacy_failure_becomes_exception
+    - tests.compliance.test_legacy_results::test_legacy_result_passthrough_and_default_failure
+    - tests.compliance.test_legacy_results.TestCanonicalPilotOutcomeNormalization::test_recognized_outcomes_returned_structured
+    - tests.unit.test_forensic_boundary::test_public_error_exposes_only_opaque_reference
+    - tests.unit.test_forensic_boundary::test_unavailable_storage_does_not_change_failure_semantics
     result_files:
     - pytest-results.xml
   - kind: rule
     subject: mcp.idempotency.unresolved-blocking
     execution_id: test
     selectors:
-    - tests.unit.test_durable_operations::*
+    - tests.unit.test_durable_operations::test_intent_blocks_replay
+    - tests.unit.test_durable_operations::test_new_grant_cannot_bypass
+    - tests.unit.test_durable_operations::test_new_request_id_cannot_bypass
+    - tests.unit.test_durable_operations::test_restart_preserves_blockade
+    - tests.unit.test_durable_operations::test_malformed_entry_state_is_refused_not_treated_as_nonblocking
+    - tests.unit.test_durable_operations::test_missing_ledger_after_initialization_is_refused
+    - tests.unit.test_durable_operations::test_boundary_guard_blocks_replay_before_io
+    - tests.unit.test_effect_identity_canonical::test_grant_rotation_cannot_replay_effect
+    - tests.unit.test_effect_identity_canonical::test_ambiguous_receipt_keeps_effect_blocking
+    - tests.unit.test_policy::test_durable_admission_refusal_does_not_consume_the_pilot_grant
+    - tests.unit.test_policy::test_cancelled_admission_worker_still_releases_its_reservation
+    - tests.unit.test_policy::test_permits_wait_for_admission_and_settlement_worker
+    - tests.unit.test_policy::test_preflight_timeout_releases_the_reserved_intent
     result_files:
     - pytest-results.xml
   - kind: rule
     subject: mcp.identity.operation-separation
     execution_id: test
     selectors:
-    - tests.unit.test_operation_identity::*
+    - tests.unit.test_operation_identity::test_independent_operations_have_distinct_operation_ids
+    - tests.unit.test_operation_identity::test_retry_keeps_logical_operation_and_idempotency
+    - tests.unit.test_operation_identity::test_request_id_does_not_change_idempotency
+    - tests.unit.test_operation_identity::test_model_supplied_identity_is_not_trusted
+    - tests.unit.test_operation_identity::test_operation_identity_is_deterministic_across_restart
+    - tests.unit.test_effect_identity_canonical::test_metadata_does_not_change_identity
+    - tests.unit.test_effect_identity_canonical::test_distinct_effects_stay_distinct
+    - tests.unit.test_effect_identity_canonical::test_identifier_alias_for_the_same_bound_target_shares_identity
     result_files:
     - pytest-results.xml
   - kind: rule
     subject: mcp.diagnostics.exception-preservation
     execution_id: test
     selectors:
-    - tests.unit.test_forensic_boundary::*
+    - tests.unit.test_forensic_boundary::test_capture_preserves_cause_and_stack
+    - tests.unit.test_forensic_boundary::test_hostile_exception_str_never_escapes_capture
+    - tests.unit.test_forensic_boundary::test_public_error_exposes_only_opaque_reference
+    - tests.unit.test_forensic_boundary::test_unauthorized_read_is_refused
+    - tests.unit.test_forensic_boundary::test_reference_does_not_leak_path_or_payload
+    - tests.unit.test_forensic_boundary::test_capacity_never_evicts_non_forensic_files_in_the_same_root
     result_files:
     - pytest-results.xml
