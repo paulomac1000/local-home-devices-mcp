@@ -35,8 +35,10 @@ jobs:
       # contains the quarantine username (a registered secret), and GitHub
       # masks/drops such outputs ("Skip output ... may contain secret").
       # The publisher composes the ref from repository variables + revision.
-      quarantine_digest: ${{ steps.quarantine.outputs.digest }}
       notes_sha256: ${{ steps.notes.outputs.notes_sha256 }}
+      ci_run_id: ${{ steps.ci.outputs.run_id }}
+      artifact_id: ${{ steps.artifact.outputs.artifact_id }}
+      content_digest: ${{ steps.content.outputs.digest }}
     steps:
       - name: Check out source only in unprivileged validation job
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -171,6 +173,29 @@ jobs:
             -e MCP_MOCK_MODE=1 -e MCP_TRANSPORT=stdio \
             -e ENABLE_WRITE_OPERATIONS=1 \
             "local-home-devices-mcp:$REVISION" --mock-self-test
+      - name: Resolve the CI image artifact id
+        id: artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ steps.ci.outputs.run_id }}
+          REVISION: ${{ steps.release.outputs.revision }}
+        run: |
+          set -euo pipefail
+          ARTIFACT_ID="$(gh api \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" \
+            --jq ".artifacts[] | select(.name == \"image-$REVISION\") | .id" | head -n 1)"
+          test -n "$ARTIFACT_ID" && test "$ARTIFACT_ID" != "null"
+          echo "artifact_id=$ARTIFACT_ID" >> "$GITHUB_OUTPUT"
+      - name: Compute the exact image content digest
+        id: content
+        env:
+          REVISION: ${{ steps.release.outputs.revision }}
+        run: |
+          set -euo pipefail
+          digest="sha256:$(sha256sum image.tar.gz | cut -d' ' -f1)"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
       - name: Validate isolated quarantine registry configuration
         env:
           QUARANTINE_REGISTRY: ${{ vars.MCP_QUARANTINE_REGISTRY }}
@@ -194,72 +219,87 @@ jobs:
           fi
           test "${QUARANTINE_REPOSITORY,,}" != "${PRODUCTION_REPOSITORY,,}"
           echo "quarantine target: ${QUARANTINE_REGISTRY}/${QUARANTINE_REPOSITORY}"
-      - name: Resolve the CI image artifact id
-        id: artifact
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ steps.ci.outputs.run_id }}
-          REVISION: ${{ steps.release.outputs.revision }}
-        run: |
-          set -euo pipefail
-          ARTIFACT_ID="$(gh api \
-            "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" \
-            --jq ".artifacts[] | select(.name == \"image-$REVISION\") | .id" | head -n 1)"
-          test -n "$ARTIFACT_ID" && test "$ARTIFACT_ID" != "null"
-          echo "artifact_id=$ARTIFACT_ID" >> "$GITHUB_OUTPUT"
-      - name: Compute the exact image content digest
-        id: content
-        env:
-          REVISION: ${{ steps.release.outputs.revision }}
-        run: |
-          set -euo pipefail
-          digest="sha256:$(sha256sum image.tar.gz | cut -d' ' -f1)"
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
-      - name: Dispatch the restricted quarantine writer
+  orchestrate:
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      quarantine_digest: ${{ steps.writer.outputs.registry_digest }}
+      writer_run_id: ${{ steps.writer.outputs.writer_run_id }}
+    steps:
+      # Trusted orchestration only: this job never checks out or executes
+      # candidate code; it dispatches the pinned writer and verifies its
+      # receipt with the minimal cross-repository dispatch authority.
+      - name: Dispatch the pinned quarantine writer
         id: dispatch
         env:
           GH_TOKEN: ${{ secrets.MCP_WRITER_TOKEN }}
           WRITER_REPOSITORY: paulomac1000/local-home-devices-mcp-execution
-          REVISION: ${{ steps.release.outputs.revision }}
-          RUN_ID: ${{ steps.ci.outputs.run_id }}
-          ARTIFACT_ID: ${{ steps.artifact.outputs.artifact_id }}
-          CONTENT_DIGEST: ${{ steps.content.outputs.digest }}
+          WRITER_REVISION: 13f7d168d2aaf8967191f1e2af7c86f10edffe94
+          REVISION: ${{ needs.validate.outputs.revision }}
+          RUN_ID: ${{ needs.validate.outputs.ci_run_id }}
+          ARTIFACT_ID: ${{ needs.validate.outputs.artifact_id }}
+          CONTENT_DIGEST: ${{ needs.validate.outputs.content_digest }}
         run: |
           set -euo pipefail
-          echo "dispatch_ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-          gh api -X POST \
-            "repos/$WRITER_REPOSITORY/actions/workflows/quarantine-writer.yml/dispatches" \
-            -f ref=main \
-            -F revision="$REVISION" \
-            -F run_id="$RUN_ID" \
-            -F artifact_id="$ARTIFACT_ID" \
-            -F content_digest="$CONTENT_DIGEST"
+          payload="$(python - <<'PIN'
+          import json, os
+
+          print(json.dumps({
+              "ref": os.environ["WRITER_REVISION"],
+              "inputs": {
+                  "revision": os.environ["REVISION"],
+                  "run_id": os.environ["RUN_ID"],
+                  "artifact_id": os.environ["ARTIFACT_ID"],
+                  "content_digest": os.environ["CONTENT_DIGEST"],
+              },
+          }))
+          PIN
+          )"
+          printf '%s' "$payload" > dispatch.json
+          response="$(gh api \
+            --header 'X-GitHub-Api-Version: 2026-03-10' \
+            -X POST "repos/$WRITER_REPOSITORY/actions/workflows/quarantine-writer.yml/dispatches" \
+            --input dispatch.json)"
+          echo "$response" > dispatch-response.json
+          python - dispatch-response.json <<'PIN'
+          import json, os, sys
+
+          document = json.load(open(sys.argv[1], encoding="utf-8")) if os.path.getsize(sys.argv[1]) else {}
+          run_id = document.get("run_id") or document.get("id")
+          if run_id:
+              print(f"writer_run_id={run_id}")
+          PIN
+          if [ -f "$GITHUB_OUTPUT" ] && grep -q writer_run_id "$GITHUB_OUTPUT"; then
+            exit 0
+          fi
+          # Response carried no run id: bounded reconciliation by immutable
+          # head SHA and creation window, verified later against the receipt.
+          created_after="$(python -c 'import datetime,sys;print((datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ"))')"
+          WRITER_RUN_ID="$(gh api \
+            "repos/$WRITER_REPOSITORY/actions/workflows/quarantine-writer.yml/runs?created=>$created_after&event=workflow_dispatch&per_page=20" \
+            --jq "[.workflow_runs[] | select(.head_sha == \"$WRITER_REVISION\")][0].id")"
+          test -n "$WRITER_RUN_ID" && test "$WRITER_RUN_ID" != "null"
+          echo "writer_run_id=$WRITER_RUN_ID" >> "$GITHUB_OUTPUT"
       - name: Wait for the writer and verify its transfer receipt
-        id: quarantine
+        id: writer
         env:
           GH_TOKEN: ${{ secrets.MCP_WRITER_TOKEN }}
           WRITER_REPOSITORY: paulomac1000/local-home-devices-mcp-execution
-          WRITER_WORKFLOW_REVISION: 74da56b40be656d8f480b5145c5b5df938d4e553
-          REVISION: ${{ steps.release.outputs.revision }}
-          RUN_ID: ${{ steps.ci.outputs.run_id }}
-          ARTIFACT_ID: ${{ steps.artifact.outputs.artifact_id }}
-          CONTENT_DIGEST: ${{ steps.content.outputs.digest }}
-          DISPATCH_TS: ${{ steps.dispatch.outputs.dispatch_ts }}
-          QUARANTINE_REGISTRY: ${{ vars.MCP_QUARANTINE_REGISTRY }}
-          QUARANTINE_REPOSITORY: ${{ vars.MCP_QUARANTINE_REPOSITORY }}
+          WRITER_REVISION: 13f7d168d2aaf8967191f1e2af7c86f10edffe94
+          REVISION: ${{ needs.validate.outputs.revision }}
+          RUN_ID: ${{ needs.validate.outputs.ci_run_id }}
+          ARTIFACT_ID: ${{ needs.validate.outputs.artifact_id }}
+          CONTENT_DIGEST: ${{ needs.validate.outputs.content_digest }}
+          WRITER_RUN_ID: ${{ steps.dispatch.outputs.writer_run_id }}
         run: |
           set -euo pipefail
-          sleep 10
-          WRITER_RUN_ID="$(gh api \
-            "repos/$WRITER_REPOSITORY/actions/workflows/quarantine-writer.yml/runs?created=>=$DISPATCH_TS&event=workflow_dispatch&per_page=10" \
-            --jq '[.workflow_runs[] | select(.head_sha == env.WRITER_WORKFLOW_REVISION)][0].id')"
           test -n "$WRITER_RUN_ID" && test "$WRITER_RUN_ID" != "null"
           timeout 20m gh run watch "$WRITER_RUN_ID" -R "$WRITER_REPOSITORY" --exit-status --interval 15
           gh run download "$WRITER_RUN_ID" -R "$WRITER_REPOSITORY" \
             -n "quarantine-write-receipt-$REVISION" -D writer-receipt
           python - writer-receipt/quarantine-write-receipt.json <<'PIN'
-          import json, os, sys
+          import json, os, re, sys
 
           receipt = json.load(open(sys.argv[1], encoding="utf-8"))
           expected = {
@@ -268,33 +308,38 @@ jobs:
               "candidate_artifact_id": os.environ["ARTIFACT_ID"],
               "image_content_digest": os.environ["CONTENT_DIGEST"],
               "writer_repository": os.environ["WRITER_REPOSITORY"],
-              "writer_workflow_revision": os.environ["WRITER_WORKFLOW_REVISION"],
+              "writer_workflow_revision": os.environ["WRITER_REVISION"],
+              "writer_run_id": os.environ["WRITER_RUN_ID"],
+              "writer_run_attempt": "1",
               "quarantine_repository": "paulomac1000/local-home-devices-mcp-quarantine",
           }
           mismatched = {key: (receipt.get(key), value) for key, value in expected.items()
                         if receipt.get(key) != value}
           if mismatched:
               raise SystemExit(f"WRITER_RECEIPT_MISMATCH: {mismatched}")
-          registry_digest = receipt.get("quarantine_registry_digest")
-          if not isinstance(registry_digest, str) or len(registry_digest) != 71 \
-                  or not registry_digest.startswith("sha256:"):
+          registry_digest = receipt.get("quarantine_registry_digest", "")
+          if not re.fullmatch(r"sha256:[0-9a-f]{64}", registry_digest):
               raise SystemExit(f"WRITER_RECEIPT_DIGEST_INVALID: {registry_digest!r}")
-          print(f"REGISTRY_DIGEST={registry_digest}")
+          print(f"registry_digest={registry_digest}")
           PIN
           registry_digest="$(python -c 'import json,sys;print(json.load(open("writer-receipt/quarantine-write-receipt.json"))["quarantine_registry_digest"])')"
-          quarantine_ref="$QUARANTINE_REGISTRY/$QUARANTINE_REPOSITORY:sha-$REVISION"
-          echo "ref=$quarantine_ref" >> "$GITHUB_OUTPUT"
-          echo "digest=$registry_digest" >> "$GITHUB_OUTPUT"
+          echo "registry_digest=$registry_digest" >> "$GITHUB_OUTPUT"
+
+  verify-quarantine:
+    needs: [validate, orchestrate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
       - name: Log in read-only to the quarantine registry
         uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4
         with:
           registry: ${{ vars.MCP_QUARANTINE_REGISTRY }}
           username: ${{ secrets.MCP_QUARANTINE_READ_USERNAME }}
           password: ${{ secrets.MCP_QUARANTINE_READ_TOKEN }}
-      - name: Smoke-test exact quarantined registry digest
+      - name: Smoke-test the exact quarantined image (read-only authority)
         env:
-          QUARANTINE_REF: ${{ steps.quarantine.outputs.ref }}
-          QUARANTINE_DIGEST: ${{ steps.quarantine.outputs.digest }}
+          QUARANTINE_REF: ${{ vars.MCP_QUARANTINE_REGISTRY }}/${{ vars.MCP_QUARANTINE_REPOSITORY }}:sha-${{ needs.validate.outputs.revision }}
+          QUARANTINE_DIGEST: ${{ needs.orchestrate.outputs.quarantine_digest }}
         run: |
           set -euo pipefail
           source_ref="${QUARANTINE_REF%:*}@$QUARANTINE_DIGEST"
@@ -305,7 +350,7 @@ jobs:
             "$source_ref" --mock-self-test
 
   publish:
-    needs: validate
+    needs: [validate, orchestrate, verify-quarantine]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: release
