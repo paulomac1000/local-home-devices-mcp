@@ -12,7 +12,7 @@ verification: Run candidate-local diagnostics, then bind external provider evide
 
 ## Answer
 
-This branch is a candidate adoption of `mcp-server-architect` 1.2.0 from ai-skills revision `cf8db784abe9a844c6fef406fa2bcd658e77357c`. The application package is 2.0.0 because the migration removes transports and changes public target-selection, response, and retry semantics.
+This branch is a candidate adoption of `mcp-server-architect` 1.2.0 from ai-skills revision `a94d46f13f5ce4b91c1ec43d61211f0045073a70`. The application package is 2.0.0 because the migration removes transports and changes public target-selection, response, and retry semantics.
 
 It does **not** claim an approved maturity level. The repository-controlled CI workflow is useful diagnostic evidence but cannot approve the same candidate tree that controls the verifier pin and workflow definition.
 

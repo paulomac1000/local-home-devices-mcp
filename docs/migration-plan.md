@@ -22,7 +22,7 @@ verification: Run candidate CI for the exact revision, inspect immutable artifac
 - principal-owned artifact resource with symlink-root policy, quota, expiry, and integrity;
 - dependency-aware readiness;
 - exact wheel/image CI and isolated-quarantine digest promotion design;
-- ai-skills candidate diagnostic pin updated to `cf8db784abe9a844c6fef406fa2bcd658e77357c`.
+- ai-skills candidate diagnostic pin updated to `a94d46f13f5ce4b91c1ec43d61211f0045073a70`.
 
 ## Deferred / requires external or physical evidence
 
