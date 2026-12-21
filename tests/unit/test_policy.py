@@ -1122,3 +1122,61 @@ def _canonical_identity() -> str:
     return _effect_identity_for(
         "mock_set_power", "dev_mock_light", {"identifier": "dev_mock_light", "power": True}
     )
+
+
+@pytest.mark.asyncio
+async def test_late_worker_completion_releases_ownership_but_stays_blocking(
+    tmp_path, monkeypatch
+) -> None:
+    """A worker that finishes after the client deadline releases its permit.
+
+    Because the effect physically dispatched, the durable intent must stay
+    unresolved (replay-blocking) even though the client already saw
+    UNKNOWN_OUTCOME.
+    """
+    import asyncio
+
+    from local_home_devices_mcp.composition import PublicInvocationError, _invoke_public_component
+    from local_home_devices_mcp.durable_operations import OperationLedger
+    from local_home_devices_mcp.policy import register_backend_completion
+
+    ledger_path = tmp_path / "ops.json"
+    monkeypatch.setenv("MCP_OPERATION_LEDGER_PATH", str(ledger_path))
+    runtime = gate(write_enabled=True)
+    runtime.catalog["mock_set_power"]["extensions"]["timeout_ms"] = 300
+    release_worker = asyncio.Event()
+
+    async def callback() -> None:
+        context = current_context()
+        assert context is not None
+        context.mutation_dispatch_tracked = True
+        context.mutation_dispatched = True
+        completion = asyncio.create_task(release_worker.wait())
+        register_backend_completion(completion)
+        await asyncio.Event().wait()
+
+    with pytest.raises(PublicInvocationError) as raised:
+        await _invoke_public_component(
+            runtime,
+            runtime.settings,
+            "mock_set_power",
+            {"identifier": "dev_mock_light", "power": True},
+            POWER_WRITER,
+            callback,
+        )
+    assert raised.value.code == "UNKNOWN_OUTCOME"
+    assert raised.value.unknown_outcome is True
+
+    # While the worker is still running, ownership is held.
+    assert runtime.concurrency.entry_count == 1
+    release_worker.set()
+    await asyncio.gather(*tuple(runtime._supervisors))
+    # After the late completion the permit is released...
+    assert runtime.concurrency.entry_count == 0
+    # ...but the dispatched effect stays replay-blocking.
+    ledger = OperationLedger(ledger_path)
+    identity = _canonical_identity()
+    record = ledger.get(identity)
+    assert record is not None
+    assert record.blocks_replay is True
+    assert record.state == "unresolved"
