@@ -79,3 +79,20 @@ class TestSidecarDisabledTopology:
     def test_sidecar_network_is_internal(self, services):
         doc = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))
         assert doc["networks"]["hikvision-sidecar-internal"]["internal"] is True
+
+
+class TestMcpPersistentOperationState:
+    """Durable replay protection and forensics live on the persistent volume."""
+
+    def test_operation_ledger_and_forensic_root_are_configured(self, services) -> None:
+        environment = services["local-home-devices-mcp"].get("environment", {})
+        assert environment["MCP_OPERATION_LEDGER_PATH"].startswith("/app/data/")
+        assert environment["MCP_FORENSIC_ROOT"].startswith("/app/data/")
+        assert not environment["MCP_OPERATION_LEDGER_PATH"].startswith("/tmp")
+        assert not environment["MCP_FORENSIC_ROOT"].startswith("/tmp")
+
+    def test_they_sit_on_a_named_persistent_volume(self, services) -> None:
+        volumes = _volumes(services["local-home-devices-mcp"])
+        assert any(volume.endswith(":/app/data") for volume in volumes)
+        tmpfs = [str(entry) for entry in services["local-home-devices-mcp"].get("tmpfs", [])]
+        assert any(entry.startswith("/tmp") for entry in tmpfs)
