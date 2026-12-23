@@ -318,3 +318,65 @@ class TestForensicBoundedReadsAndCapacity:
         monkeypatch.setattr(Path, "unlink", refusing_unlink)
         second = store.capture(RuntimeError("second"), operation_id="op_2")
         assert second is None, "failed eviction at capacity must refuse the capture"
+
+
+class TestForensicBoundedOpen:
+    """3.2: opening a FIFO must never hang the store (O_NONBLOCK + fstat)."""
+
+    @staticmethod
+    def _fifo_store(tmp_path):
+        from local_home_devices_mcp.forensics import ForensicStore
+
+        store = ForensicStore(tmp_path / "forensics", max_record_bytes=4096)
+        store.root.mkdir(parents=True, exist_ok=True)
+        fifo = store.root / ("f" * 32 + ".json")
+        os.mkfifo(fifo)
+        return store, fifo
+
+    def test_purge_expired_does_not_block_on_a_fifo(self, tmp_path):
+        import threading
+
+        store, fifo = self._fifo_store(tmp_path)
+        outcome: dict[str, object] = {}
+
+        def purge():
+            try:
+                outcome["removed"] = store.purge_expired(now=datetime.now(UTC) + timedelta(days=30))
+                outcome["fifo_survives"] = fifo.exists()
+            except Exception as exc:  # pragma: no cover - defensive
+                outcome["error"] = repr(exc)
+
+        worker = threading.Thread(target=purge, daemon=True)
+        worker.start()
+        worker.join(timeout=5)
+        assert not worker.is_alive(), "purge blocked on a FIFO: O_NONBLOCK missing"
+        assert outcome.get("fifo_survives") is True
+        assert outcome.get("removed") == 0
+
+    def test_read_of_a_fifo_reference_fails_fast(self, tmp_path):
+        from local_home_devices_mcp.authority import DIAGNOSTICS_SCOPE, OperatorAuthority
+        from local_home_devices_mcp.forensics import ForensicError
+
+        store, fifo = self._fifo_store(tmp_path)
+        reference = f"forensic:{fifo.stem}"
+        authority = OperatorAuthority(subject="operator", scopes={DIAGNOSTICS_SCOPE})
+
+        def read():
+            try:
+                store.read(reference, authority=authority)
+                return "accepted"
+            except ForensicError as exc:
+                return f"refused: {exc}"
+
+        import threading
+
+        outcome: dict[str, str] = {}
+
+        def worker():
+            outcome["read"] = read()
+
+        worker_thread = threading.Thread(target=worker, daemon=True)
+        worker_thread.start()
+        worker_thread.join(timeout=5)
+        assert not worker_thread.is_alive(), "read blocked on a FIFO"
+        assert outcome["read"].startswith("refused"), outcome

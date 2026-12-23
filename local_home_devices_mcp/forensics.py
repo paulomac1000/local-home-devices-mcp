@@ -73,7 +73,11 @@ class ForensicStore:
         over-limit files yield ``None`` (skipped), never an unbounded read.
         """
         try:
-            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            # O_NONBLOCK: opening a FIFO with O_RDONLY would block until a
+            # writer appears; non-blocking open returns immediately for every
+            # file type, and the regular-file fstat check below rejects FIFOs
+            # and devices deterministically instead of hanging the store.
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except OSError:
             return None
         try:

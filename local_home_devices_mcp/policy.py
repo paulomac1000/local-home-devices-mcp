@@ -103,8 +103,14 @@ def register_backend_completion(
     context = current_context()
     if context is None:
         raise RuntimeError("backend completion requires an invocation context")
-    if context.ownership.completion not in {None, completion}:
+    previous = context.ownership.completion
+    if previous is completion:
+        pass
+    elif previous is not None and not previous.done():
         raise RuntimeError("invocation already owns another backend worker")
+    # A finished worker no longer owns anything: the slot is free for the
+    # next owned worker of the same invocation (e.g. admission worker ->
+    # grant consumption worker).
     context.ownership.completion = completion
 
 
@@ -718,7 +724,15 @@ class OperationGate:
                         # cancelled mid-consumption the worker still finishes
                         # atomically: the grant may burn, but no dispatch
                         # ever happens after a cancellation.
-                        await asyncio.to_thread(self._consume_pilot_grant)
+                        #
+                        # The worker is registered as this invocation's owned
+                        # backend completion: cancelling the awaiting
+                        # coroutine cannot cancel the running thread, so the
+                        # deferred release path must hold the concurrency
+                        # permits until the protected I/O actually finished.
+                        worker = asyncio.create_task(asyncio.to_thread(self._consume_pilot_grant))
+                        register_backend_completion(worker)
+                        await asyncio.shield(worker)
                     except BaseException:
                         if release_admission is not None:
                             outcome = release_admission()
