@@ -393,7 +393,11 @@ def _acquire_exclusive(handle: int, deadline: float | None) -> None:
 
 
 def consume_operation(
-    grant: PilotMutationGrant, ledger_path: Path | None, *, now: datetime | None = None
+    grant: PilotMutationGrant,
+    ledger_path: Path | None,
+    *,
+    now: datetime | None = None,
+    wait_deadline: float | None = None,
 ) -> int:
     """Consume the grant's single operation and return the consumed count.
 
@@ -419,6 +423,11 @@ def consume_operation(
         expires = expires.replace(tzinfo=UTC)
     remaining = (expires - reference).total_seconds()
     deadline = time.monotonic() + max(0.0, min(LOCK_MAX_WAIT_SECONDS, remaining))
+    if wait_deadline is not None:
+        # The invocation deadline is an absolute monotonic timestamp: a
+        # caller whose budget is shorter than the grant's remaining
+        # authority must not wait longer than its own deadline.
+        deadline = min(deadline, float(wait_deadline))
     return GrantLedger(Path(ledger_path)).consume_once(
         grant.fingerprint,
         reference.isoformat(),

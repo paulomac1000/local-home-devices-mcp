@@ -531,8 +531,16 @@ class OperationGate:
             # Validated moments ago in authorize(); a vanished grant is an
             # internal sequencing error and fails closed.
             raise PolicyError("pilot grant disappeared between validation and consumption")
+        # The ledger wait is bounded by BOTH the grant's remaining authority
+        # and this invocation's absolute deadline, whichever is shorter.
+        context = current_context()
+        wait_deadline = context.deadline if context is not None else None
         try:
-            consume_operation(grant, self.settings.pilot_grant_ledger_path)
+            consume_operation(
+                grant,
+                self.settings.pilot_grant_ledger_path,
+                wait_deadline=wait_deadline,
+            )
         except GrantConsumedError as exc:
             raise PolicyError(str(exc)) from exc
         except (LedgerUnavailableError, ValueError) as exc:

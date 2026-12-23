@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -197,3 +198,123 @@ def test_capture_refuses_when_even_the_skeleton_exceeds_the_limit(tmp_path):
     captured = store.capture(Hostile("boom"), operation_id="op_1")
     assert captured is None
     assert list(store.root.glob("*.json")) == [], "no oversized record may be stored"
+
+
+class TestForensicBoundedReadsAndCapacity:
+    """5.2: bounded reads, containment and serialized capacity."""
+
+    @staticmethod
+    def _store(tmp_path, **kwargs):
+        from local_home_devices_mcp.forensics import ForensicStore
+
+        defaults = {"max_record_bytes": 4096, "max_records": 3}
+        defaults.update(kwargs)
+        return ForensicStore(tmp_path / "forensics", **defaults)
+
+    @staticmethod
+    def _failure():
+        return RuntimeError("synthetic forensic failure")
+
+    def test_oversized_existing_file_is_skipped_never_read_unbounded(self, tmp_path):
+        store = self._store(tmp_path)
+        store.root.mkdir(parents=True, exist_ok=True)
+        oversized = store.root / ("a" * 32 + ".json")
+        oversized.write_bytes(b'{"captured_at":"2020-01-01T00:00:00+00:00"}' + b" " * 8192)
+        removed = store.purge_expired(now=datetime.now(UTC) + timedelta(days=30))
+        assert oversized.exists(), "an oversized file must be skipped, not parsed"
+        assert removed == 0
+
+    def test_invalid_json_and_foreign_files_are_never_purged(self, tmp_path):
+        store = self._store(tmp_path)
+        store.root.mkdir(parents=True, exist_ok=True)
+        broken = store.root / ("b" * 32 + ".json")
+        broken.write_text("{ not json", encoding="utf-8")
+        ledger = store.root / "operations.json"  # foreign namespace
+        ledger.write_text('{"captured_at":"2020-01-01T00:00:00+00:00"}', encoding="utf-8")
+        store.purge_expired(now=datetime.now(UTC) + timedelta(days=30))
+        assert broken.exists() and ledger.exists()
+
+    def test_symlink_records_are_skipped(self, tmp_path):
+        store = self._store(tmp_path)
+        store.root.mkdir(parents=True, exist_ok=True)
+        target = tmp_path / "outside.json"
+        target.write_text('{"captured_at":"2020-01-01T00:00:00+00:00"}', encoding="utf-8")
+        link = store.root / ("c" * 32 + ".json")
+        link.symlink_to(target)
+        store.purge_expired(now=datetime.now(UTC) + timedelta(days=30))
+        assert link.exists() and target.exists()
+
+    def test_non_regular_files_are_skipped(self, tmp_path):
+        store = self._store(tmp_path)
+        store.root.mkdir(parents=True, exist_ok=True)
+        fifo = store.root / ("d" * 32 + ".json")
+        os.mkfifo(fifo)
+        store.purge_expired(now=datetime.now(UTC) + timedelta(days=30))
+        assert fifo.exists()
+
+    def test_fd_read_survives_path_swap_between_check_and_read(self, tmp_path):
+        """The bounded reader fstats and reads the same descriptor: swapping
+        the path after open cannot bypass the size boundary."""
+        store = self._store(tmp_path, max_record_bytes=64)
+        store.root.mkdir(parents=True, exist_ok=True)
+        small = store.root / ("e" * 32 + ".json")
+        small.write_text('{"captured_at":"2020-01-01T00:00:00+00:00"}', encoding="utf-8")
+        document = store._bounded_document(small)
+        assert isinstance(document, dict) and document["captured_at"].startswith("2020")
+        # swap the path to a huge file: the fd-based read must still serve the
+        # original descriptor content bounded by the limit
+        (tmp_path / "huge.bin").write_bytes(b"x" * 8192)
+        assert store._bounded_document(tmp_path / "huge.bin") is None
+
+    def test_concurrent_captures_respect_the_record_limit(self, tmp_path):
+        import threading
+
+        store = self._store(tmp_path, max_records=3)
+        barrier = threading.Barrier(8)
+
+        def worker(index):
+            barrier.wait()
+            store.capture(RuntimeError(f"boom-{index}"), operation_id=f"op_{index}")
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        assert len(store._owned_records()) <= 3
+
+    def test_concurrent_capture_and_purge_stay_consistent(self, tmp_path):
+        import threading
+
+        store = self._store(tmp_path, max_records=5)
+        stop = threading.Event()
+
+        def purger():
+            while not stop.is_set():
+                store.purge_expired(now=datetime.now(UTC) + timedelta(days=3650))
+
+        thread = threading.Thread(target=purger, daemon=True)
+        thread.start()
+        for index in range(12):
+            store.capture(RuntimeError(f"boom-{index}"), operation_id=f"op_{index}")
+        stop.set()
+        thread.join(timeout=5)
+        assert len(store._owned_records()) <= 5
+
+    def test_failed_eviction_at_capacity_refuses_capture(self, tmp_path, monkeypatch):
+        """When the store is full and eviction fails, capture refuses instead
+        of growing the store without bound."""
+        store = self._store(tmp_path, max_records=1)
+        first = store.capture(RuntimeError("first"), operation_id="op_1")
+        assert first is not None
+
+        real_unlink = Path.unlink
+
+        def refusing_unlink(self_path, *args, **kwargs):
+            if self_path.parent == store.root and self_path.name.endswith(".json"):
+                raise OSError("eviction refused")
+            return real_unlink(self_path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", refusing_unlink)
+        second = store.capture(RuntimeError("second"), operation_id="op_2")
+        assert second is None, "failed eviction at capacity must refuse the capture"

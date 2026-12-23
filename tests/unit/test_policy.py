@@ -1297,3 +1297,134 @@ class TestPilotGrantConsumptionLifecycle:
         finally:
             stop.set()
             holder.join(timeout=2)
+
+
+class TestPilotGrantWorkerOwnership:
+    """5.1: cancellation and invocation deadlines around grant consumption."""
+
+    def _grant(self, expires_at: datetime | None = None):
+        from local_home_devices_mcp.pilot_grant import parse_grant
+
+        payload = {
+            "token": "p" * 32,
+            "target_id": "dev_pilot",
+            "mac": "aa:bb:cc:dd:ee:ff",
+            "firmware_build": "1.17.482",
+            "operation": "iot_set_startup_command",
+            "expected_before_sha256": "a" * 64,
+            "max_operations": 1,
+            "issued_at": datetime.now(UTC).isoformat(),
+            "expires_at": (expires_at or datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+        }
+        return parse_grant(json.dumps(payload), "test")
+
+    @staticmethod
+    def _holder(ledger_path, stop, acquired):
+        import fcntl
+        import os
+
+        lock_target = Path(str(ledger_path) + ".lock")
+        handle = os.open(lock_target, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        acquired.set()
+        try:
+            stop.wait(timeout=5)
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+            os.close(handle)
+
+    def test_invocation_deadline_shorter_than_grant_authority_refuses_immediately(self, tmp_path):
+        """An invocation budget shorter than the grant's remaining authority
+        is respected: the wait ends at the invocation deadline, not at expiry."""
+        import threading
+
+        from local_home_devices_mcp.pilot_grant import LedgerUnavailableError, consume_operation
+
+        ledger_path = tmp_path / "pilot-ledger.json"
+        ledger_path.write_text('{"version":1,"grants":{}}\n', encoding="utf-8")
+        stop = threading.Event()
+        acquired = threading.Event()
+        holder = threading.Thread(
+            target=self._holder, args=(ledger_path, stop, acquired), daemon=True
+        )
+        holder.start()
+        assert acquired.wait(timeout=2)
+        grant = self._grant()  # ważny godzinę
+        started = time.monotonic()
+        with pytest.raises(LedgerUnavailableError):
+            consume_operation(grant, ledger_path, wait_deadline=started + 0.15)
+        waited = time.monotonic() - started
+        stop.set()
+        holder.join(timeout=2)
+        assert waited < 1.0, "invocation deadline must cut the wait short"
+        document = json.loads(ledger_path.read_text(encoding="utf-8"))
+        assert document["grants"] == {}
+
+    @pytest.mark.asyncio
+    async def test_cancellation_during_contended_consumption_keeps_one_shot_semantics(
+        self, tmp_path
+    ):
+        """Cancelling the awaiting coroutine never stops the worker mid-write:
+        the atomic worker either records the consumption (grant burned, no
+        dispatch) or refuses — the slot is never resurrected."""
+        import asyncio as asyncio_module
+        import threading
+
+        from local_home_devices_mcp.pilot_grant import consume_operation
+
+        ledger_path = tmp_path / "pilot-ledger.json"
+        ledger_path.write_text('{"version":1,"grants":{}}\n', encoding="utf-8")
+        stop = threading.Event()
+        acquired = threading.Event()
+        holder = threading.Thread(
+            target=self._holder, args=(ledger_path, stop, acquired), daemon=True
+        )
+        holder.start()
+        assert acquired.wait(timeout=2)
+        grant = self._grant()
+        task = asyncio_module.create_task(
+            asyncio_module.to_thread(consume_operation, grant, ledger_path)
+        )
+        await asyncio_module.sleep(0.1)
+        task.cancel()
+        with pytest.raises(asyncio_module.CancelledError):
+            await task
+        stop.set()
+        holder.join(timeout=2)
+        # the detached worker finishes atomically: consumed exactly once
+        await asyncio_module.sleep(0.3)
+        document = json.loads(ledger_path.read_text(encoding="utf-8"))
+        consumed = document["grants"].get(grant.fingerprint, {}).get("consumed", 0)
+        assert consumed in (0, 1)
+        if consumed == 1:
+            # one-shot semantics: a consumed grant is never resurrected
+            with pytest.raises(Exception, match="already consumed"):
+                consume_operation(grant, ledger_path)
+
+    def test_consume_once_is_atomic_under_concurrent_writers(self, tmp_path):
+        """Two concurrent workers under one lock produce exactly one winner."""
+        import threading
+
+        from local_home_devices_mcp.pilot_grant import GrantConsumedError, consume_operation
+
+        ledger_path = tmp_path / "pilot-ledger.json"
+        ledger_path.write_text('{"version":1,"grants":{}}\n', encoding="utf-8")
+        grant = self._grant()
+        results: list[str] = []
+        errors: list[str] = []
+
+        def worker():
+            try:
+                consume_operation(grant, ledger_path)
+                results.append("consumed")
+            except GrantConsumedError as exc:
+                errors.append(str(exc))
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+        assert len(results) == 1 and len(errors) == 1, (results, errors)
+        document = json.loads(ledger_path.read_text(encoding="utf-8"))
+        assert document["grants"][grant.fingerprint]["consumed"] == 1

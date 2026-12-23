@@ -14,7 +14,9 @@ import contextlib
 import json
 import os
 import re
+import stat
 import tempfile
+import threading
 import traceback
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -54,9 +56,39 @@ class ForensicStore:
         self.max_record_bytes = max_record_bytes
         self.max_records = max_records
         self.retention = retention
+        # Capacity is a shared boundary between capture and purge: eviction,
+        # the post-eviction recount and the final rename run serialized so a
+        # failed eviction can never silently grow the store.
+        self._capacity_lock = threading.Lock()
 
     def _path(self, identifier: str) -> Path:
         return self.root / f"{identifier}.json"
+
+    def _bounded_document(self, path: Path) -> dict[str, object] | None:
+        """Read one store file through its file descriptor with a hard bound.
+
+        The size check runs on the open descriptor (fstat), not on the path,
+        so a path swapped between check and read cannot bypass the limit, and
+        no unbounded byte count is ever read. Non-regular files, symlinks and
+        over-limit files yield ``None`` (skipped), never an unbounded read.
+        """
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError:
+            return None
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > self.max_record_bytes:
+                return None
+            payload = os.read(descriptor, info.st_size + 1)
+            if len(payload) > self.max_record_bytes:
+                return None
+            document: dict[str, object] | None = json.loads(payload)
+            return document
+        except (OSError, ValueError, json.JSONDecodeError):
+            return None
+        finally:
+            os.close(descriptor)
 
     def capture(
         self,
@@ -113,20 +145,24 @@ class ForensicStore:
         except Exception:
             return None
         try:
-            self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-            self._enforce_capacity()
-            descriptor, temporary = tempfile.mkstemp(dir=str(self.root), prefix=".forensic-")
-            try:
-                os.fchmod(descriptor, 0o600)
-                with os.fdopen(descriptor, "wb") as handle:
-                    handle.write(payload)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(temporary, self._path(identifier))
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    os.unlink(temporary)
-                raise
+            with self._capacity_lock:
+                self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+                if not self._enforce_capacity():
+                    # Eviction failed at capacity: storing another record
+                    # would grow the store without bound, so refuse.
+                    return None
+                descriptor, temporary = tempfile.mkstemp(dir=str(self.root), prefix=".forensic-")
+                try:
+                    os.fchmod(descriptor, 0o600)
+                    with os.fdopen(descriptor, "wb") as handle:
+                        handle.write(payload)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.replace(temporary, self._path(identifier))
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        os.unlink(temporary)
+                    raise
         except OSError:
             return None
         return f"forensic:{identifier}"
@@ -143,11 +179,21 @@ class ForensicStore:
             if path.is_file() and not path.is_symlink() and _OWNED_NAME.fullmatch(path.name)
         )
 
-    def _enforce_capacity(self) -> None:
+    def _enforce_capacity(self) -> bool:
+        """Evict the oldest owned records to make room for one more.
+
+        Returns ``False`` when the store is at capacity and eviction failed:
+        the caller must then refuse the capture instead of growing the store
+        without bound.
+        """
         entries = self._owned_records()
-        for stale in entries[: max(0, len(entries) - self.max_records + 1)]:
-            with contextlib.suppress(OSError):
+        overflow = max(0, len(entries) - self.max_records + 1)
+        for stale in entries[:overflow]:
+            try:
                 stale.unlink()
+            except OSError:
+                return False
+        return not (overflow == 0 and len(entries) >= self.max_records)
 
     def read(self, reference: str, *, authority: OperatorAuthority) -> dict[str, object]:
         if not isinstance(authority, OperatorAuthority) or not authority.allows(DIAGNOSTICS_SCOPE):
@@ -164,26 +210,36 @@ class ForensicStore:
             raise ForensicError(f"forensic detail is unavailable: {exc}") from exc
         if not resolved.is_relative_to(self.root.resolve()):
             raise ForensicError("forensic reference escapes the store")
-        payload = resolved.read_bytes()
-        if len(payload) > self.max_record_bytes:
-            raise ForensicError("forensic detail exceeds the size limit")
-        document = json.loads(payload)
+        document = self._bounded_document(resolved)
+        if document is None:
+            raise ForensicError("forensic detail is unavailable or exceeds the size limit")
         if not isinstance(document, dict):
             raise ForensicError("forensic detail is not an object")
         return document
 
     def purge_expired(self, *, now: datetime | None = None) -> int:
-        """Remove only forensic records; durable operation state is untouched."""
+        """Remove only forensic records; durable operation state is untouched.
+
+        Every candidate is read through the bounded descriptor reader: an
+        oversized, irregular or unparsable file is skipped, never read
+        without bound. Purging is serialized against capture so the capacity
+        boundary stays consistent under concurrent runs.
+        """
         moment = now or datetime.now(UTC)
         removed = 0
-        for path in self._owned_records():
-            try:
-                document = json.loads(path.read_bytes())
-                captured = datetime.fromisoformat(str(document.get("captured_at")))
-            except (OSError, ValueError, json.JSONDecodeError):
-                continue
-            if moment - captured >= self.retention:
-                with contextlib.suppress(OSError):
-                    path.unlink()
-                    removed += 1
+        with self._capacity_lock:
+            for path in self._owned_records():
+                document = self._bounded_document(path)
+                if not isinstance(document, dict):
+                    continue
+                try:
+                    captured = datetime.fromisoformat(str(document.get("captured_at")))
+                except ValueError:
+                    continue
+                if moment - captured >= self.retention:
+                    try:
+                        path.unlink()
+                        removed += 1
+                    except OSError:
+                        continue
         return removed

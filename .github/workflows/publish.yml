@@ -250,8 +250,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.MCP_WRITER_TOKEN }}
           WRITER_REPOSITORY: paulomac1000/local-home-devices-mcp-execution
-          WRITER_REVISION: 5a217c21c8da87adcc2e63561f9043fe479f6b0f
-          WRITER_REF: writer-v1
+          WRITER_REVISION: 91a902e783a420f4a369f690634bf615e11079d3
+          WRITER_REF: writer-v2
           WRITER_WORKFLOW: quarantine-writer.yml
           REVISION: ${{ needs.validate.outputs.revision }}
           RUN_ID: ${{ needs.validate.outputs.ci_run_id }}
@@ -285,9 +285,28 @@ jobs:
           fi
           test "$obj_type" = "commit"
           test "$obj_sha" = "$WRITER_REVISION"
-          commit_json="$(gh api "repos/$WRITER_REPOSITORY/commits/$WRITER_REVISION")"
+          # Permission preflight: the dispatch credential needs the minimal
+          # cross-repository set — Actions (read, write) and Contents (read),
+          # scoped to the execution repository only. A 403 here names the
+          # missing scope instead of failing opaquely later at watch/download.
+          preflight_err="$(mktemp)"
+          if ! commit_json="$(gh api "repos/$WRITER_REPOSITORY/commits/$WRITER_REVISION" 2>"$preflight_err")"; then
+            if grep -q "HTTP 403" "$preflight_err"; then
+              echo "WRITER_TOKEN_INSUFFICIENT: MCP_WRITER_TOKEN lacks Contents (read) on $WRITER_REPOSITORY; minimal scope = Actions (read, write) + Contents (read), execution repository only" >&2
+            else
+              cat "$preflight_err" >&2
+            fi
+            exit 1
+          fi
+          if ! gh api "repos/$WRITER_REPOSITORY/contents/.github/workflows/$WRITER_WORKFLOW?ref=$WRITER_REVISION" > /dev/null 2>"$preflight_err"; then
+            if grep -q "HTTP 403" "$preflight_err"; then
+              echo "WRITER_TOKEN_INSUFFICIENT: MCP_WRITER_TOKEN lacks Contents (read) on $WRITER_REPOSITORY; minimal scope = Actions (read, write) + Contents (read), execution repository only" >&2
+            else
+              cat "$preflight_err" >&2
+            fi
+            exit 1
+          fi
           test "$(printf '%s' "$commit_json" | jq -r '.sha')" = "$WRITER_REVISION"
-          gh api "repos/$WRITER_REPOSITORY/contents/.github/workflows/$WRITER_WORKFLOW?ref=$WRITER_REVISION" > /dev/null
           python - <<'PIN' > dispatch.json
           import json
           import os
@@ -320,15 +339,27 @@ jobs:
           raw = open(sys.argv[1], "rb").read()
           output = sys.argv[2]
           if not raw.strip():
+              # No body at all is the only recovery path: the bounded
+              # reconciliation below resolves the run by pinned head SHA.
               raise SystemExit(0)
           try:
               document = json.loads(raw)
           except json.JSONDecodeError as error:
               raise SystemExit(f"DISPATCH_RESPONSE_INVALID: {error}")
-          run_id = document.get("run_id") or document.get("id") if isinstance(document, dict) else None
-          if run_id:
-              with open(output, "a", encoding="utf-8") as handle:
-                  handle.write(f"writer_run_id={run_id}\n")
+          if not isinstance(document, dict):
+              raise SystemExit(f"DISPATCH_RESPONSE_INVALID: expected an object, got {type(document).__name__}")
+          # The 2026-03-10 dispatch response carries workflow_run_id /
+          # run_url / html_url. A non-empty body without a valid integer
+          # identifier is a contract violation, not a fallback trigger.
+          run_id = document.get("workflow_run_id")
+          if not isinstance(run_id, int) and not (
+              isinstance(run_id, str) and run_id.isdigit()
+          ):
+              raise SystemExit(
+                  f"DISPATCH_RESPONSE_INVALID: workflow_run_id missing or malformed: {run_id!r}"
+              )
+          with open(output, "a", encoding="utf-8") as handle:
+              handle.write(f"writer_run_id={int(run_id)}\n")
           PIN
           else
             echo "DISPATCH_REFUSED_BY_PROVIDER: a possibly-accepted dispatch is never retried" >&2
@@ -372,7 +403,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.MCP_WRITER_TOKEN }}
           WRITER_REPOSITORY: paulomac1000/local-home-devices-mcp-execution
-          WRITER_REVISION: 5a217c21c8da87adcc2e63561f9043fe479f6b0f
+          WRITER_REVISION: 91a902e783a420f4a369f690634bf615e11079d3
           WRITER_WORKFLOW: quarantine-writer.yml
           REVISION: ${{ needs.validate.outputs.revision }}
           RUN_ID: ${{ needs.validate.outputs.ci_run_id }}
