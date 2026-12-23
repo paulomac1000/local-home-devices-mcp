@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from local_home_devices_mcp import composition
 from local_home_devices_mcp.durable_operations import (
     OperationLedger,
     OperationLedgerError,
