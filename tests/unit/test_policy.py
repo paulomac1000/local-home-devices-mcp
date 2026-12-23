@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+import threading
+import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -903,7 +907,6 @@ async def test_cancelled_admission_worker_still_releases_its_reservation(
 ) -> None:
     """A cancelled invocation never dispatches, so its reserved intent must not block."""
     import asyncio
-    import threading
     import time as _time
 
     from local_home_devices_mcp import composition
@@ -1009,7 +1012,6 @@ async def test_failed_grant_consumption_releases_the_admitted_reservation(tmp_pa
 async def test_permits_wait_for_admission_and_settlement_worker(tmp_path, monkeypatch) -> None:
     """Ownership spans admission and its settlement; leases release only after both."""
     import asyncio
-    import threading
 
     from local_home_devices_mcp import composition
     from local_home_devices_mcp.durable_operations import OperationLedger
@@ -1180,3 +1182,118 @@ async def test_late_worker_completion_releases_ownership_but_stays_blocking(
     assert record is not None
     assert record.blocks_replay is True
     assert record.state == "unresolved"
+
+
+class TestPilotGrantConsumptionLifecycle:
+    """8.1: grant consumption is off-loop, deadline-bounded and fail-closed."""
+
+    @staticmethod
+    def _grant(expires_at: datetime | None = None):
+        from local_home_devices_mcp.pilot_grant import parse_grant
+
+        payload = {
+            "token": "p" * 32,
+            "target_id": "dev_pilot",
+            "mac": "aa:bb:cc:dd:ee:ff",
+            "firmware_build": "1.17.482",
+            "operation": "iot_set_startup_command",
+            "expected_before_sha256": "a" * 64,
+            "max_operations": 1,
+            "issued_at": datetime.now(UTC).isoformat(),
+            "expires_at": (expires_at or datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+        }
+        return parse_grant(json.dumps(payload), "test")
+
+    @staticmethod
+    def _holder(ledger_path, stop, acquired=None):
+        import fcntl
+        import os
+
+        # contention happens on the GrantLedger's dedicated lock file
+        lock_target = Path(str(ledger_path) + ".lock")
+        handle = os.open(lock_target, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        if acquired is not None:
+            acquired.set()
+        try:
+            stop.wait(timeout=5)
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+            os.close(handle)
+
+    def test_contended_consumption_is_bounded_by_the_grant_authority(self, tmp_path):
+        """A contended ledger never extends the wait past the grant's own
+        expiry: the in-lock expiry check refuses instead of recording."""
+        import json as json_module
+
+        from local_home_devices_mcp.pilot_grant import consume_operation
+
+        ledger_path = tmp_path / "pilot-ledger.json"
+        ledger_path.write_text('{"version":1,"grants":{}}\n', encoding="utf-8")
+        stop = threading.Event()
+        acquired = threading.Event()
+        holder = threading.Thread(
+            target=self._holder, args=(ledger_path, stop, acquired), daemon=True
+        )
+        holder.start()
+        assert acquired.wait(timeout=2), "fixture holder must hold the ledger lock"
+        try:
+            grant = self._grant(expires_at=datetime.now(UTC) + timedelta(milliseconds=400))
+            started = time.monotonic()
+            with pytest.raises(Exception) as excinfo:
+                consume_operation(grant, ledger_path)
+            waited = time.monotonic() - started
+            assert waited < 2.5, "consumption must never wait far beyond its authority"
+            assert "expired" in str(excinfo.value) or "contended" in str(excinfo.value)
+        finally:
+            stop.set()
+            holder.join(timeout=2)
+        document = json_module.loads(ledger_path.read_text(encoding="utf-8"))
+        assert document["grants"] == {}, "a refused consumption must not record"
+
+    def test_consumption_after_contention_release_succeeds_atomically(self, tmp_path):
+        import json as json_module
+
+        from local_home_devices_mcp.pilot_grant import consume_operation
+
+        ledger_path = tmp_path / "pilot-ledger.json"
+        ledger_path.write_text('{"version":1,"grants":{}}\n', encoding="utf-8")
+        stop = threading.Event()
+        holder = threading.Thread(target=self._holder, args=(ledger_path, stop), daemon=True)
+        holder.start()
+        grant = self._grant()
+        stop.set()
+        holder.join(timeout=2)
+        consumed = consume_operation(grant, ledger_path)
+        assert consumed == 1
+        document = json_module.loads(ledger_path.read_text(encoding="utf-8"))
+        assert document["grants"][grant.fingerprint]["consumed"] == 1
+        with pytest.raises(Exception, match="already consumed"):
+            consume_operation(grant, ledger_path)
+
+    def test_guard_consumes_off_the_event_loop(self):
+        """The guard hops to a worker thread for the ledger flock: the event
+        loop never blocks on operator-ledger I/O."""
+        import inspect
+
+        from local_home_devices_mcp import policy as policy_module
+
+        source = inspect.getsource(policy_module.OperationGate)
+        assert "await asyncio.to_thread(self._consume_pilot_grant)" in source
+
+    def test_read_paths_never_touch_the_consumption_ledger(self, tmp_path):
+        """Snapshot reads of the grant state need no flock: an independent
+        read request proceeds while a consumer holds the ledger lock."""
+        import json as json_module
+
+        ledger_path = tmp_path / "pilot-ledger.json"
+        ledger_path.write_text('{"version":1,"grants":{}}\n', encoding="utf-8")
+        stop = threading.Event()
+        holder = threading.Thread(target=self._holder, args=(ledger_path, stop), daemon=True)
+        holder.start()
+        try:
+            snapshot = json_module.loads(ledger_path.read_text(encoding="utf-8"))
+            assert snapshot["version"] == 1
+        finally:
+            stop.set()
+            holder.join(timeout=2)

@@ -96,6 +96,20 @@ class ForensicStore:
                 if len(payload) > self.max_record_bytes:
                     record["causes"] = []
                     payload = json.dumps(record, sort_keys=True, default=str).encode("utf-8")
+                if len(payload) > self.max_record_bytes:
+                    # Final bound: collapse to the minimal skeleton and, if
+                    # even that exceeds the configured limit, refuse to store
+                    # the record at all — an oversized payload is never
+                    # persisted as a bounded record.
+                    record = {
+                        "captured_at": record.get("captured_at"),
+                        "operation_id": record.get("operation_id"),
+                        "exception_type": record.get("exception_type"),
+                        "truncated": True,
+                    }
+                    payload = json.dumps(record, sort_keys=True, default=str).encode("utf-8")
+                    if len(payload) > self.max_record_bytes:
+                        return None
         except Exception:
             return None
         try:

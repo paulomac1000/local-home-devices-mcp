@@ -702,7 +702,15 @@ class OperationGate:
                     manifest_extensions.get("pilot_mutation")
                 ):
                     try:
-                        self._consume_pilot_grant()
+                        # The ledger flock and file I/O run in a worker
+                        # thread: a contended or slow operator ledger must
+                        # never block the event loop. The wait is bounded by
+                        # the grant's remaining authority (see
+                        # pilot_grant.consume_operation), and if this task is
+                        # cancelled mid-consumption the worker still finishes
+                        # atomically: the grant may burn, but no dispatch
+                        # ever happens after a cancellation.
+                        await asyncio.to_thread(self._consume_pilot_grant)
                     except BaseException:
                         if release_admission is not None:
                             outcome = release_admission()

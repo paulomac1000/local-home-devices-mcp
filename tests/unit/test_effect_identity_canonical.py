@@ -100,9 +100,14 @@ def test_ambiguous_receipt_keeps_effect_blocking(tmp_path: Path) -> None:
         "openbk:lamp", "iot_set_power", {"identifier": "lamp", "state": "ON"}
     )
     ledger.record_intent(
-        identity, target_id="openbk:lamp", operation="iot_set_power", principal="p", request_id="r"
+        identity,
+        target_id="openbk:lamp",
+        operation="iot_set_power",
+        principal="p",
+        request_id="r",
+        attempt="r",
     )
-    _settle_operation_state(ledger, identity, {"outcome": "MUTATION_OUTCOME_UNKNOWN"})
+    _settle_operation_state(ledger, identity, {"outcome": "MUTATION_OUTCOME_UNKNOWN"}, attempt="r")
     assert ledger.blocks_replay(identity)
     with pytest.raises(OperationLedgerError, match="unresolved"):
         ledger.record_intent(
@@ -111,6 +116,7 @@ def test_ambiguous_receipt_keeps_effect_blocking(tmp_path: Path) -> None:
             operation="iot_set_power",
             principal="p",
             request_id="r2",
+            attempt="r",
         )
 
 

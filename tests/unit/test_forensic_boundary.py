@@ -110,9 +110,14 @@ def test_purge_never_touches_durable_operation_state(tmp_path: Path) -> None:
     ledger = OperationLedger(ledger_path)
     identity = effect_identity("openbk:lamp", "set_power", None)
     ledger.record_intent(
-        identity, target_id="openbk:lamp", operation="set_power", principal="p", request_id="r"
+        identity,
+        target_id="openbk:lamp",
+        operation="set_power",
+        principal="p",
+        request_id="r",
+        attempt="r",
     )
-    ledger.mark_unresolved(identity)
+    ledger.mark_unresolved(identity, attempt="r")
     store = _store(tmp_path)
     store.capture(_failure(), operation_id="op_1")
     store.purge_expired(now=datetime.now(UTC) + timedelta(days=30))
@@ -176,3 +181,19 @@ def test_hostile_exception_str_never_escapes_capture(tmp_path):
 
     store = ForensicStore(tmp_path / "forensics")
     assert store.capture(Hostile(), operation_id="op-hostile") is None
+
+
+def test_capture_refuses_when_even_the_skeleton_exceeds_the_limit(tmp_path):
+    """The final size check runs after every truncation stage: an oversized
+    payload is never persisted as a bounded record."""
+    from local_home_devices_mcp.forensics import ForensicStore
+
+    store = ForensicStore(tmp_path / "forensics", max_record_bytes=48)
+
+    class Hostile(Exception):
+        def __str__(self):
+            return "x" * 4096
+
+    captured = store.capture(Hostile("boom"), operation_id="op_1")
+    assert captured is None
+    assert list(store.root.glob("*.json")) == [], "no oversized record may be stored"

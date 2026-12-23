@@ -28,6 +28,26 @@ from .authority import RECONCILE_SCOPE, OperatorAuthority
 LEDGER_VERSION = 1
 LOCK_TIMEOUT_SECONDS = 2.0
 MAX_ENTRIES = 10_000
+
+# Durable operation states form a strictly forward-moving table: transitions
+# are validated atomically under the ledger lock, and reconciled records are
+# immutable.
+_ALL_STATES = frozenset({"intent", "dispatched", "unresolved", "resolved", "reconciled"})
+ALLOWED_TRANSITIONS = {
+    "intent": frozenset({"dispatched", "unresolved", "resolved"}),
+    "dispatched": frozenset({"unresolved", "resolved"}),
+    "unresolved": frozenset({"resolved"}),
+    "resolved": frozenset(),
+    "reconciled": frozenset(),
+}
+
+
+def _require_attempt(attempt: str) -> str:
+    if not isinstance(attempt, str) or not attempt.strip():
+        raise OperationLedgerError("attempt is required for every operation transition")
+    return attempt
+
+
 BLOCKING_STATES = frozenset({"intent", "dispatched", "unresolved"})
 KNOWN_STATES = frozenset({"intent", "dispatched", "unresolved", "resolved", "reconciled"})
 
@@ -227,10 +247,16 @@ class OperationLedger:
         operation: str,
         principal: str,
         request_id: str,
-        attempt: str | None = None,
+        attempt: str,
         deadline: float | None = None,
     ) -> None:
-        """Persist the intent before dispatch; refuse when the effect is blocking."""
+        """Persist the intent before dispatch; refuse when the effect is blocking.
+
+        The attempt is mandatory: every later transition is fenced against it,
+        so no caller can mutate an operation it does not own by omitting the
+        identity token.
+        """
+        attempt = _require_attempt(attempt)
         with self._exclusive(deadline):
             entries = self._load()
             existing = entries.get(identity)
@@ -246,13 +272,13 @@ class OperationLedger:
                 "operation": operation,
                 "principal": principal,
                 "request_id": request_id,
-                "attempt": attempt or request_id,
+                "attempt": attempt,
                 "updated_at": datetime.now(UTC).isoformat(),
             }
             self._store(entries)
 
     def mark_dispatched(
-        self, identity: str, *, attempt: str | None = None, deadline: float | None = None
+        self, identity: str, *, attempt: str, deadline: float | None = None
     ) -> None:
         self._transition(identity, "dispatched", attempt=attempt, deadline=deadline)
 
@@ -261,16 +287,14 @@ class OperationLedger:
         identity: str,
         *,
         detail_ref: str | None = None,
-        attempt: str | None = None,
+        attempt: str,
         deadline: float | None = None,
     ) -> None:
         self._transition(
             identity, "unresolved", detail_ref=detail_ref, attempt=attempt, deadline=deadline
         )
 
-    def resolve(
-        self, identity: str, *, attempt: str | None = None, deadline: float | None = None
-    ) -> None:
+    def resolve(self, identity: str, *, attempt: str, deadline: float | None = None) -> None:
         self._transition(identity, "resolved", attempt=attempt, deadline=deadline)
 
     def _transition(
@@ -279,21 +303,34 @@ class OperationLedger:
         state: str,
         *,
         detail_ref: str | None = None,
-        attempt: str | None = None,
+        attempt: str,
         deadline: float | None = None,
     ) -> None:
+        # Attempt fencing is unconditional: the owner token is always present
+        # (record_intent stores it) and transitions cannot bypass the check by
+        # omitting the attempt, so a late update from an earlier attempt can
+        # never change a record a later attempt owns.
+        attempt = _require_attempt(attempt)
+        allowed = ALLOWED_TRANSITIONS.get(state)
+        if allowed is None or state not in _ALL_STATES:
+            raise OperationLedgerError(f"unknown operation state: {state!r}")
         with self._exclusive(deadline):
             entries = self._load()
             entry = entries.get(identity)
             if not isinstance(entry, dict):
                 raise OperationLedgerError("unknown effect identity")
             owner = entry.get("attempt")
-            if attempt is not None and owner is not None and owner != attempt:
+            if owner != attempt:
                 raise OperationLedgerError(
                     "stale attempt cannot change an operation owned by a later attempt"
                 )
-            if self._record(entry).state == "reconciled":
+            current = self._record(entry).state
+            if current == "reconciled":
                 raise OperationLedgerError("reconciled effects are immutable")
+            if state not in ALLOWED_TRANSITIONS.get(current, frozenset()):
+                raise OperationLedgerError(
+                    f"operation transition {current!r} -> {state!r} is not allowed"
+                )
             entry["state"] = state
             entry["updated_at"] = datetime.now(UTC).isoformat()
             if detail_ref is not None:

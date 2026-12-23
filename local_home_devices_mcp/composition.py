@@ -304,9 +304,8 @@ async def _settle_abandoned_admission(
         with context.dispatch_lock:
             if context.mutation_dispatched or context.mutation_dispatch_tracked:
                 return
-    attempt = context.request_id if context is not None else None
     with contextlib.suppress(OperationLedgerError):
-        await asyncio.to_thread(ledger.resolve, identity, attempt=attempt)
+        await asyncio.to_thread(ledger.resolve, identity, attempt=_required_attempt(context))
 
 
 def _effect_identity_for(
@@ -360,8 +359,18 @@ def _guard_operation_state(
     return ledger, identity
 
 
+def _required_attempt(context: InvocationContext | None) -> str:
+    """The attempt token is identity-bound: settling without it must refuse
+    (a suppressed refusal leaves the record blocking, never mis-settles)."""
+    if context is None or not context.request_id:
+        from local_home_devices_mcp.durable_operations import OperationLedgerError
+
+        raise OperationLedgerError("attempt is required for every operation transition")
+    return context.request_id
+
+
 def _resolve_operation_state(
-    ledger: OperationLedger | None, identity: str | None, *, attempt: str | None = None
+    ledger: OperationLedger | None, identity: str | None, *, attempt: str
 ) -> None:
     if ledger is None or identity is None:
         return
@@ -375,7 +384,7 @@ def _resolve_operation_state(
 
 
 def _mark_operation_unresolved(
-    ledger: OperationLedger | None, identity: str | None, *, attempt: str | None = None
+    ledger: OperationLedger | None, identity: str | None, *, attempt: str
 ) -> None:
     if ledger is None or identity is None:
         return
@@ -490,7 +499,7 @@ def _settle_operation_state(
     result: Any,
     *,
     mutation: bool = True,
-    attempt: str | None = None,
+    attempt: str,
 ) -> None:
     if ledger is None or identity is None:
         return
@@ -561,8 +570,7 @@ async def _invoke_public_component[T](
             ledger, identity = admitted[0]
             assert ledger is not None and identity is not None
             context = current_context()
-            attempt = context.request_id if context is not None else None
-            await asyncio.to_thread(ledger.resolve, identity, attempt=attempt)
+            await asyncio.to_thread(ledger.resolve, identity, attempt=_required_attempt(context))
 
     try:
         async with gate.guard_async(
@@ -583,7 +591,7 @@ async def _invoke_public_component[T](
                 identity,
                 result,
                 mutation=operation_kind in {"write", "destructive"},
-                attempt=active_context.request_id if active_context is not None else None,
+                attempt=_required_attempt(active_context),
             )
             if encoded_response_bytes(result) > maximum:
                 raise PublicInvocationError(
@@ -622,7 +630,7 @@ async def _invoke_public_component[T](
                 _mark_operation_unresolved,
                 locals().get("ledger"),
                 locals().get("identity"),
-                attempt=active_context.request_id if active_context is not None else None,
+                attempt=_required_attempt(active_context),
             )
             raise PublicInvocationError(
                 "UNKNOWN_OUTCOME",
