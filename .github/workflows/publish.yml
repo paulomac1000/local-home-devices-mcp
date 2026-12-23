@@ -223,61 +223,147 @@ jobs:
     needs: validate
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    # Minimal authority: this job never touches GITHUB_TOKEN-bearing code
+    # surfaces; MCP_WRITER_TOKEN is the only credential and is scoped to the
+    # execution repository's actions.
+    permissions: {}
     outputs:
       quarantine_digest: ${{ steps.writer.outputs.registry_digest }}
       writer_run_id: ${{ steps.writer.outputs.writer_run_id }}
     steps:
-      # Trusted orchestration only: this job never checks out or executes
-      # candidate code; it dispatches the pinned writer and verifies its
-      # receipt with the minimal cross-repository dispatch authority.
-      - name: Dispatch the pinned quarantine writer
-        id: dispatch
+      # validate's outputs are claims, not authority: re-derive their formats
+      # here before anything is dispatched with them.
+      - name: Validate orchestration inputs independently
         env:
-          GH_TOKEN: ${{ secrets.MCP_WRITER_TOKEN }}
-          WRITER_REPOSITORY: paulomac1000/local-home-devices-mcp-execution
-          WRITER_REVISION: 13f7d168d2aaf8967191f1e2af7c86f10edffe94
           REVISION: ${{ needs.validate.outputs.revision }}
           RUN_ID: ${{ needs.validate.outputs.ci_run_id }}
           ARTIFACT_ID: ${{ needs.validate.outputs.artifact_id }}
           CONTENT_DIGEST: ${{ needs.validate.outputs.content_digest }}
         run: |
           set -euo pipefail
-          payload="$(python - <<'PIN'
-          import json, os
+          [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
+          [[ "$CONTENT_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+      - name: Dispatch the pinned quarantine writer
+        id: dispatch
+        env:
+          GH_TOKEN: ${{ secrets.MCP_WRITER_TOKEN }}
+          WRITER_REPOSITORY: paulomac1000/local-home-devices-mcp-execution
+          WRITER_REVISION: 5a217c21c8da87adcc2e63561f9043fe479f6b0f
+          WRITER_REF: writer-v1
+          WRITER_WORKFLOW: quarantine-writer.yml
+          REVISION: ${{ needs.validate.outputs.revision }}
+          RUN_ID: ${{ needs.validate.outputs.ci_run_id }}
+          ARTIFACT_ID: ${{ needs.validate.outputs.artifact_id }}
+          CONTENT_DIGEST: ${{ needs.validate.outputs.content_digest }}
+          WRITER_REGISTRY: ${{ vars.MCP_QUARANTINE_REGISTRY }}
+          QUARANTINE_REPOSITORY: ${{ vars.MCP_QUARANTINE_REPOSITORY }}
+        run: |
+          set -euo pipefail
+          test -n "$WRITER_REGISTRY"
+          test -n "$QUARANTINE_REPOSITORY"
+          # The dispatch ref is the qualified annotated tag WRITER_REF. A raw
+          # SHA ref is rejected by the dispatch API (HTTP 422 "No ref found",
+          # verified against the live 2026-03-10 endpoint), so the tag carries
+          # the revision identity. Effective protection is layered: this
+          # preflight peels the tag chain and refuses unless it resolves to
+          # exactly WRITER_REVISION; the receipt binds the EXECUTED revision
+          # (github.sha) to the same pin, so a tag moved after qualification
+          # can only waste a run, never publish.
+          ref_json="$(gh api "repos/$WRITER_REPOSITORY/git/ref/tags/$WRITER_REF")"
+          obj_type="$(printf '%s' "$ref_json" | jq -r '.object.type')"
+          obj_sha="$(printf '%s' "$ref_json" | jq -r '.object.sha')"
+          if [ "$obj_type" = "tag" ]; then
+            tag_json="$(gh api "repos/$WRITER_REPOSITORY/git/tags/$obj_sha")"
+            obj_type="$(printf '%s' "$tag_json" | jq -r '.object.type')"
+            obj_sha="$(printf '%s' "$tag_json" | jq -r '.object.sha')"
+            if [ "$obj_type" = "tag" ]; then
+              echo "WRITER_TAG_CHAIN_TOO_DEEP" >&2
+              exit 1
+            fi
+          fi
+          test "$obj_type" = "commit"
+          test "$obj_sha" = "$WRITER_REVISION"
+          commit_json="$(gh api "repos/$WRITER_REPOSITORY/commits/$WRITER_REVISION")"
+          test "$(printf '%s' "$commit_json" | jq -r '.sha')" = "$WRITER_REVISION"
+          gh api "repos/$WRITER_REPOSITORY/contents/.github/workflows/$WRITER_WORKFLOW?ref=$WRITER_REVISION" > /dev/null
+          python - <<'PIN' > dispatch.json
+          import json
+          import os
 
           print(json.dumps({
-              "ref": os.environ["WRITER_REVISION"],
+              "ref": os.environ["WRITER_REF"],
               "inputs": {
                   "revision": os.environ["REVISION"],
                   "run_id": os.environ["RUN_ID"],
                   "artifact_id": os.environ["ARTIFACT_ID"],
                   "content_digest": os.environ["CONTENT_DIGEST"],
+                  "registry": os.environ["WRITER_REGISTRY"],
+                  "quarantine_repository": os.environ["QUARANTINE_REPOSITORY"],
               },
           }))
           PIN
-          )"
-          printf '%s' "$payload" > dispatch.json
-          response="$(gh api \
-            --header 'X-GitHub-Api-Version: 2026-03-10' \
-            -X POST "repos/$WRITER_REPOSITORY/actions/workflows/quarantine-writer.yml/dispatches" \
-            --input dispatch.json)"
-          echo "$response" > dispatch-response.json
-          python - dispatch-response.json <<'PIN'
-          import json, os, sys
+          created_after="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          # The dispatch response is consumed exactly as the provider wrote
+          # it: empty (HTTP 204) is the normal acceptance; a non-empty body
+          # must be valid JSON carrying a run id, and anything else refuses.
+          # A possibly-accepted dispatch is never re-sent.
+          if gh api --header 'X-GitHub-Api-Version: 2026-03-10' \
+            -X POST "repos/$WRITER_REPOSITORY/actions/workflows/$WRITER_WORKFLOW/dispatches" \
+            --input dispatch.json > dispatch-response.raw; then
+            python - dispatch-response.raw "$GITHUB_OUTPUT" <<'PIN'
+          import json
+          import os
+          import sys
 
-          document = json.load(open(sys.argv[1], encoding="utf-8")) if os.path.getsize(sys.argv[1]) else {}
-          run_id = document.get("run_id") or document.get("id")
+          raw = open(sys.argv[1], "rb").read()
+          output = sys.argv[2]
+          if not raw.strip():
+              raise SystemExit(0)
+          try:
+              document = json.loads(raw)
+          except json.JSONDecodeError as error:
+              raise SystemExit(f"DISPATCH_RESPONSE_INVALID: {error}")
+          run_id = document.get("run_id") or document.get("id") if isinstance(document, dict) else None
           if run_id:
-              print(f"writer_run_id={run_id}")
+              with open(output, "a", encoding="utf-8") as handle:
+                  handle.write(f"writer_run_id={run_id}\n")
           PIN
-          if [ -f "$GITHUB_OUTPUT" ] && grep -q writer_run_id "$GITHUB_OUTPUT"; then
+          else
+            echo "DISPATCH_REFUSED_BY_PROVIDER: a possibly-accepted dispatch is never retried" >&2
+            exit 1
+          fi
+          if [ -s "$GITHUB_OUTPUT" ] && grep -q writer_run_id "$GITHUB_OUTPUT"; then
             exit 0
           fi
-          # Response carried no run id: bounded reconciliation by immutable
-          # head SHA and creation window, verified later against the receipt.
-          created_after="$(python -c 'import datetime,sys;print((datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ"))')"
+          # Bounded, unambiguous reconciliation for the accepted-but-unanswered
+          # dispatch (HTTP 204 carries no run id): one run, pinned head SHA,
+          # created after the request timestamp. Zero runs after one grace
+          # window refuses; more than one run refuses as ambiguous. No retry
+          # of the dispatch itself ever happens.
+          sleep 15
           WRITER_RUN_ID="$(gh api \
-            "repos/$WRITER_REPOSITORY/actions/workflows/quarantine-writer.yml/runs?created=>$created_after&event=workflow_dispatch&per_page=20" \
+            "repos/$WRITER_REPOSITORY/actions/workflows/$WRITER_WORKFLOW/runs?created>$created_after&event=workflow_dispatch&per_page=20" \
+            --jq "[.workflow_runs[] | select(.head_sha == \"$WRITER_REVISION\")] | length")"
+          if [ "$WRITER_RUN_ID" != "1" ]; then
+            if [ "$WRITER_RUN_ID" = "0" ]; then
+              sleep 20
+              WRITER_RUN_ID="$(gh api \
+                "repos/$WRITER_REPOSITORY/actions/workflows/$WRITER_WORKFLOW/runs?created>$created_after&event=workflow_dispatch&per_page=20" \
+                --jq "[.workflow_runs[] | select(.head_sha == \"$WRITER_REVISION\")] | length")"
+            fi
+            if [ "$WRITER_RUN_ID" = "0" ]; then
+              echo "WRITER_RUN_UNRESOLVED: dispatched run never appeared" >&2
+              exit 1
+            fi
+          fi
+          if [ "$WRITER_RUN_ID" != "1" ]; then
+            echo "WRITER_RUN_AMBIGUOUS: $WRITER_RUN_ID candidate runs match the operation; refusing to guess" >&2
+            exit 1
+          fi
+          WRITER_RUN_ID="$(gh api \
+            "repos/$WRITER_REPOSITORY/actions/workflows/$WRITER_WORKFLOW/runs?created>$created_after&event=workflow_dispatch&per_page=20" \
             --jq "[.workflow_runs[] | select(.head_sha == \"$WRITER_REVISION\")][0].id")"
           test -n "$WRITER_RUN_ID" && test "$WRITER_RUN_ID" != "null"
           echo "writer_run_id=$WRITER_RUN_ID" >> "$GITHUB_OUTPUT"
@@ -286,23 +372,36 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.MCP_WRITER_TOKEN }}
           WRITER_REPOSITORY: paulomac1000/local-home-devices-mcp-execution
-          WRITER_REVISION: 13f7d168d2aaf8967191f1e2af7c86f10edffe94
+          WRITER_REVISION: 5a217c21c8da87adcc2e63561f9043fe479f6b0f
+          WRITER_WORKFLOW: quarantine-writer.yml
           REVISION: ${{ needs.validate.outputs.revision }}
           RUN_ID: ${{ needs.validate.outputs.ci_run_id }}
           ARTIFACT_ID: ${{ needs.validate.outputs.artifact_id }}
           CONTENT_DIGEST: ${{ needs.validate.outputs.content_digest }}
           WRITER_RUN_ID: ${{ steps.dispatch.outputs.writer_run_id }}
+          QUARANTINE_REPOSITORY: ${{ vars.MCP_QUARANTINE_REPOSITORY }}
         run: |
           set -euo pipefail
           test -n "$WRITER_RUN_ID" && test "$WRITER_RUN_ID" != "null"
           timeout 20m gh run watch "$WRITER_RUN_ID" -R "$WRITER_REPOSITORY" --exit-status --interval 15
           gh run download "$WRITER_RUN_ID" -R "$WRITER_REPOSITORY" \
             -n "quarantine-write-receipt-$REVISION" -D writer-receipt
-          python - writer-receipt/quarantine-write-receipt.json <<'PIN'
-          import json, os, re, sys
+          # Provider metadata is the authority for run identity and attempt:
+          # the receipt is checked against the observed run, not against
+          # assumptions (a retried run legitimately carries attempt > 1).
+          gh api "repos/$WRITER_REPOSITORY/actions/runs/$WRITER_RUN_ID" > writer-run.json
+          python - writer-receipt/quarantine-write-receipt.json writer-run.json "$GITHUB_OUTPUT" <<'PIN'
+          import json
+          import os
+          import re
+          import sys
 
           receipt = json.load(open(sys.argv[1], encoding="utf-8"))
-          expected = {
+          run_meta = json.load(open(sys.argv[2], encoding="utf-8"))
+          output = sys.argv[3]
+          if run_meta.get("conclusion") != "success":
+              raise SystemExit(f"WRITER_RUN_NOT_SUCCESSFUL: {run_meta.get('conclusion')!r}")
+          identity = {
               "source_revision": os.environ["REVISION"],
               "candidate_run_id": os.environ["RUN_ID"],
               "candidate_artifact_id": os.environ["ARTIFACT_ID"],
@@ -310,25 +409,42 @@ jobs:
               "writer_repository": os.environ["WRITER_REPOSITORY"],
               "writer_workflow_revision": os.environ["WRITER_REVISION"],
               "writer_run_id": os.environ["WRITER_RUN_ID"],
-              "writer_run_attempt": "1",
-              "quarantine_repository": "paulomac1000/local-home-devices-mcp-quarantine",
+              "quarantine_repository": os.environ["QUARANTINE_REPOSITORY"],
           }
-          mismatched = {key: (receipt.get(key), value) for key, value in expected.items()
+          mismatched = {key: (receipt.get(key), value) for key, value in identity.items()
                         if receipt.get(key) != value}
           if mismatched:
               raise SystemExit(f"WRITER_RECEIPT_MISMATCH: {mismatched}")
-          registry_digest = receipt.get("quarantine_registry_digest", "")
-          if not re.fullmatch(r"sha256:[0-9a-f]{64}", registry_digest):
-              raise SystemExit(f"WRITER_RECEIPT_DIGEST_INVALID: {registry_digest!r}")
-          print(f"registry_digest={registry_digest}")
+          provider_identity = {
+              "writer_run_attempt": str(run_meta.get("run_attempt")),
+              "writer_workflow_path": run_meta.get("path"),
+              "writer_event": run_meta.get("event"),
+              "writer_head_sha": run_meta.get("head_sha"),
+          }
+          expected_provider = {
+              "writer_run_attempt": str(receipt.get("writer_run_attempt")),
+              "writer_workflow_path": ".github/workflows/quarantine-writer.yml",
+              "writer_event": "workflow_dispatch",
+              "writer_head_sha": os.environ["WRITER_REVISION"],
+          }
+          mismatched = {key: (provider_identity[key], value) for key, value in expected_provider.items()
+                        if provider_identity[key] != value}
+          if mismatched:
+              raise SystemExit(f"WRITER_RUN_MISMATCH: {mismatched}")
+          for field in ("image_config_digest", "quarantine_registry_digest"):
+              value = receipt.get(field, "")
+              if not re.fullmatch(r"sha256:[0-9a-f]{64}", value):
+                  raise SystemExit(f"WRITER_RECEIPT_DIGEST_INVALID: {field}={value!r}")
+          registry_digest = receipt["quarantine_registry_digest"]
+          with open(output, "a", encoding="utf-8") as handle:
+              handle.write(f"registry_digest={registry_digest}\n")
+              handle.write(f"writer_run_id={os.environ['WRITER_RUN_ID']}\n")
           PIN
-          registry_digest="$(python -c 'import json,sys;print(json.load(open("writer-receipt/quarantine-write-receipt.json"))["quarantine_registry_digest"])')"
-          echo "registry_digest=$registry_digest" >> "$GITHUB_OUTPUT"
-
   verify-quarantine:
     needs: [validate, orchestrate]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions: {}
     steps:
       - name: Log in read-only to the quarantine registry
         uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4
@@ -397,7 +513,7 @@ jobs:
           QUARANTINE_REGISTRY: ${{ vars.MCP_QUARANTINE_REGISTRY }}
           QUARANTINE_REPOSITORY: ${{ vars.MCP_QUARANTINE_REPOSITORY }}
           REVISION: ${{ needs.validate.outputs.revision }}
-          EXPECTED_DIGEST: ${{ needs.validate.outputs.quarantine_digest }}
+          EXPECTED_DIGEST: ${{ needs.orchestrate.outputs.quarantine_digest }}
         run: |
           set -euo pipefail
           # skopeo does not accept tag@digest references; the digest is the
@@ -436,14 +552,14 @@ jobs:
         env:
           QUARANTINE_REGISTRY: ${{ vars.MCP_QUARANTINE_REGISTRY }}
           QUARANTINE_REPOSITORY: ${{ vars.MCP_QUARANTINE_REPOSITORY }}
-          EXPECTED_DIGEST: ${{ needs.validate.outputs.quarantine_digest }}
+          EXPECTED_DIGEST: ${{ needs.orchestrate.outputs.quarantine_digest }}
           REVISION: ${{ needs.validate.outputs.revision }}
           VERSION: ${{ needs.validate.outputs.version }}
           RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
         run: |
           set -euo pipefail
           [[ "$EXPECTED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
-          repository="ghcr.io/${GITHUB_REPOSITORY,,}"
+          repository="${RELEASE_REGISTRY:-ghcr.io}/${GITHUB_REPOSITORY,,}"
           # skopeo does not accept tag@digest references; the digest is the
           # immutable identity, so reference the repository by digest only.
           source_ref="$QUARANTINE_REGISTRY/$QUARANTINE_REPOSITORY@$EXPECTED_DIGEST"
