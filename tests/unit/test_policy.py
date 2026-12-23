@@ -1494,7 +1494,6 @@ class TestPilotGrantWorkerOwnershipLifecycle:
 
         monkeypatch.setattr(gate, "_consume_pilot_grant", controlled_consumption)
 
-        loop = asyncio_module.get_running_loop()
         arguments = {
             "identifier": "dev_mock_light",
             "expected_current_sha256": "a" * 64,
