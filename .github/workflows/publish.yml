@@ -225,7 +225,7 @@ jobs:
     timeout-minutes: 25
     # Minimal authority: this job never touches GITHUB_TOKEN-bearing code
     # surfaces; MCP_WRITER_TOKEN is the only credential and is scoped to the
-    # execution repository's actions.
+    # writer repository's actions.
     permissions: {}
     outputs:
       quarantine_digest: ${{ steps.writer.outputs.registry_digest }}
@@ -249,8 +249,8 @@ jobs:
         id: dispatch
         env:
           GH_TOKEN: ${{ secrets.MCP_WRITER_TOKEN }}
-          WRITER_REPOSITORY: paulomac1000/local-home-devices-mcp-execution
-          WRITER_REVISION: 91a902e783a420f4a369f690634bf615e11079d3
+          WRITER_REPOSITORY: paulomac1000/local-home-devices-mcp-writer
+          WRITER_REVISION: 081910a6351471eb59b05906738298c22e703e3d
           WRITER_REF: writer-v2
           WRITER_WORKFLOW: quarantine-writer.yml
           REVISION: ${{ needs.validate.outputs.revision }}
@@ -287,12 +287,12 @@ jobs:
           test "$obj_sha" = "$WRITER_REVISION"
           # Permission preflight: the dispatch credential needs the minimal
           # cross-repository set — Actions (read, write) and Contents (read),
-          # scoped to the execution repository only. A 403 here names the
+          # scoped to the writer repository only. A 403 here names the
           # missing scope instead of failing opaquely later at watch/download.
           preflight_err="$(mktemp)"
           if ! commit_json="$(gh api "repos/$WRITER_REPOSITORY/commits/$WRITER_REVISION" 2>"$preflight_err")"; then
             if grep -q "HTTP 403" "$preflight_err"; then
-              echo "WRITER_TOKEN_INSUFFICIENT: MCP_WRITER_TOKEN lacks Contents (read) on $WRITER_REPOSITORY; minimal scope = Actions (read, write) + Contents (read), execution repository only" >&2
+              echo "WRITER_TOKEN_INSUFFICIENT: MCP_WRITER_TOKEN lacks Contents (read) on $WRITER_REPOSITORY; minimal scope = Actions (read, write) + Contents (read), writer repository only" >&2
             else
               cat "$preflight_err" >&2
             fi
@@ -300,7 +300,7 @@ jobs:
           fi
           if ! gh api "repos/$WRITER_REPOSITORY/contents/.github/workflows/$WRITER_WORKFLOW?ref=$WRITER_REVISION" > /dev/null 2>"$preflight_err"; then
             if grep -q "HTTP 403" "$preflight_err"; then
-              echo "WRITER_TOKEN_INSUFFICIENT: MCP_WRITER_TOKEN lacks Contents (read) on $WRITER_REPOSITORY; minimal scope = Actions (read, write) + Contents (read), execution repository only" >&2
+              echo "WRITER_TOKEN_INSUFFICIENT: MCP_WRITER_TOKEN lacks Contents (read) on $WRITER_REPOSITORY; minimal scope = Actions (read, write) + Contents (read), writer repository only" >&2
             else
               cat "$preflight_err" >&2
             fi
@@ -402,8 +402,8 @@ jobs:
         id: writer
         env:
           GH_TOKEN: ${{ secrets.MCP_WRITER_TOKEN }}
-          WRITER_REPOSITORY: paulomac1000/local-home-devices-mcp-execution
-          WRITER_REVISION: 91a902e783a420f4a369f690634bf615e11079d3
+          WRITER_REPOSITORY: paulomac1000/local-home-devices-mcp-writer
+          WRITER_REVISION: 081910a6351471eb59b05906738298c22e703e3d
           WRITER_WORKFLOW: quarantine-writer.yml
           REVISION: ${{ needs.validate.outputs.revision }}
           RUN_ID: ${{ needs.validate.outputs.ci_run_id }}
