@@ -27,21 +27,20 @@ def _install_response(monkeypatch: pytest.MonkeyPatch, body: bytes) -> Mock:
     response.read.side_effect = [body, b""]
     connection.getresponse.return_value = response
     monkeypatch.setattr(
-        "tools.hikvision.sidecar_transport.UnixHTTPConnection",
+        "tools.iot_hikvision.UnixHTTPConnection",
         lambda *_args, **_kwargs: connection,
     )
     return connection
 
 
 def test_missing_sidecar_returns_typed_unavailability() -> None:
-    from tools.hikvision.sidecar_client import get_container_status
-    from tools.hikvision.sidecar_transport import SidecarUnavailable
+    from tools.iot_hikvision import SidecarUnavailable, get_container_status
 
     context = _read_context()
     with (
         patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_TOKEN": "test-secret"}),
-        patch("tools.hikvision.sidecar_transport.current_context", return_value=context),
-        patch("tools.hikvision.sidecar_transport.UnixHTTPConnection", side_effect=OSError),
+        patch("tools.iot_hikvision.current_context", return_value=context),
+        patch("tools.iot_hikvision.UnixHTTPConnection", side_effect=OSError),
         pytest.raises(SidecarUnavailable) as failure,
     ):
         get_container_status()
@@ -50,11 +49,11 @@ def test_missing_sidecar_returns_typed_unavailability() -> None:
 
 
 def test_client_refuses_unauthorized_capability_before_io() -> None:
-    from tools.hikvision.sidecar_client import SidecarAuthorizationError, get_container_status
+    from tools.iot_hikvision import SidecarAuthorizationError, get_container_status
 
     with (
-        patch("tools.hikvision.sidecar_transport.current_context", return_value=None),
-        patch("tools.hikvision.sidecar_transport.UnixHTTPConnection") as connection,
+        patch("tools.iot_hikvision.current_context", return_value=None),
+        patch("tools.iot_hikvision.UnixHTTPConnection") as connection,
         pytest.raises(SidecarAuthorizationError),
     ):
         get_container_status()
@@ -63,13 +62,13 @@ def test_client_refuses_unauthorized_capability_before_io() -> None:
 
 
 def test_client_refuses_missing_scope_before_io() -> None:
-    from tools.hikvision.sidecar_client import SidecarAuthorizationError, get_container_status
+    from tools.iot_hikvision import SidecarAuthorizationError, get_container_status
 
     context = _read_context(frozenset())
     with (
         patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_TOKEN": "test-secret"}),
-        patch("tools.hikvision.sidecar_transport.current_context", return_value=context),
-        patch("tools.hikvision.sidecar_transport.UnixHTTPConnection") as connection,
+        patch("tools.iot_hikvision.current_context", return_value=context),
+        patch("tools.iot_hikvision.UnixHTTPConnection") as connection,
         pytest.raises(SidecarAuthorizationError),
     ):
         get_container_status()
@@ -80,14 +79,14 @@ def test_client_refuses_missing_scope_before_io() -> None:
 def test_sidecar_client_sends_fixed_target_with_total_deadline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from tools.hikvision.sidecar_client import get_container_status
+    from tools.iot_hikvision import get_container_status
 
     context = _read_context()
     body = b'{"running":true,"status":"running","started_at":"","health":"healthy"}'
     connection = _install_response(monkeypatch, body)
     with (
         patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_TOKEN": "test-secret"}),
-        patch("tools.hikvision.sidecar_transport.current_context", return_value=context),
+        patch("tools.iot_hikvision.current_context", return_value=context),
     ):
         assert get_container_status()["running"] is True
 
@@ -101,7 +100,7 @@ def test_sidecar_client_sends_fixed_target_with_total_deadline(
 
 
 def test_sidecar_client_rejects_oversized_result_before_read() -> None:
-    from tools.hikvision.sidecar_client import SidecarProtocolError, get_container_status
+    from tools.iot_hikvision import SidecarProtocolError, get_container_status
 
     context = _read_context()
     connection = Mock()
@@ -110,9 +109,9 @@ def test_sidecar_client_rejects_oversized_result_before_read() -> None:
     connection.getresponse.return_value = response
     with (
         patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_TOKEN": "test-secret"}),
-        patch("tools.hikvision.sidecar_transport.current_context", return_value=context),
+        patch("tools.iot_hikvision.current_context", return_value=context),
         patch(
-            "tools.hikvision.sidecar_transport.UnixHTTPConnection",
+            "tools.iot_hikvision.UnixHTTPConnection",
             return_value=connection,
         ),
         pytest.raises(SidecarProtocolError),
@@ -126,7 +125,7 @@ def test_container_restart_is_refused_without_sidecar_io() -> None:
     from tools.hikvision.sidecar_client import SidecarAuthorizationError, restart_container
 
     with (
-        patch("tools.hikvision.sidecar_transport.UnixHTTPConnection") as connection,
+        patch("tools.iot_hikvision.UnixHTTPConnection") as connection,
         pytest.raises(SidecarAuthorizationError),
     ):
         restart_container()
@@ -135,7 +134,7 @@ def test_container_restart_is_refused_without_sidecar_io() -> None:
 
 
 def test_logs_are_structured_bounded_and_sanitized(monkeypatch: pytest.MonkeyPatch) -> None:
-    from tools.hikvision.sidecar_client import SidecarProtocolError, get_container_logs
+    from tools.iot_hikvision import SidecarProtocolError, get_container_logs
 
     context = _read_context()
     body = json.dumps(
@@ -152,7 +151,7 @@ def test_logs_are_structured_bounded_and_sanitized(monkeypatch: pytest.MonkeyPat
     connection = _install_response(monkeypatch, body)
     with (
         patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_TOKEN": "test-secret"}),
-        patch("tools.hikvision.sidecar_transport.current_context", return_value=context),
+        patch("tools.iot_hikvision.current_context", return_value=context),
         pytest.raises(SidecarProtocolError, match="unapproved log event"),
     ):
         get_container_logs(tail=50)
@@ -170,7 +169,7 @@ def test_logs_are_structured_bounded_and_sanitized(monkeypatch: pytest.MonkeyPat
 def test_approved_events_format_without_line_content(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from tools.hikvision.sidecar_client import get_container_logs
+    from tools.iot_hikvision import get_container_logs
 
     context = _read_context()
     body = json.dumps(
@@ -190,7 +189,7 @@ def test_approved_events_format_without_line_content(
     _install_response(monkeypatch, body)
     with (
         patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_TOKEN": "test-secret"}),
-        patch("tools.hikvision.sidecar_transport.current_context", return_value=context),
+        patch("tools.iot_hikvision.current_context", return_value=context),
     ):
         logs = get_container_logs(tail=50)
 
@@ -203,7 +202,7 @@ def test_authorized_read_round_trip_uses_sidecar_http_contract(tmp_path: Path) -
     from docker_sidecar.contract import TARGET_ID
     from docker_sidecar.server import make_handler
     from docker_sidecar.service import ContainerState, DockerOperations
-    from tools.hikvision.sidecar_client import get_container_status
+    from tools.iot_hikvision import get_container_status
 
     class FixtureDocker:
         def inspect(self, container: str, *, deadline: float) -> ContainerState:
@@ -228,8 +227,8 @@ def test_authorized_read_round_trip_uses_sidecar_http_contract(tmp_path: Path) -
     try:
         with (
             patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_TOKEN": "test-secret"}),
-            patch("tools.hikvision.sidecar_transport.current_context", return_value=context),
-            patch("tools.hikvision.sidecar_transport.SIDECAR_SOCKET_PATH", str(socket_path)),
+            patch("tools.iot_hikvision.current_context", return_value=context),
+            patch("tools.iot_hikvision.SIDECAR_SOCKET_PATH", str(socket_path)),
         ):
             assert get_container_status() == {
                 "running": True,
@@ -245,15 +244,14 @@ def test_authorized_read_round_trip_uses_sidecar_http_contract(tmp_path: Path) -
 
 
 def test_expired_invocation_deadline_prevents_sidecar_connection() -> None:
-    from tools.hikvision.sidecar_client import get_container_status
-    from tools.hikvision.sidecar_transport import SidecarDeadlineExceeded
+    from tools.iot_hikvision import SidecarDeadlineExceeded, get_container_status
 
     context = _read_context()
     context.deadline = time.monotonic() - 1
     with (
         patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_TOKEN": "test-secret"}),
-        patch("tools.hikvision.sidecar_transport.current_context", return_value=context),
-        patch("tools.hikvision.sidecar_transport.UnixHTTPConnection") as connection,
+        patch("tools.iot_hikvision.current_context", return_value=context),
+        patch("tools.iot_hikvision.UnixHTTPConnection") as connection,
         pytest.raises(SidecarDeadlineExceeded),
     ):
         get_container_status()
@@ -264,20 +262,18 @@ def test_expired_invocation_deadline_prevents_sidecar_connection() -> None:
 def test_sidecar_client_enforces_total_deadline_after_body_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from tools.hikvision import sidecar_transport
-    from tools.hikvision.sidecar_client import get_container_status
-    from tools.hikvision.sidecar_transport import SidecarDeadlineExceeded
+    from tools.iot_hikvision import SidecarDeadlineExceeded, get_container_status
 
     context = _read_context()
     context.deadline = 15.0
     body = b'{"running":true,"status":"running","started_at":"","health":"healthy"}'
     _install_response(monkeypatch, body)
     clock_values = iter((10.0,) * 9 + (20.0,))
-    monkeypatch.setattr(sidecar_transport.time, "monotonic", lambda: next(clock_values))
+    monkeypatch.setattr("tools.iot_hikvision.time.monotonic", lambda: next(clock_values))
 
     with (
         patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_TOKEN": "test-secret"}),
-        patch("tools.hikvision.sidecar_transport.current_context", return_value=context),
+        patch("tools.iot_hikvision.current_context", return_value=context),
         pytest.raises(SidecarDeadlineExceeded, match="deadline"),
     ):
         get_container_status()

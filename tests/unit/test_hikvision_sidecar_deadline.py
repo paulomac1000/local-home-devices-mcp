@@ -23,7 +23,7 @@ def _connection(monkeypatch: pytest.MonkeyPatch, status: int, body: bytes = b"")
     response.read.side_effect = [body, b""]
     connection.getresponse.return_value = response
     monkeypatch.setattr(
-        "tools.hikvision.sidecar_transport.UnixHTTPConnection",
+        "tools.iot_hikvision.UnixHTTPConnection",
         lambda *_args, **_kwargs: connection,
     )
     return connection
@@ -32,7 +32,7 @@ def _connection(monkeypatch: pytest.MonkeyPatch, status: int, body: bytes = b"")
 def test_client_sends_absolute_invocation_deadline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from tools.hikvision.sidecar_client import get_container_status
+    from tools.iot_hikvision import get_container_status
 
     context = _context()
     body = b'{"running":true,"status":"running","started_at":"","health":"healthy"}'
@@ -40,7 +40,7 @@ def test_client_sends_absolute_invocation_deadline(
 
     with (
         patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_TOKEN": "test-secret"}),
-        patch("tools.hikvision.sidecar_transport.current_context", return_value=context),
+        patch("tools.iot_hikvision.current_context", return_value=context),
     ):
         get_container_status()
 
@@ -51,15 +51,14 @@ def test_client_sends_absolute_invocation_deadline(
 def test_sidecar_deadline_response_remains_a_read_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from tools.hikvision.sidecar_client import get_container_status
-    from tools.hikvision.sidecar_transport import SidecarDeadlineExceeded
+    from tools.iot_hikvision import SidecarDeadlineExceeded, get_container_status
 
     context = _context()
     _connection(monkeypatch, 504)
 
     with (
         patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_TOKEN": "test-secret"}),
-        patch("tools.hikvision.sidecar_transport.current_context", return_value=context),
+        patch("tools.iot_hikvision.current_context", return_value=context),
         pytest.raises(SidecarDeadlineExceeded),
     ):
         get_container_status()

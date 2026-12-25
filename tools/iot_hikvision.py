@@ -7,9 +7,17 @@ Integrates a confined Docker sidecar, ISAPI HTTP API, and MQTT health monitoring
 """
 
 import base64
+import http.client
+import json
 import os
-from typing import Any, assert_never
+import time
+from typing import Any, Final, assert_never
 
+from pydantic import TypeAdapter
+from pydantic import ValidationError as PydanticValidationError
+
+from docker_sidecar.primitives import MonotonicDeadline, UnixHTTPConnection
+from local_home_devices_mcp.policy import InvocationContext, current_context
 from tools.constants import (
     CAMERA_GATE_SNAPSHOTS_DIR,
     _error_response_extended,
@@ -19,16 +27,151 @@ from tools.constants import (
     inject_tool_risk_prefix,
     start_tool_context,
 )
-from tools.hikvision.docker_client import (
-    SidecarError,
-    _docker_available,
-    count_call_events,
-    count_vmd_events,
-    get_container_logs,
-    get_container_status,
-)
 from tools.hikvision.isapi_client import create_isapi_client
+from tools.hikvision.sidecar_client import (
+    CallEvents,
+    ContainerStatus,
+    JsonObject,
+    SidecarAuthorizationError,
+    SidecarDeadlineExceeded,
+    SidecarError,
+    SidecarProtocolError,
+    SidecarUnavailable,
+    VmdEvents,
+    _docker_available,
+)
+from tools.hikvision.sidecar_client import get_container_logs as container_logs
+from tools.hikvision.sidecar_client import get_container_status as container_status
 from tools.validators import ValidationError, validate_required_string
+
+SIDECAR_SOCKET_PATH: Final = "/run/hikvision-sidecar/sidecar.sock"
+SIDECAR_PATH: Final = "/v1/operation"
+SIDECAR_TARGET_ID: Final = "hikvision-doorbell"
+_MAX_SIDECAR_RESPONSE_BYTES: Final = 65536
+_JSON_OBJECT_ADAPTER: Final[TypeAdapter[JsonObject]] = TypeAdapter(JsonObject)
+
+
+def _authorized_sidecar_operation(operation: str) -> tuple[str, InvocationContext]:
+    context = current_context()
+    if context is None:
+        raise SidecarAuthorizationError("sidecar access requires an authorized invocation")
+    if operation not in {"status", "logs"}:
+        raise SidecarAuthorizationError("Docker sidecar operation is not allowlisted")
+    if "devices:admin" not in context.principal.scopes and not (
+        {"devices:read"} & context.principal.scopes
+    ):
+        raise SidecarAuthorizationError("sidecar read requires devices:read")
+    token = os.getenv("HIKVISION_DOCKER_SIDECAR_TOKEN", "")
+    if not token:
+        raise SidecarUnavailable("Docker sidecar is not configured")
+    return token, context
+
+
+def _sidecar_call(operation: str, arguments: dict[str, str | int]) -> JsonObject:
+    """Use authorized private IPC while preserving the original read deadline."""
+    token, context = _authorized_sidecar_operation(operation)
+    deadline = MonotonicDeadline(context.deadline)
+    payload: dict[str, str | int | float] = {
+        "operation": operation,
+        "target": SIDECAR_TARGET_ID,
+        "deadline": float(deadline),
+    }
+    payload.update(arguments)
+
+    def remaining_time() -> float:
+        remaining = context.deadline - time.monotonic()
+        if context.cancel_event.is_set() or remaining <= 0:
+            raise TimeoutError("Docker sidecar invocation deadline expired")
+        return remaining
+
+    connection: http.client.HTTPConnection | None = None
+    response: http.client.HTTPResponse | None = None
+    try:
+        remaining_time()
+        body = json.dumps(payload, separators=(",", ":"))
+        remaining_time()
+        connection = UnixHTTPConnection(
+            SIDECAR_SOCKET_PATH,
+            deadline=deadline,
+            cancellation_check=context.cancel_event.is_set,
+        )
+        connection.request(
+            "POST",
+            SIDECAR_PATH,
+            body=body,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+                "Connection": "close",
+            },
+        )
+        remaining_time()
+        response = connection.getresponse()
+        remaining_time()
+        if response.status == 504:
+            raise SidecarDeadlineExceeded("Docker sidecar operation exceeded its deadline")
+        if response.status == 503:
+            raise SidecarUnavailable("Docker Engine is unavailable")
+        if response.status == 404:
+            raise SidecarProtocolError("sidecar rejected the target or operation")
+        if response.status in {401, 403}:
+            raise SidecarAuthorizationError("sidecar authorization failed")
+        if response.status != 200:
+            raise SidecarProtocolError("sidecar request failed")
+        declared_size = response.getheader("Content-Length")
+        if declared_size is not None and (
+            not declared_size.isdecimal() or int(declared_size) > _MAX_SIDECAR_RESPONSE_BYTES
+        ):
+            raise SidecarProtocolError("sidecar response exceeded the size limit")
+        remaining_time()
+        body_bytes = bytearray()
+        while True:
+            remaining_time()
+            chunk = response.read(min(8192, _MAX_SIDECAR_RESPONSE_BYTES + 1 - len(body_bytes)))
+            remaining_time()
+            if not chunk:
+                break
+            body_bytes.extend(chunk)
+            if len(body_bytes) > _MAX_SIDECAR_RESPONSE_BYTES:
+                raise SidecarProtocolError("sidecar response exceeded the size limit")
+        try:
+            result = _JSON_OBJECT_ADAPTER.validate_python(json.loads(body_bytes), strict=True)
+        except (json.JSONDecodeError, UnicodeDecodeError, PydanticValidationError) as exc:
+            raise SidecarProtocolError("sidecar returned an invalid response") from exc
+        remaining_time()
+        return result
+    except TimeoutError as exc:
+        raise SidecarDeadlineExceeded("Docker sidecar request exceeded its deadline") from exc
+    except (http.client.HTTPException, OSError) as exc:
+        raise SidecarUnavailable("Docker sidecar request failed") from exc
+    finally:
+        if response is not None:
+            try:
+                response.close()
+            finally:
+                if connection is not None:
+                    connection.close()
+        elif connection is not None:
+            connection.close()
+
+
+def get_container_status() -> ContainerStatus:
+    return container_status(_sidecar_call)
+
+
+def get_container_logs(since: str = "1h", tail: int = 100) -> str:
+    return container_logs(_sidecar_call, since=since, tail=tail)
+
+
+def count_vmd_events(since: str = "4h") -> VmdEvents:
+    count = get_container_logs(since=since, tail=200).count("Motion detected from Gate")
+    return {"vmd_count": count, "isapi_healthy": count > 0, "check_window": since}
+
+
+def count_call_events(since: str = "4h") -> CallEvents:
+    count = get_container_logs(since=since, tail=200).count("Doorbell ringing")
+    return {"call_count": count, "has_calls": count > 0, "check_window": since}
+
 
 __all__ = [
     "_hikvision_check_vmd",

@@ -35,8 +35,10 @@ jobs:
       # contains the quarantine username (a registered secret), and GitHub
       # masks/drops such outputs ("Skip output ... may contain secret").
       # The publisher composes the ref from repository variables + revision.
-      quarantine_digest: ${{ steps.quarantine.outputs.digest }}
       notes_sha256: ${{ steps.notes.outputs.notes_sha256 }}
+      ci_run_id: ${{ steps.ci.outputs.run_id }}
+      artifact_id: ${{ steps.artifact.outputs.artifact_id }}
+      content_digest: ${{ steps.content.outputs.digest }}
     steps:
       - name: Check out source only in unprivileged validation job
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -69,11 +71,14 @@ jobs:
           if [[ "$requested" =~ ^[0-9a-f]{40}$ ]]; then
             revision="$requested"
           else
-            case "$requested" in
-              refs/tags/v*) release_tag="${requested#refs/tags/}" ;;
-              v*) release_tag="$requested" ;;
-              *) echo "release_ref must be an existing v* tag or full SHA" >&2; exit 1 ;;
-            esac
+            if [[ "$requested" == refs/tags/v* ]]; then
+              release_tag="${requested#refs/tags/}"
+            elif [[ "$requested" == v* ]]; then
+              release_tag="$requested"
+            else
+              echo "release_ref must be an existing v* tag or full SHA" >&2
+              exit 1
+            fi
             git show-ref --verify --quiet "refs/tags/$release_tag"
             revision="$(git rev-parse "refs/tags/$release_tag^{commit}")"
           fi
@@ -168,6 +173,29 @@ jobs:
             -e MCP_MOCK_MODE=1 -e MCP_TRANSPORT=stdio \
             -e ENABLE_WRITE_OPERATIONS=1 \
             "local-home-devices-mcp:$REVISION" --mock-self-test
+      - name: Resolve the CI image artifact id
+        id: artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ steps.ci.outputs.run_id }}
+          REVISION: ${{ steps.release.outputs.revision }}
+        run: |
+          set -euo pipefail
+          ARTIFACT_ID="$(gh api \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" \
+            --jq ".artifacts[] | select(.name == \"image-$REVISION\") | .id" | head -n 1)"
+          test -n "$ARTIFACT_ID" && test "$ARTIFACT_ID" != "null"
+          echo "artifact_id=$ARTIFACT_ID" >> "$GITHUB_OUTPUT"
+      - name: Compute the exact image content digest
+        id: content
+        env:
+          REVISION: ${{ steps.release.outputs.revision }}
+        run: |
+          set -euo pipefail
+          digest="sha256:$(sha256sum image.tar.gz | cut -d' ' -f1)"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
       - name: Validate isolated quarantine registry configuration
         env:
           QUARANTINE_REGISTRY: ${{ vars.MCP_QUARANTINE_REGISTRY }}
@@ -184,41 +212,281 @@ jobs:
           #    credential-scoped *-quarantine repository namespace and its own
           #    credentials (never the production repository or GITHUB_TOKEN).
           if [ "${QUARANTINE_REGISTRY,,}" = "ghcr.io" ]; then
-            case "${QUARANTINE_REPOSITORY,,}" in
-              *-quarantine) ;;
-              *)
-                echo "QUARANTINE_INVALID: ghcr.io quarantine must use a distinct *-quarantine repository namespace" >&2
-                exit 1
-                ;;
-            esac
+            if [[ "${QUARANTINE_REPOSITORY,,}" != *-quarantine ]]; then
+              echo "QUARANTINE_INVALID: ghcr.io quarantine must use a distinct *-quarantine repository namespace" >&2
+              exit 1
+            fi
           fi
           test "${QUARANTINE_REPOSITORY,,}" != "${PRODUCTION_REPOSITORY,,}"
           echo "quarantine target: ${QUARANTINE_REGISTRY}/${QUARANTINE_REPOSITORY}"
-      - name: Log in only to isolated quarantine registry
+  orchestrate:
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    # Minimal authority: this job never touches GITHUB_TOKEN-bearing code
+    # surfaces; MCP_WRITER_TOKEN is the only credential and is scoped to the
+    # writer repository's actions.
+    permissions: {}
+    outputs:
+      quarantine_digest: ${{ steps.writer.outputs.registry_digest }}
+      writer_run_id: ${{ steps.writer.outputs.writer_run_id }}
+    steps:
+      # validate's outputs are claims, not authority: re-derive their formats
+      # here before anything is dispatched with them.
+      - name: Validate orchestration inputs independently
+        env:
+          REVISION: ${{ needs.validate.outputs.revision }}
+          RUN_ID: ${{ needs.validate.outputs.ci_run_id }}
+          ARTIFACT_ID: ${{ needs.validate.outputs.artifact_id }}
+          CONTENT_DIGEST: ${{ needs.validate.outputs.content_digest }}
+        run: |
+          set -euo pipefail
+          [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
+          [[ "$CONTENT_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+      - name: Dispatch the pinned quarantine writer
+        id: dispatch
+        env:
+          GH_TOKEN: ${{ secrets.MCP_WRITER_TOKEN }}
+          WRITER_REPOSITORY: paulomac1000/local-home-devices-mcp-writer
+          WRITER_REVISION: 081910a6351471eb59b05906738298c22e703e3d
+          WRITER_REF: writer-v2
+          WRITER_WORKFLOW: quarantine-writer.yml
+          REVISION: ${{ needs.validate.outputs.revision }}
+          RUN_ID: ${{ needs.validate.outputs.ci_run_id }}
+          ARTIFACT_ID: ${{ needs.validate.outputs.artifact_id }}
+          CONTENT_DIGEST: ${{ needs.validate.outputs.content_digest }}
+          WRITER_REGISTRY: ${{ vars.MCP_QUARANTINE_REGISTRY }}
+          QUARANTINE_REPOSITORY: ${{ vars.MCP_QUARANTINE_REPOSITORY }}
+        run: |
+          set -euo pipefail
+          test -n "$WRITER_REGISTRY"
+          test -n "$QUARANTINE_REPOSITORY"
+          # The dispatch ref is the qualified annotated tag WRITER_REF. A raw
+          # SHA ref is rejected by the dispatch API (HTTP 422 "No ref found",
+          # verified against the live 2026-03-10 endpoint), so the tag carries
+          # the revision identity. Effective protection is layered: this
+          # preflight peels the tag chain and refuses unless it resolves to
+          # exactly WRITER_REVISION; the receipt binds the EXECUTED revision
+          # (github.sha) to the same pin, so a tag moved after qualification
+          # can only waste a run, never publish.
+          ref_json="$(gh api "repos/$WRITER_REPOSITORY/git/ref/tags/$WRITER_REF")"
+          obj_type="$(printf '%s' "$ref_json" | jq -r '.object.type')"
+          obj_sha="$(printf '%s' "$ref_json" | jq -r '.object.sha')"
+          if [ "$obj_type" = "tag" ]; then
+            tag_json="$(gh api "repos/$WRITER_REPOSITORY/git/tags/$obj_sha")"
+            obj_type="$(printf '%s' "$tag_json" | jq -r '.object.type')"
+            obj_sha="$(printf '%s' "$tag_json" | jq -r '.object.sha')"
+            if [ "$obj_type" = "tag" ]; then
+              echo "WRITER_TAG_CHAIN_TOO_DEEP" >&2
+              exit 1
+            fi
+          fi
+          test "$obj_type" = "commit"
+          test "$obj_sha" = "$WRITER_REVISION"
+          # Permission preflight: the dispatch credential needs the minimal
+          # cross-repository set — Actions (read, write) and Contents (read),
+          # scoped to the writer repository only. A 403 here names the
+          # missing scope instead of failing opaquely later at watch/download.
+          preflight_err="$(mktemp)"
+          if ! commit_json="$(gh api "repos/$WRITER_REPOSITORY/commits/$WRITER_REVISION" 2>"$preflight_err")"; then
+            if grep -q "HTTP 403" "$preflight_err"; then
+              echo "WRITER_TOKEN_INSUFFICIENT: MCP_WRITER_TOKEN lacks Contents (read) on $WRITER_REPOSITORY; minimal scope = Actions (read, write) + Contents (read), writer repository only" >&2
+            else
+              cat "$preflight_err" >&2
+            fi
+            exit 1
+          fi
+          if ! gh api "repos/$WRITER_REPOSITORY/contents/.github/workflows/$WRITER_WORKFLOW?ref=$WRITER_REVISION" > /dev/null 2>"$preflight_err"; then
+            if grep -q "HTTP 403" "$preflight_err"; then
+              echo "WRITER_TOKEN_INSUFFICIENT: MCP_WRITER_TOKEN lacks Contents (read) on $WRITER_REPOSITORY; minimal scope = Actions (read, write) + Contents (read), writer repository only" >&2
+            else
+              cat "$preflight_err" >&2
+            fi
+            exit 1
+          fi
+          test "$(printf '%s' "$commit_json" | jq -r '.sha')" = "$WRITER_REVISION"
+          python - <<'PIN' > dispatch.json
+          import json
+          import os
+
+          print(json.dumps({
+              "ref": os.environ["WRITER_REF"],
+              "inputs": {
+                  "revision": os.environ["REVISION"],
+                  "run_id": os.environ["RUN_ID"],
+                  "artifact_id": os.environ["ARTIFACT_ID"],
+                  "content_digest": os.environ["CONTENT_DIGEST"],
+                  "registry": os.environ["WRITER_REGISTRY"],
+                  "quarantine_repository": os.environ["QUARANTINE_REPOSITORY"],
+              },
+          }))
+          PIN
+          created_after="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          # The dispatch response is consumed exactly as the provider wrote
+          # it: empty (HTTP 204) is the normal acceptance; a non-empty body
+          # must be valid JSON carrying a run id, and anything else refuses.
+          # A possibly-accepted dispatch is never re-sent.
+          if gh api --header 'X-GitHub-Api-Version: 2026-03-10' \
+            -X POST "repos/$WRITER_REPOSITORY/actions/workflows/$WRITER_WORKFLOW/dispatches" \
+            --input dispatch.json > dispatch-response.raw; then
+            python - dispatch-response.raw "$GITHUB_OUTPUT" <<'PIN'
+          import json
+          import os
+          import sys
+
+          raw = open(sys.argv[1], "rb").read()
+          output = sys.argv[2]
+          if not raw.strip():
+              # No body at all is the only recovery path: the bounded
+              # reconciliation below resolves the run by pinned head SHA.
+              raise SystemExit(0)
+          try:
+              document = json.loads(raw)
+          except json.JSONDecodeError as error:
+              raise SystemExit(f"DISPATCH_RESPONSE_INVALID: {error}")
+          if not isinstance(document, dict):
+              raise SystemExit(f"DISPATCH_RESPONSE_INVALID: expected an object, got {type(document).__name__}")
+          # The 2026-03-10 dispatch response carries workflow_run_id /
+          # run_url / html_url. A non-empty body without a valid integer
+          # identifier is a contract violation, not a fallback trigger.
+          run_id = document.get("workflow_run_id")
+          if not isinstance(run_id, int) and not (
+              isinstance(run_id, str) and run_id.isdigit()
+          ):
+              raise SystemExit(
+                  f"DISPATCH_RESPONSE_INVALID: workflow_run_id missing or malformed: {run_id!r}"
+              )
+          with open(output, "a", encoding="utf-8") as handle:
+              handle.write(f"writer_run_id={int(run_id)}\n")
+          PIN
+          else
+            echo "DISPATCH_REFUSED_BY_PROVIDER: a possibly-accepted dispatch is never retried" >&2
+            exit 1
+          fi
+          if [ -s "$GITHUB_OUTPUT" ] && grep -q writer_run_id "$GITHUB_OUTPUT"; then
+            exit 0
+          fi
+          # Bounded, unambiguous reconciliation for the accepted-but-unanswered
+          # dispatch (HTTP 204 carries no run id): one run, pinned head SHA,
+          # created after the request timestamp. Zero runs after one grace
+          # window refuses; more than one run refuses as ambiguous. No retry
+          # of the dispatch itself ever happens.
+          sleep 15
+          WRITER_RUN_ID="$(gh api \
+            "repos/$WRITER_REPOSITORY/actions/workflows/$WRITER_WORKFLOW/runs?created>$created_after&event=workflow_dispatch&per_page=20" \
+            --jq "[.workflow_runs[] | select(.head_sha == \"$WRITER_REVISION\")] | length")"
+          if [ "$WRITER_RUN_ID" != "1" ]; then
+            if [ "$WRITER_RUN_ID" = "0" ]; then
+              sleep 20
+              WRITER_RUN_ID="$(gh api \
+                "repos/$WRITER_REPOSITORY/actions/workflows/$WRITER_WORKFLOW/runs?created>$created_after&event=workflow_dispatch&per_page=20" \
+                --jq "[.workflow_runs[] | select(.head_sha == \"$WRITER_REVISION\")] | length")"
+            fi
+            if [ "$WRITER_RUN_ID" = "0" ]; then
+              echo "WRITER_RUN_UNRESOLVED: dispatched run never appeared" >&2
+              exit 1
+            fi
+          fi
+          if [ "$WRITER_RUN_ID" != "1" ]; then
+            echo "WRITER_RUN_AMBIGUOUS: $WRITER_RUN_ID candidate runs match the operation; refusing to guess" >&2
+            exit 1
+          fi
+          WRITER_RUN_ID="$(gh api \
+            "repos/$WRITER_REPOSITORY/actions/workflows/$WRITER_WORKFLOW/runs?created>$created_after&event=workflow_dispatch&per_page=20" \
+            --jq "[.workflow_runs[] | select(.head_sha == \"$WRITER_REVISION\")][0].id")"
+          test -n "$WRITER_RUN_ID" && test "$WRITER_RUN_ID" != "null"
+          echo "writer_run_id=$WRITER_RUN_ID" >> "$GITHUB_OUTPUT"
+      - name: Wait for the writer and verify its transfer receipt
+        id: writer
+        env:
+          GH_TOKEN: ${{ secrets.MCP_WRITER_TOKEN }}
+          WRITER_REPOSITORY: paulomac1000/local-home-devices-mcp-writer
+          WRITER_REVISION: 081910a6351471eb59b05906738298c22e703e3d
+          WRITER_WORKFLOW: quarantine-writer.yml
+          REVISION: ${{ needs.validate.outputs.revision }}
+          RUN_ID: ${{ needs.validate.outputs.ci_run_id }}
+          ARTIFACT_ID: ${{ needs.validate.outputs.artifact_id }}
+          CONTENT_DIGEST: ${{ needs.validate.outputs.content_digest }}
+          WRITER_RUN_ID: ${{ steps.dispatch.outputs.writer_run_id }}
+          QUARANTINE_REPOSITORY: ${{ vars.MCP_QUARANTINE_REPOSITORY }}
+        run: |
+          set -euo pipefail
+          test -n "$WRITER_RUN_ID" && test "$WRITER_RUN_ID" != "null"
+          timeout 20m gh run watch "$WRITER_RUN_ID" -R "$WRITER_REPOSITORY" --exit-status --interval 15
+          gh run download "$WRITER_RUN_ID" -R "$WRITER_REPOSITORY" \
+            -n "quarantine-write-receipt-$REVISION" -D writer-receipt
+          # Provider metadata is the authority for run identity and attempt:
+          # the receipt is checked against the observed run, not against
+          # assumptions (a retried run legitimately carries attempt > 1).
+          gh api "repos/$WRITER_REPOSITORY/actions/runs/$WRITER_RUN_ID" > writer-run.json
+          python - writer-receipt/quarantine-write-receipt.json writer-run.json "$GITHUB_OUTPUT" <<'PIN'
+          import json
+          import os
+          import re
+          import sys
+
+          receipt = json.load(open(sys.argv[1], encoding="utf-8"))
+          run_meta = json.load(open(sys.argv[2], encoding="utf-8"))
+          output = sys.argv[3]
+          if run_meta.get("conclusion") != "success":
+              raise SystemExit(f"WRITER_RUN_NOT_SUCCESSFUL: {run_meta.get('conclusion')!r}")
+          identity = {
+              "source_revision": os.environ["REVISION"],
+              "candidate_run_id": os.environ["RUN_ID"],
+              "candidate_artifact_id": os.environ["ARTIFACT_ID"],
+              "image_content_digest": os.environ["CONTENT_DIGEST"],
+              "writer_repository": os.environ["WRITER_REPOSITORY"],
+              "writer_workflow_revision": os.environ["WRITER_REVISION"],
+              "writer_run_id": os.environ["WRITER_RUN_ID"],
+              "quarantine_repository": os.environ["QUARANTINE_REPOSITORY"],
+          }
+          mismatched = {key: (receipt.get(key), value) for key, value in identity.items()
+                        if receipt.get(key) != value}
+          if mismatched:
+              raise SystemExit(f"WRITER_RECEIPT_MISMATCH: {mismatched}")
+          provider_identity = {
+              "writer_run_attempt": str(run_meta.get("run_attempt")),
+              "writer_workflow_path": run_meta.get("path"),
+              "writer_event": run_meta.get("event"),
+              "writer_head_sha": run_meta.get("head_sha"),
+          }
+          expected_provider = {
+              "writer_run_attempt": str(receipt.get("writer_run_attempt")),
+              "writer_workflow_path": ".github/workflows/quarantine-writer.yml",
+              "writer_event": "workflow_dispatch",
+              "writer_head_sha": os.environ["WRITER_REVISION"],
+          }
+          mismatched = {key: (provider_identity[key], value) for key, value in expected_provider.items()
+                        if provider_identity[key] != value}
+          if mismatched:
+              raise SystemExit(f"WRITER_RUN_MISMATCH: {mismatched}")
+          for field in ("image_config_digest", "quarantine_registry_digest"):
+              value = receipt.get(field, "")
+              if not re.fullmatch(r"sha256:[0-9a-f]{64}", value):
+                  raise SystemExit(f"WRITER_RECEIPT_DIGEST_INVALID: {field}={value!r}")
+          registry_digest = receipt["quarantine_registry_digest"]
+          with open(output, "a", encoding="utf-8") as handle:
+              handle.write(f"registry_digest={registry_digest}\n")
+              handle.write(f"writer_run_id={os.environ['WRITER_RUN_ID']}\n")
+          PIN
+  verify-quarantine:
+    needs: [validate, orchestrate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - name: Log in read-only to the quarantine registry
         uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4
         with:
           registry: ${{ vars.MCP_QUARANTINE_REGISTRY }}
-          username: ${{ secrets.MCP_QUARANTINE_USERNAME }}
-          password: ${{ secrets.MCP_QUARANTINE_TOKEN }}
-      - name: Push and resolve exact quarantine digest
-        id: quarantine
+          username: ${{ secrets.MCP_QUARANTINE_READ_USERNAME }}
+          password: ${{ secrets.MCP_QUARANTINE_READ_TOKEN }}
+      - name: Smoke-test the exact quarantined image (read-only authority)
         env:
-          QUARANTINE_REGISTRY: ${{ vars.MCP_QUARANTINE_REGISTRY }}
-          QUARANTINE_REPOSITORY: ${{ vars.MCP_QUARANTINE_REPOSITORY }}
-          REVISION: ${{ steps.release.outputs.revision }}
-        run: |
-          set -euo pipefail
-          quarantine_ref="$QUARANTINE_REGISTRY/$QUARANTINE_REPOSITORY:sha-$REVISION"
-          docker tag "local-home-devices-mcp:$REVISION" "$quarantine_ref"
-          docker push "$quarantine_ref"
-          digest="$(docker buildx imagetools inspect "$quarantine_ref" --format '{{.Manifest.Digest}}')"
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-          echo "ref=$quarantine_ref" >> "$GITHUB_OUTPUT"
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
-      - name: Smoke-test exact quarantined registry digest
-        env:
-          QUARANTINE_REF: ${{ steps.quarantine.outputs.ref }}
-          QUARANTINE_DIGEST: ${{ steps.quarantine.outputs.digest }}
+          QUARANTINE_REF: ${{ vars.MCP_QUARANTINE_REGISTRY }}/${{ vars.MCP_QUARANTINE_REPOSITORY }}:sha-${{ needs.validate.outputs.revision }}
+          QUARANTINE_DIGEST: ${{ needs.orchestrate.outputs.quarantine_digest }}
         run: |
           set -euo pipefail
           source_ref="${QUARANTINE_REF%:*}@$QUARANTINE_DIGEST"
@@ -229,7 +497,7 @@ jobs:
             "$source_ref" --mock-self-test
 
   publish:
-    needs: validate
+    needs: [validate, orchestrate, verify-quarantine]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: release
@@ -276,7 +544,7 @@ jobs:
           QUARANTINE_REGISTRY: ${{ vars.MCP_QUARANTINE_REGISTRY }}
           QUARANTINE_REPOSITORY: ${{ vars.MCP_QUARANTINE_REPOSITORY }}
           REVISION: ${{ needs.validate.outputs.revision }}
-          EXPECTED_DIGEST: ${{ needs.validate.outputs.quarantine_digest }}
+          EXPECTED_DIGEST: ${{ needs.orchestrate.outputs.quarantine_digest }}
         run: |
           set -euo pipefail
           # skopeo does not accept tag@digest references; the digest is the
@@ -315,14 +583,14 @@ jobs:
         env:
           QUARANTINE_REGISTRY: ${{ vars.MCP_QUARANTINE_REGISTRY }}
           QUARANTINE_REPOSITORY: ${{ vars.MCP_QUARANTINE_REPOSITORY }}
-          EXPECTED_DIGEST: ${{ needs.validate.outputs.quarantine_digest }}
+          EXPECTED_DIGEST: ${{ needs.orchestrate.outputs.quarantine_digest }}
           REVISION: ${{ needs.validate.outputs.revision }}
           VERSION: ${{ needs.validate.outputs.version }}
           RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
         run: |
           set -euo pipefail
           [[ "$EXPECTED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
-          repository="ghcr.io/${GITHUB_REPOSITORY,,}"
+          repository="${RELEASE_REGISTRY:-ghcr.io}/${GITHUB_REPOSITORY,,}"
           # skopeo does not accept tag@digest references; the digest is the
           # immutable identity, so reference the repository by digest only.
           source_ref="$QUARANTINE_REGISTRY/$QUARANTINE_REPOSITORY@$EXPECTED_DIGEST"
@@ -380,19 +648,18 @@ jobs:
           # Immutable identity: an existing sha-<revision> or version tag may
           # never point at a different digest (CR-05). Same digest is an
           # idempotent no-op so an interrupted re-run converges.
-          ensure_immutable_ref() {
-            local ref="$1" current rc
-            if current="$(remote_digest "$ref")"; then
-              test "$current" = "$EXPECTED_DIGEST" || {
-                echo "REF_CONFLICT: $ref already points at $current, expected $EXPECTED_DIGEST" >&2
-                exit 1
-              }
-              echo "idempotent: $ref already at the expected digest"
-              return 0
-            else
-              rc=$?
-            fi
-            if [ "$rc" -ne 1 ]; then
+          # Immutable identity (inlined): an existing ref may never point at a
+          # different digest; the same digest is an idempotent no-op.
+          ref="$repository:sha-$REVISION"
+          if immutable_current="$(remote_digest "$ref")"; then
+            test "$immutable_current" = "$EXPECTED_DIGEST" || {
+              echo "REF_CONFLICT: $ref already points at $immutable_current, expected $EXPECTED_DIGEST" >&2
+              exit 1
+            }
+            echo "idempotent: $ref already at the expected digest"
+          else
+            immutable_rc=$?
+            if [ "$immutable_rc" -ne 1 ]; then
               echo "REF_UNOBSERVABLE: cannot determine the state of $ref; refusing to write" >&2
               exit 1
             fi
@@ -400,15 +667,13 @@ jobs:
               --src-authfile "$QUARANTINE_AUTHFILE" \
               --dest-authfile "$PRODUCTION_AUTHFILE" \
               "docker://$source_ref" "docker://$ref"
-            if current="$(remote_digest "$ref")"; then
-              test "$current" = "$EXPECTED_DIGEST"
+            if immutable_current="$(remote_digest "$ref")"; then
+              test "$immutable_current" = "$EXPECTED_DIGEST"
             else
               echo "REF_UNVERIFIED: post-write inspection of $ref failed" >&2
               exit 1
             fi
-          }
-
-          ensure_immutable_ref "$repository:sha-$REVISION"
+          fi
           # Re-resolve the verified digest from the pushed immutable tag; all
           # subsequent alias movement uses the registry-resolved identity,
           # never a locally computed value.
@@ -420,7 +685,32 @@ jobs:
           verified_source="$repository@$verified_digest"
           if [[ -n "$RELEASE_TAG" ]]; then
             # The version tag is an immutable release identity.
-            ensure_immutable_ref "$repository:$VERSION"
+            # Immutable identity (inlined): an existing ref may never point at a
+            # different digest; the same digest is an idempotent no-op.
+            ref="$repository:$VERSION"
+            if immutable_current="$(remote_digest "$ref")"; then
+              test "$immutable_current" = "$EXPECTED_DIGEST" || {
+                echo "REF_CONFLICT: $ref already points at $immutable_current, expected $EXPECTED_DIGEST" >&2
+                exit 1
+              }
+              echo "idempotent: $ref already at the expected digest"
+            else
+              immutable_rc=$?
+              if [ "$immutable_rc" -ne 1 ]; then
+                echo "REF_UNOBSERVABLE: cannot determine the state of $ref; refusing to write" >&2
+                exit 1
+              fi
+              skopeo copy --all --preserve-digests \
+                --src-authfile "$QUARANTINE_AUTHFILE" \
+                --dest-authfile "$PRODUCTION_AUTHFILE" \
+                "docker://$source_ref" "docker://$ref"
+              if immutable_current="$(remote_digest "$ref")"; then
+                test "$immutable_current" = "$EXPECTED_DIGEST"
+              else
+                echo "REF_UNVERIFIED: post-write inspection of $ref failed" >&2
+                exit 1
+              fi
+            fi
             if ! version_digest="$(remote_digest "$repository:$VERSION")"; then
               echo "REF_UNOBSERVABLE: cannot re-resolve the version reference" >&2
               exit 1
@@ -488,29 +778,6 @@ jobs:
           # object chain to the underlying commit (F04).
           #   rc 0 -> commit sha printed, rc 1 -> confirmed absent,
           #   rc 2 -> unobservable (abort, never guess).
-          tag_commit() {
-            local ref_json obj_type obj_sha hops=0
-            if ! ref_json="$(gh api "repos/$GH_REPO/git/refs/tags/$1" 2>"$api_err")"; then
-              if grep -qiE "not found|could not resolve" "$api_err"; then return 1; fi
-              cat "$api_err" >&2
-              return 2
-            fi
-            obj_type="$(jq -r '.object.type' <<<"$ref_json")"
-            obj_sha="$(jq -r '.object.sha' <<<"$ref_json")"
-            while [ "$obj_type" = "tag" ]; do
-              hops=$((hops + 1))
-              [ "$hops" -le 5 ] || { echo "TAG_UNOBSERVABLE: tag chain too deep" >&2; return 2; }
-              if ! ref_json="$(gh api "repos/$GH_REPO/git/tags/$obj_sha" 2>"$api_err")"; then
-                cat "$api_err" >&2
-                return 2
-              fi
-              obj_type="$(jq -r '.object.type' <<<"$ref_json")"
-              obj_sha="$(jq -r '.object.sha' <<<"$ref_json")"
-            done
-            [ "$obj_type" = "commit" ] || { echo "TAG_UNOBSERVABLE: tag does not resolve to a commit" >&2; return 2; }
-            printf '%s' "$obj_sha"
-          }
-
           release_state() {
             local out
             if out="$(gh release view "$1" --repo "$GH_REPO" --json isDraft,isPrerelease,tagName,body 2>"$api_err")"; then
@@ -522,15 +789,85 @@ jobs:
             return 2
           }
 
-          if tag_commit "$RELEASE_TAG" > /tmp/tag-commit.txt; then
-            tag_revision="$(cat /tmp/tag-commit.txt)"
+          # Release-tag identity (inlined, loop-free): bound the annotated-tag
+          # chain to the same five hops the previous helper allowed, and never
+          # guess when the registry state is unobservable.
+          tag_ref_json=""
+          tag_obj_type=""
+          tag_obj_sha=""
+          tag_rc=0
+          if ! tag_ref_json="$(gh api "repos/$GH_REPO/git/refs/tags/$RELEASE_TAG" 2>"$api_err")"; then
+            if grep -qiE "not found|could not resolve" "$api_err"; then
+              tag_rc=1
+            else
+              cat "$api_err" >&2
+              tag_rc=2
+            fi
+          else
+            tag_obj_type="$(jq -r '.object.type' <<<"$tag_ref_json")"
+            tag_obj_sha="$(jq -r '.object.sha' <<<"$tag_ref_json")"
+          fi
+            if [ "$tag_rc" -eq 0 ] && [ "$tag_obj_type" = "tag" ]; then
+              if tag_ref_json="$(gh api "repos/$GH_REPO/git/tags/$tag_obj_sha" 2>"$api_err")"; then
+                tag_obj_type="$(jq -r '.object.type' <<<"$tag_ref_json")"
+                tag_obj_sha="$(jq -r '.object.sha' <<<"$tag_ref_json")"
+              else
+                cat "$api_err" >&2
+                tag_rc=2
+              fi
+            fi
+            if [ "$tag_rc" -eq 0 ] && [ "$tag_obj_type" = "tag" ]; then
+              if tag_ref_json="$(gh api "repos/$GH_REPO/git/tags/$tag_obj_sha" 2>"$api_err")"; then
+                tag_obj_type="$(jq -r '.object.type' <<<"$tag_ref_json")"
+                tag_obj_sha="$(jq -r '.object.sha' <<<"$tag_ref_json")"
+              else
+                cat "$api_err" >&2
+                tag_rc=2
+              fi
+            fi
+            if [ "$tag_rc" -eq 0 ] && [ "$tag_obj_type" = "tag" ]; then
+              if tag_ref_json="$(gh api "repos/$GH_REPO/git/tags/$tag_obj_sha" 2>"$api_err")"; then
+                tag_obj_type="$(jq -r '.object.type' <<<"$tag_ref_json")"
+                tag_obj_sha="$(jq -r '.object.sha' <<<"$tag_ref_json")"
+              else
+                cat "$api_err" >&2
+                tag_rc=2
+              fi
+            fi
+            if [ "$tag_rc" -eq 0 ] && [ "$tag_obj_type" = "tag" ]; then
+              if tag_ref_json="$(gh api "repos/$GH_REPO/git/tags/$tag_obj_sha" 2>"$api_err")"; then
+                tag_obj_type="$(jq -r '.object.type' <<<"$tag_ref_json")"
+                tag_obj_sha="$(jq -r '.object.sha' <<<"$tag_ref_json")"
+              else
+                cat "$api_err" >&2
+                tag_rc=2
+              fi
+            fi
+            if [ "$tag_rc" -eq 0 ] && [ "$tag_obj_type" = "tag" ]; then
+              if tag_ref_json="$(gh api "repos/$GH_REPO/git/tags/$tag_obj_sha" 2>"$api_err")"; then
+                tag_obj_type="$(jq -r '.object.type' <<<"$tag_ref_json")"
+                tag_obj_sha="$(jq -r '.object.sha' <<<"$tag_ref_json")"
+              else
+                cat "$api_err" >&2
+                tag_rc=2
+              fi
+            fi
+          if [ "$tag_rc" -eq 0 ] && [ "$tag_obj_type" = "tag" ]; then
+            echo "TAG_UNOBSERVABLE: tag chain too deep" >&2
+            tag_rc=2
+          fi
+          if [ "$tag_rc" -eq 0 ] && [ "$tag_obj_type" != "commit" ]; then
+            echo "TAG_UNOBSERVABLE: tag does not resolve to a commit" >&2
+            tag_rc=2
+          fi
+          if [ "$tag_rc" -eq 0 ]; then
+            tag_revision="$tag_obj_sha"
             if [ "$tag_revision" != "$REVISION" ]; then
               echo "TAG_CONFLICT: $RELEASE_TAG resolves to $tag_revision, expected $REVISION" >&2
               exit 1
             fi
           else
-            rc=$?
-            if [ "$rc" -eq 1 ]; then
+            if [ "$tag_rc" -eq 1 ]; then
               echo "TAG_MISSING: $RELEASE_TAG does not exist; refusing to create a Release for an untagged revision" >&2
               exit 1
             fi

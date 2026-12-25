@@ -28,6 +28,7 @@ import json
 import os
 import re
 import tempfile
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -252,21 +253,41 @@ class GrantLedger:
         finally:
             os.close(handle)
 
-    def consume_once(self, fingerprint: str, now: str) -> int:
+    def consume_once(
+        self,
+        fingerprint: str,
+        now: str,
+        *,
+        deadline: float | None = None,
+        expires_at: datetime | None = None,
+    ) -> int:
         """Atomically consume one operation under a single exclusive lock.
 
         Holds the flock across load -> check -> record -> fsync/replace so
         two concurrent consumers (same or different processes) cannot both
         succeed. Returns the consumed count (always 1 for a valid grant).
 
+        The lock acquisition is bounded by ``deadline`` (a monotonic
+        timestamp): contention is retried with a short sleep until the
+        deadline passes, so a contended consumer can never wait forever, and
+        the acquisition loop runs only inside a worker thread (the caller
+        hops off the event loop). ``deadline=None`` keeps a single
+        blocking attempt for direct operator tooling.
+
         Raises:
             GrantConsumedError: The grant's operation is already consumed.
             LedgerUnavailableError: The ledger is unusable or corrupt.
+            GrantExpiredError: The grant expired while the lock was contended.
         """
         handle = self._locked()
         tmp_name: str | None = None
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX)
+            _acquire_exclusive(handle, deadline)
+            # Authority may lapse while the lock was contended: the expiry
+            # check runs INSIDE the critical section, so an expired grant can
+            # never be recorded as consumed.
+            if expires_at is not None and datetime.now(UTC) >= expires_at:
+                raise ValidationError("pilot grant has expired; request a fresh operator grant")
             data = self._load()
             grants = data["grants"]
             if not isinstance(grants, dict):
@@ -344,22 +365,72 @@ def check_argument_bind(
             )
 
 
-def consume_operation(grant: PilotMutationGrant, ledger_path: Path | None) -> int:
+LOCK_MAX_WAIT_SECONDS = 2.0
+LOCK_RETRY_SLEEP_SECONDS = 0.05
+
+
+def _acquire_exclusive(handle: int, deadline: float | None) -> None:
+    """Acquire LOCK_EX without blocking the caller indefinitely.
+
+    ``deadline=None`` performs one blocking acquisition (operator tooling).
+    Otherwise contention is retried until the monotonic deadline; the caller
+    must also re-check grant expiry inside the lock, so a consumer that
+    contended past its authority fails closed instead of burning the slot.
+    """
+    if deadline is None:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        return
+    while True:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise LedgerUnavailableError(
+                    "pilot grant ledger is contended; consumption window expired"
+                ) from None
+            time.sleep(LOCK_RETRY_SLEEP_SECONDS)
+
+
+def consume_operation(
+    grant: PilotMutationGrant,
+    ledger_path: Path | None,
+    *,
+    now: datetime | None = None,
+    wait_deadline: float | None = None,
+) -> int:
     """Consume the grant's single operation and return the consumed count.
 
     Consumption is atomic under one exclusive flock and persisted in the
     operator-controlled ledger so the refusal survives restarts. A missing
-    or unusable ledger is fail-closed.
+    or unusable ledger is fail-closed. The wait for a contended ledger is
+    bounded by the grant's remaining authority (at most
+    ``LOCK_MAX_WAIT_SECONDS``), and expiry is re-checked inside the lock:
+    a grant that expires while the consumer waits is refused, never recorded.
 
     Raises:
         GrantConsumedError: The grant's operation is already consumed.
-        LedgerUnavailableError: The ledger cannot be used.
+        LedgerUnavailableError: The ledger cannot be used or stayed contended.
     """
     if ledger_path is None:
         raise LedgerUnavailableError(
             "no pilot grant ledger is configured; refusing to consume the grant "
             "without a persistent record"
         )
+    reference = now if now is not None else datetime.now(UTC)
+    expires = datetime.fromisoformat(grant.expires_at)
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=UTC)
+    remaining = (expires - reference).total_seconds()
+    deadline = time.monotonic() + max(0.0, min(LOCK_MAX_WAIT_SECONDS, remaining))
+    if wait_deadline is not None:
+        # The invocation deadline is an absolute monotonic timestamp: a
+        # caller whose budget is shorter than the grant's remaining
+        # authority must not wait longer than its own deadline.
+        deadline = min(deadline, float(wait_deadline))
     return GrantLedger(Path(ledger_path)).consume_once(
-        grant.fingerprint, datetime.now(UTC).isoformat()
+        grant.fingerprint,
+        reference.isoformat(),
+        deadline=deadline,
+        expires_at=expires,
     )

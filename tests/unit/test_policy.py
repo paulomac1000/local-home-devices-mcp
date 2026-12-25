@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+import threading
+import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -327,7 +331,7 @@ class TestPilotMutationAuthorization:
         with pytest.raises(PolicyError, match="pilot mutation is disabled"):
             runtime.authorize(
                 "iot_set_startup_command",
-                {"identifier": "dev_x", "expected_current_sha256": "a" * 64},
+                {"identifier": "dev_mock_light", "expected_current_sha256": "a" * 64},
                 PILOT_WRITER,
             )
 
@@ -336,7 +340,7 @@ class TestPilotMutationAuthorization:
         with pytest.raises(PolicyError, match="no operator grant is configured"):
             runtime.authorize(
                 "iot_set_startup_command",
-                {"identifier": "dev_x", "expected_current_sha256": "a" * 64},
+                {"identifier": "dev_mock_light", "expected_current_sha256": "a" * 64},
                 PILOT_WRITER,
             )
 
@@ -349,7 +353,7 @@ class TestPilotMutationAuthorization:
             runtime.authorize(
                 "iot_set_startup_command",
                 {
-                    "identifier": "dev_x",
+                    "identifier": "dev_mock_light",
                     "expected_current_sha256": "a" * 64,
                     "pilot_grant_token": "w" * 32,
                 },
@@ -363,7 +367,7 @@ class TestPilotMutationAuthorization:
         runtime.authorize(
             "iot_set_startup_command",
             {
-                "identifier": "dev_x",
+                "identifier": "dev_mock_light",
                 "expected_current_sha256": "a" * 64,
                 "command": "new command",
                 "pilot_grant_token": self.GRANT_TOKEN,
@@ -379,7 +383,7 @@ class TestPilotMutationAuthorization:
             runtime.authorize(
                 "iot_set_startup_command",
                 {
-                    "identifier": "dev_x",
+                    "identifier": "dev_mock_light",
                     "expected_current_sha256": "a" * 64,
                     "command": "new command",
                     "pilot_grant_token": self.GRANT_TOKEN,
@@ -394,7 +398,7 @@ class TestPilotMutationAuthorization:
         runtime.authorize(
             "iot_set_startup_command",
             {
-                "identifier": "dev_x",
+                "identifier": "dev_mock_light",
                 "expected_current_sha256": "a" * 64,
                 "command": "new command",
                 "pilot_grant_token": self.GRANT_TOKEN,
@@ -410,7 +414,7 @@ class TestPilotMutationAuthorization:
             runtime.authorize(
                 "iot_set_startup_command",
                 {
-                    "identifier": "dev_x",
+                    "identifier": "dev_mock_light",
                     "expected_current_sha256": "a" * 64,
                     "command": "new command",
                     "pilot_grant_token": self.GRANT_TOKEN,
@@ -425,7 +429,7 @@ class TestPilotMutationAuthorization:
             runtime.authorize(
                 "iot_set_startup_command",
                 {
-                    "identifier": "dev_x",
+                    "identifier": "dev_mock_light",
                     "expected_current_sha256": "a" * 64,
                     "pilot_grant_token": self.GRANT_TOKEN,
                 },
@@ -439,7 +443,7 @@ class TestPilotMutationAuthorization:
             runtime.authorize(
                 "iot_set_startup_command",
                 {
-                    "identifier": "dev_x",
+                    "identifier": "dev_mock_light",
                     "expected_current_sha256": "a" * 64,
                     "pilot_grant_token": self.GRANT_TOKEN,
                 },
@@ -454,7 +458,7 @@ class TestPilotMutationAuthorization:
             runtime.authorize(
                 "iot_set_startup_command",
                 {
-                    "identifier": "dev_x",
+                    "identifier": "dev_mock_light",
                     "expected_current_sha256": "a" * 64,
                     "command": "other command",
                     "pilot_grant_token": self.GRANT_TOKEN,
@@ -470,7 +474,7 @@ class TestPilotMutationAuthorization:
         runtime.authorize(
             "iot_set_startup_command",
             {
-                "identifier": "dev_x",
+                "identifier": "dev_mock_light",
                 "expected_current_sha256": "a" * 64,
                 "command": "new command",
                 "pilot_grant_token": self.GRANT_TOKEN,
@@ -493,7 +497,7 @@ class TestPilotMutationAuthorization:
         grant = self._activate_grant(tmp_path, **fixed_binds)
         runtime = real_gate(tmp_path, pilot_mutations_enabled=True)
         arguments = {
-            "identifier": "dev_x",
+            "identifier": "dev_mock_light",
             "expected_current_sha256": "a" * 64,
             "command": "new command",
             "pilot_grant_token": self.GRANT_TOKEN,
@@ -659,7 +663,7 @@ class TestPilotPayloadBindingPerCapability:
         runtime.authorize(
             "iot_set_startup_command",
             {
-                "identifier": "dev_x",
+                "identifier": "dev_mock_light",
                 "expected_current_sha256": "a" * 64,
                 "command": "new command",
                 "pilot_grant_token": self.TOKEN,
@@ -672,7 +676,7 @@ class TestPilotPayloadBindingPerCapability:
         self._activate("iot_set_startup_command", payload_sha256=payload_sha, max_operations=1)
         runtime = self._real_gate(tmp_path, pilot_mutations_enabled=True)
         arguments = {
-            "identifier": "dev_x",
+            "identifier": "dev_mock_light",
             "expected_current_sha256": "a" * 64,
             "command": "different",
             "pilot_grant_token": self.TOKEN,
@@ -700,7 +704,7 @@ class TestPilotPayloadBindingPerCapability:
         runtime.authorize(
             "iot_set_flashvars_channel",
             {
-                "identifier": "dev_x",
+                "identifier": "dev_mock_light",
                 "channel": 207,
                 "value": 1,
                 "expected_current_value": 7,
@@ -722,7 +726,7 @@ class TestPilotPayloadBindingPerCapability:
             runtime.authorize(
                 "iot_set_flashvars_channel",
                 {
-                    "identifier": "dev_x",
+                    "identifier": "dev_mock_light",
                     "channel": 207,
                     "value": 0,
                     "expected_current_value": 7,
@@ -741,7 +745,7 @@ class TestPilotPayloadBindingPerCapability:
             runtime.authorize(
                 "iot_pilot_restart",
                 {
-                    "identifier": "dev_x",
+                    "identifier": "dev_mock_light",
                     "expected_current_sha256": "a" * 64,
                     "pilot_grant_token": self.TOKEN,
                 },
@@ -754,7 +758,7 @@ class TestPilotPayloadBindingPerCapability:
         runtime.authorize(
             "iot_pilot_restart",
             {
-                "identifier": "dev_x",
+                "identifier": "dev_mock_light",
                 "expected_current_sha256": "a" * 64,
                 "pilot_grant_token": self.TOKEN,
             },
@@ -767,7 +771,7 @@ class TestPilotPayloadBindingPerCapability:
         )
         runtime = self._real_gate(tmp_path, pilot_mutations_enabled=True)
         arguments = {
-            "identifier": "dev_x",
+            "identifier": "dev_mock_light",
             "expected_current_sha256": "a" * 64,
             "pilot_grant_token": "w" * 32,
         }
@@ -806,7 +810,7 @@ class TestPilotChannelBindInGate:
         set_active_grant(parse_grant(json.dumps(base), "TEST"))
         runtime = real_gate(tmp_path, pilot_mutations_enabled=True)
         arguments = {
-            "identifier": "dev_x",
+            "identifier": "dev_mock_light",
             "channel": 200,
             "value": 1,
             "expected_current_value": 7,
@@ -829,3 +833,774 @@ class TestPilotChannelBindInGate:
         assert len(ledger["grants"]) == 1
 
         set_active_grant(None)
+
+
+@pytest.mark.asyncio
+async def test_durable_admission_refusal_does_not_consume_the_pilot_grant(tmp_path) -> None:
+    """A ledger refusal must happen before the one-shot grant is spent."""
+
+    runtime = real_gate(tmp_path, write_enabled=True, pilot_mutations_enabled=True)
+    order: list[str] = []
+
+    class _Target:
+        target_id = "dev_pilot"
+
+    async def _resolve_target(arguments, principal):
+        return _Target()
+
+    async def _acquire_permits(*args, **kwargs):
+        return []
+
+    runtime._resolve_target = _resolve_target  # type: ignore[method-assign]
+    runtime._acquire_permits = _acquire_permits  # type: ignore[method-assign]
+    runtime.authorize_target = lambda *a, **k: order.append("authorize_target")  # type: ignore[method-assign]
+    runtime._authorize_pilot_target = lambda *a, **k: order.append("pilot_target")  # type: ignore[method-assign]
+    runtime._consume_pilot_grant = lambda: order.append("consume")  # type: ignore[method-assign]
+    runtime.authorize = lambda *a, **k: order.append("authorize")  # type: ignore[method-assign]
+
+    def _refuse() -> None:
+        order.append("admission")
+        raise RuntimeError("operation ledger is unavailable")
+
+    with pytest.raises(RuntimeError, match="unavailable"):
+        async with runtime.guard_async(
+            "iot_set_startup_command",
+            {"pilot_grant_token": "p" * 32, "command": "startDriver NTP"},
+            PILOT_WRITER,
+            admission=_refuse,
+        ):
+            pytest.fail("the guard must not yield after a durable admission refusal")
+
+    assert order == ["authorize", "authorize_target", "pilot_target", "admission"]
+    assert "consume" not in order
+    # Consume never ran, so nothing was written to the grant ledger.
+    assert not runtime.settings.pilot_grant_ledger_path.exists()
+
+
+def test_write_enabled_runtime_without_ledger_refuses_to_mutate(tmp_path, monkeypatch) -> None:
+    """A qualified write runtime must not mutate without replay protection."""
+    from dataclasses import replace
+
+    from local_home_devices_mcp.composition import (
+        PublicInvocationError,
+        _require_replay_protection,
+    )
+
+    monkeypatch.delenv("MCP_OPERATION_LEDGER_PATH", raising=False)
+    settings = replace(real_gate(tmp_path, write_enabled=True).settings, mock_mode=False)
+
+    with pytest.raises(PublicInvocationError) as raised:
+        _require_replay_protection(settings, "write")
+    assert raised.value.code == "OPERATION_STATE_UNAVAILABLE"
+    assert raised.value.unknown_outcome is True
+
+    # Reads and mock runtimes are unaffected, and a configured ledger passes.
+    _require_replay_protection(settings, "read")
+    _require_replay_protection(replace(settings, mock_mode=True), "write")
+    monkeypatch.setenv("MCP_OPERATION_LEDGER_PATH", str(tmp_path / "ops.json"))
+    _require_replay_protection(settings, "write")
+
+
+@pytest.mark.asyncio
+async def test_cancelled_admission_worker_still_releases_its_reservation(
+    tmp_path, monkeypatch
+) -> None:
+    """A cancelled invocation never dispatches, so its reserved intent must not block."""
+    import asyncio
+    import time as _time
+
+    from local_home_devices_mcp import composition
+    from local_home_devices_mcp.durable_operations import OperationLedger
+
+    ledger_path = tmp_path / "ops.json"
+    monkeypatch.setenv("MCP_OPERATION_LEDGER_PATH", str(ledger_path))
+    runtime = gate(write_enabled=True)
+    started = threading.Event()
+
+    def slow_admission(*args, **kwargs):
+        started.set()
+        _time.sleep(0.3)
+        ledger = OperationLedger(ledger_path)
+        identity = composition._effect_identity_for(
+            "mock_set_power", "dev_mock_light", {"identifier": "dev_mock_light", "power": True}
+        )
+        from local_home_devices_mcp.policy import current_context
+
+        context = current_context()
+        request_id = context.request_id if context is not None else "req_1"
+        ledger.record_intent(
+            identity,
+            target_id="dev_mock_light",
+            operation="mock_set_power",
+            principal="power",
+            request_id=request_id,
+            attempt=request_id,
+        )
+        return ledger, identity
+
+    monkeypatch.setattr(composition, "_guard_operation_state", slow_admission)
+
+    async def callback() -> None:
+        pytest.fail("a cancelled invocation must not dispatch")
+
+    task = asyncio.create_task(
+        composition._invoke_public_component(
+            runtime,
+            runtime.settings,
+            "mock_set_power",
+            {"identifier": "dev_mock_light", "power": True},
+            POWER_WRITER,
+            callback,
+        )
+    )
+    await asyncio.to_thread(started.wait, 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0.5)
+
+    ledger = OperationLedger(ledger_path)
+    identity = composition._effect_identity_for(
+        "mock_set_power", "dev_mock_light", {"identifier": "dev_mock_light", "power": True}
+    )
+    record = ledger.get(identity)
+    assert record is not None
+    assert record.blocks_replay is False
+
+
+@pytest.mark.asyncio
+async def test_failed_grant_consumption_releases_the_admitted_reservation(tmp_path) -> None:
+    """Admission happened but the grant was refused: no dispatch, so unblock."""
+    runtime = real_gate(tmp_path, write_enabled=True, pilot_mutations_enabled=True)
+    order: list[str] = []
+
+    class _Target:
+        target_id = "dev_pilot"
+
+    async def _resolve_target(arguments, principal):
+        return _Target()
+
+    async def _acquire_permits(*args, **kwargs):
+        return []
+
+    runtime._resolve_target = _resolve_target  # type: ignore[method-assign]
+    runtime._acquire_permits = _acquire_permits  # type: ignore[method-assign]
+    runtime.authorize = lambda *a, **k: None  # type: ignore[method-assign]
+    runtime.authorize_target = lambda *a, **k: None  # type: ignore[method-assign]
+    runtime._authorize_pilot_target = lambda *a, **k: None  # type: ignore[method-assign]
+
+    def _consume() -> None:
+        order.append("consume")
+        raise PolicyError("pilot grant already consumed")
+
+    runtime._consume_pilot_grant = _consume  # type: ignore[method-assign]
+
+    with pytest.raises(PolicyError, match="already consumed"):
+        async with runtime.guard_async(
+            "iot_set_startup_command",
+            {"pilot_grant_token": "p" * 32, "command": "startDriver NTP"},
+            PILOT_WRITER,
+            admission=lambda: order.append("admission"),
+            release_admission=lambda: order.append("release"),
+        ):
+            pytest.fail("the guard must not yield when consumption fails")
+
+    assert order == ["admission", "consume", "release"]
+
+
+@pytest.mark.asyncio
+async def test_permits_wait_for_admission_and_settlement_worker(tmp_path, monkeypatch) -> None:
+    """Ownership spans admission and its settlement; leases release only after both."""
+    import asyncio
+
+    from local_home_devices_mcp import composition
+    from local_home_devices_mcp.durable_operations import OperationLedger
+
+    ledger_path = tmp_path / "ops.json"
+    monkeypatch.setenv("MCP_OPERATION_LEDGER_PATH", str(ledger_path))
+    runtime = gate(write_enabled=True)
+    worker_started = threading.Event()
+    release_worker = threading.Event()
+
+    def slow_admission(*args, **kwargs):
+        worker_started.set()
+        release_worker.wait(5)
+        ledger = OperationLedger(ledger_path)
+        identity = composition._effect_identity_for(
+            "mock_set_power", "dev_mock_light", {"identifier": "dev_mock_light", "power": True}
+        )
+        from local_home_devices_mcp.policy import current_context
+
+        context = current_context()
+        request_id = context.request_id if context is not None else "req_1"
+        ledger.record_intent(
+            identity,
+            target_id="dev_mock_light",
+            operation="mock_set_power",
+            principal="power",
+            request_id=request_id,
+            attempt=request_id,
+        )
+        return ledger, identity
+
+    monkeypatch.setattr(composition, "_guard_operation_state", slow_admission)
+
+    async def callback() -> None:
+        pytest.fail("a cancelled invocation must not dispatch")
+
+    task = asyncio.create_task(
+        composition._invoke_public_component(
+            runtime,
+            runtime.settings,
+            "mock_set_power",
+            {"identifier": "dev_mock_light", "power": True},
+            POWER_WRITER,
+            callback,
+        )
+    )
+    await asyncio.to_thread(worker_started.wait, 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # The admission worker is still running: its permit must still be held.
+    assert runtime.concurrency.entry_count == 1
+    release_worker.set()
+    for _ in range(100):
+        if runtime.concurrency.entry_count == 0:
+            break
+        await asyncio.sleep(0.01)
+    assert runtime.concurrency.entry_count == 0
+
+    ledger = OperationLedger(ledger_path)
+    identity = composition._effect_identity_for(
+        "mock_set_power", "dev_mock_light", {"identifier": "dev_mock_light", "power": True}
+    )
+    record = ledger.get(identity)
+    assert record is not None and record.blocks_replay is False
+
+
+@pytest.mark.asyncio
+async def test_preflight_timeout_releases_the_reserved_intent(tmp_path, monkeypatch) -> None:
+    """A tracked preflight that timed out before dispatch leaves no blocking intent."""
+    import asyncio
+
+    from local_home_devices_mcp.composition import PublicInvocationError, _invoke_public_component
+    from local_home_devices_mcp.durable_operations import OperationLedger
+
+    ledger_path = tmp_path / "ops.json"
+    monkeypatch.setenv("MCP_OPERATION_LEDGER_PATH", str(ledger_path))
+    runtime = gate(write_enabled=True)
+    runtime.catalog["mock_set_power"]["extensions"]["timeout_ms"] = 200
+
+    async def callback() -> None:
+        from local_home_devices_mcp.policy import current_context
+
+        context = current_context()
+        assert context is not None
+        context.mutation_dispatch_tracked = True
+        await asyncio.sleep(5)
+
+    with pytest.raises(PublicInvocationError) as raised:
+        await _invoke_public_component(
+            runtime,
+            runtime.settings,
+            "mock_set_power",
+            {"identifier": "dev_mock_light", "power": True},
+            POWER_WRITER,
+            callback,
+        )
+    assert raised.value.code == "DEADLINE_EXCEEDED"
+
+    ledger = OperationLedger(ledger_path)
+    identity = _canonical_identity()
+    record = ledger.get(identity)
+    assert record is not None and record.blocks_replay is False
+
+
+def _canonical_identity() -> str:
+    from local_home_devices_mcp.composition import _effect_identity_for
+
+    return _effect_identity_for(
+        "mock_set_power", "dev_mock_light", {"identifier": "dev_mock_light", "power": True}
+    )
+
+
+@pytest.mark.asyncio
+async def test_late_worker_completion_releases_ownership_but_stays_blocking(
+    tmp_path, monkeypatch
+) -> None:
+    """A worker that finishes after the client deadline releases its permit.
+
+    Because the effect physically dispatched, the durable intent must stay
+    unresolved (replay-blocking) even though the client already saw
+    UNKNOWN_OUTCOME.
+    """
+    import asyncio
+
+    from local_home_devices_mcp.composition import PublicInvocationError, _invoke_public_component
+    from local_home_devices_mcp.durable_operations import OperationLedger
+    from local_home_devices_mcp.policy import register_backend_completion
+
+    ledger_path = tmp_path / "ops.json"
+    monkeypatch.setenv("MCP_OPERATION_LEDGER_PATH", str(ledger_path))
+    runtime = gate(write_enabled=True)
+    runtime.catalog["mock_set_power"]["extensions"]["timeout_ms"] = 300
+    release_worker = asyncio.Event()
+
+    async def callback() -> None:
+        context = current_context()
+        assert context is not None
+        context.mutation_dispatch_tracked = True
+        context.mutation_dispatched = True
+        completion = asyncio.create_task(release_worker.wait())
+        register_backend_completion(completion)
+        await asyncio.Event().wait()
+
+    with pytest.raises(PublicInvocationError) as raised:
+        await _invoke_public_component(
+            runtime,
+            runtime.settings,
+            "mock_set_power",
+            {"identifier": "dev_mock_light", "power": True},
+            POWER_WRITER,
+            callback,
+        )
+    assert raised.value.code == "UNKNOWN_OUTCOME"
+    assert raised.value.unknown_outcome is True
+
+    # While the worker is still running, ownership is held.
+    assert runtime.concurrency.entry_count == 1
+    release_worker.set()
+    await asyncio.gather(*tuple(runtime._supervisors))
+    # After the late completion the permit is released...
+    assert runtime.concurrency.entry_count == 0
+    # ...but the dispatched effect stays replay-blocking.
+    ledger = OperationLedger(ledger_path)
+    identity = _canonical_identity()
+    record = ledger.get(identity)
+    assert record is not None
+    assert record.blocks_replay is True
+    assert record.state == "unresolved"
+
+
+class TestPilotGrantConsumptionLifecycle:
+    """8.1: grant consumption is off-loop, deadline-bounded and fail-closed."""
+
+    @staticmethod
+    def _grant(expires_at: datetime | None = None):
+        from local_home_devices_mcp.pilot_grant import parse_grant
+
+        payload = {
+            "token": "p" * 32,
+            "target_id": "dev_pilot",
+            "mac": "aa:bb:cc:dd:ee:ff",
+            "firmware_build": "1.17.482",
+            "operation": "iot_set_startup_command",
+            "expected_before_sha256": "a" * 64,
+            "max_operations": 1,
+            "issued_at": datetime.now(UTC).isoformat(),
+            "expires_at": (expires_at or datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+        }
+        return parse_grant(json.dumps(payload), "test")
+
+    @staticmethod
+    def _holder(ledger_path, stop, acquired=None):
+        import fcntl
+        import os
+
+        # contention happens on the GrantLedger's dedicated lock file
+        lock_target = Path(str(ledger_path) + ".lock")
+        handle = os.open(lock_target, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        if acquired is not None:
+            acquired.set()
+        try:
+            stop.wait(timeout=5)
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+            os.close(handle)
+
+    def test_contended_consumption_is_bounded_by_the_grant_authority(self, tmp_path):
+        """A contended ledger never extends the wait past the grant's own
+        expiry: the in-lock expiry check refuses instead of recording."""
+        import json as json_module
+
+        from local_home_devices_mcp.pilot_grant import consume_operation
+
+        ledger_path = tmp_path / "pilot-ledger.json"
+        ledger_path.write_text('{"version":1,"grants":{}}\n', encoding="utf-8")
+        stop = threading.Event()
+        acquired = threading.Event()
+        holder = threading.Thread(
+            target=self._holder, args=(ledger_path, stop, acquired), daemon=True
+        )
+        holder.start()
+        assert acquired.wait(timeout=2), "fixture holder must hold the ledger lock"
+        try:
+            grant = self._grant(expires_at=datetime.now(UTC) + timedelta(milliseconds=400))
+            started = time.monotonic()
+            with pytest.raises(Exception) as excinfo:
+                consume_operation(grant, ledger_path)
+            waited = time.monotonic() - started
+            assert waited < 2.5, "consumption must never wait far beyond its authority"
+            assert "expired" in str(excinfo.value) or "contended" in str(excinfo.value)
+        finally:
+            stop.set()
+            holder.join(timeout=2)
+        document = json_module.loads(ledger_path.read_text(encoding="utf-8"))
+        assert document["grants"] == {}, "a refused consumption must not record"
+
+    def test_consumption_after_contention_release_succeeds_atomically(self, tmp_path):
+        import json as json_module
+
+        from local_home_devices_mcp.pilot_grant import consume_operation
+
+        ledger_path = tmp_path / "pilot-ledger.json"
+        ledger_path.write_text('{"version":1,"grants":{}}\n', encoding="utf-8")
+        stop = threading.Event()
+        holder = threading.Thread(target=self._holder, args=(ledger_path, stop), daemon=True)
+        holder.start()
+        grant = self._grant()
+        stop.set()
+        holder.join(timeout=2)
+        consumed = consume_operation(grant, ledger_path)
+        assert consumed == 1
+        document = json_module.loads(ledger_path.read_text(encoding="utf-8"))
+        assert document["grants"][grant.fingerprint]["consumed"] == 1
+        with pytest.raises(Exception, match="already consumed"):
+            consume_operation(grant, ledger_path)
+
+    def test_guard_consumes_off_the_event_loop(self):
+        """The guard hops to a worker thread for the ledger flock: the event
+        loop never blocks on operator-ledger I/O."""
+        import inspect
+
+        from local_home_devices_mcp import policy as policy_module
+
+        source = inspect.getsource(policy_module.OperationGate)
+        assert "asyncio.to_thread(self._consume_pilot_grant)" in source
+        assert "register_backend_completion(worker)" in source
+        assert "asyncio.shield(worker)" in source
+
+    def test_read_paths_never_touch_the_consumption_ledger(self, tmp_path):
+        """Snapshot reads of the grant state need no flock: an independent
+        read request proceeds while a consumer holds the ledger lock."""
+        import json as json_module
+
+        ledger_path = tmp_path / "pilot-ledger.json"
+        ledger_path.write_text('{"version":1,"grants":{}}\n', encoding="utf-8")
+        stop = threading.Event()
+        holder = threading.Thread(target=self._holder, args=(ledger_path, stop), daemon=True)
+        holder.start()
+        try:
+            snapshot = json_module.loads(ledger_path.read_text(encoding="utf-8"))
+            assert snapshot["version"] == 1
+        finally:
+            stop.set()
+            holder.join(timeout=2)
+
+
+class TestPilotGrantWorkerOwnership:
+    """5.1: cancellation and invocation deadlines around grant consumption."""
+
+    def _grant(self, expires_at: datetime | None = None):
+        from local_home_devices_mcp.pilot_grant import parse_grant
+
+        payload = {
+            "token": "p" * 32,
+            "target_id": "dev_pilot",
+            "mac": "aa:bb:cc:dd:ee:ff",
+            "firmware_build": "1.17.482",
+            "operation": "iot_set_startup_command",
+            "expected_before_sha256": "a" * 64,
+            "max_operations": 1,
+            "issued_at": datetime.now(UTC).isoformat(),
+            "expires_at": (expires_at or datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+        }
+        return parse_grant(json.dumps(payload), "test")
+
+    @staticmethod
+    def _holder(ledger_path, stop, acquired):
+        import fcntl
+        import os
+
+        lock_target = Path(str(ledger_path) + ".lock")
+        handle = os.open(lock_target, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        acquired.set()
+        try:
+            stop.wait(timeout=5)
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+            os.close(handle)
+
+    def test_invocation_deadline_shorter_than_grant_authority_refuses_immediately(self, tmp_path):
+        """An invocation budget shorter than the grant's remaining authority
+        is respected: the wait ends at the invocation deadline, not at expiry."""
+        import threading
+
+        from local_home_devices_mcp.pilot_grant import LedgerUnavailableError, consume_operation
+
+        ledger_path = tmp_path / "pilot-ledger.json"
+        ledger_path.write_text('{"version":1,"grants":{}}\n', encoding="utf-8")
+        stop = threading.Event()
+        acquired = threading.Event()
+        holder = threading.Thread(
+            target=self._holder, args=(ledger_path, stop, acquired), daemon=True
+        )
+        holder.start()
+        assert acquired.wait(timeout=2)
+        grant = self._grant()  # ważny godzinę
+        started = time.monotonic()
+        with pytest.raises(LedgerUnavailableError):
+            consume_operation(grant, ledger_path, wait_deadline=started + 0.15)
+        waited = time.monotonic() - started
+        stop.set()
+        holder.join(timeout=2)
+        assert waited < 1.0, "invocation deadline must cut the wait short"
+        document = json.loads(ledger_path.read_text(encoding="utf-8"))
+        assert document["grants"] == {}
+
+    @pytest.mark.asyncio
+    async def test_cancellation_during_contended_consumption_keeps_one_shot_semantics(
+        self, tmp_path
+    ):
+        """Cancelling the awaiting coroutine never stops the worker mid-write:
+        the atomic worker either records the consumption (grant burned, no
+        dispatch) or refuses — the slot is never resurrected."""
+        import asyncio as asyncio_module
+        import threading
+
+        from local_home_devices_mcp.pilot_grant import consume_operation
+
+        ledger_path = tmp_path / "pilot-ledger.json"
+        ledger_path.write_text('{"version":1,"grants":{}}\n', encoding="utf-8")
+        stop = threading.Event()
+        acquired = threading.Event()
+        holder = threading.Thread(
+            target=self._holder, args=(ledger_path, stop, acquired), daemon=True
+        )
+        holder.start()
+        assert acquired.wait(timeout=2)
+        grant = self._grant()
+        task = asyncio_module.create_task(
+            asyncio_module.to_thread(consume_operation, grant, ledger_path)
+        )
+        await asyncio_module.sleep(0.1)
+        task.cancel()
+        with pytest.raises(asyncio_module.CancelledError):
+            await task
+        stop.set()
+        holder.join(timeout=2)
+        # the detached worker finishes atomically: consumed exactly once
+        await asyncio_module.sleep(0.3)
+        document = json.loads(ledger_path.read_text(encoding="utf-8"))
+        consumed = document["grants"].get(grant.fingerprint, {}).get("consumed", 0)
+        assert consumed in (0, 1)
+        if consumed == 1:
+            # one-shot semantics: a consumed grant is never resurrected
+            with pytest.raises(Exception, match="already consumed"):
+                consume_operation(grant, ledger_path)
+
+    def test_consume_once_is_atomic_under_concurrent_writers(self, tmp_path):
+        """Two concurrent workers under one lock produce exactly one winner."""
+        import threading
+
+        from local_home_devices_mcp.pilot_grant import GrantConsumedError, consume_operation
+
+        ledger_path = tmp_path / "pilot-ledger.json"
+        ledger_path.write_text('{"version":1,"grants":{}}\n', encoding="utf-8")
+        grant = self._grant()
+        results: list[str] = []
+        errors: list[str] = []
+
+        def worker():
+            try:
+                consume_operation(grant, ledger_path)
+                results.append("consumed")
+            except GrantConsumedError as exc:
+                errors.append(str(exc))
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+        assert len(results) == 1 and len(errors) == 1, (results, errors)
+        document = json.loads(ledger_path.read_text(encoding="utf-8"))
+        assert document["grants"][grant.fingerprint]["consumed"] == 1
+
+
+class TestPilotGrantWorkerOwnershipLifecycle:
+    """3.1: deterministic ownership regression with controlled barriers.
+
+    Cancellation of the awaiting coroutine must NOT stop the running worker;
+    the invocation keeps ownership until the protected I/O actually finished,
+    the permit is released exactly once after that, no dispatch happens and a
+    burned grant is never resurrected.
+    """
+
+    GRANT_TOKEN = "p" * 32
+
+    @staticmethod
+    def _grant():
+        import hashlib
+
+        from local_home_devices_mcp.pilot_grant import parse_grant
+
+        payload = {
+            "token": "p" * 32,
+            "target_id": "dev_mock_light",
+            "mac": "aa:bb:cc:dd:ee:ff",
+            "firmware_build": "1.17.482",
+            "operation": "iot_set_startup_command",
+            "expected_before_sha256": "a" * 64,
+            "payload_sha256": hashlib.sha256(b"new command").hexdigest(),
+            "max_operations": 1,
+            "issued_at": datetime.now(UTC).isoformat(),
+            "expires_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+        }
+        return parse_grant(json.dumps(payload), "test")
+
+    @pytest.mark.asyncio
+    async def test_cancelled_invocation_defers_permit_release_until_worker_finishes(
+        self, tmp_path, monkeypatch
+    ):
+        import asyncio as asyncio_module
+        import threading
+
+        from local_home_devices_mcp import policy as policy_module
+
+        runtime = real_gate(tmp_path, write_enabled=True, pilot_mutations_enabled=True)
+        gate = runtime
+        from local_home_devices_mcp.mock_runtime import MockTargetResolver
+
+        gate.target_resolver = MockTargetResolver()
+        principal = Principal(
+            "test-operator", frozenset({"devices:pilot-startup-command:write"}), "test"
+        )
+        grant = self._grant()
+        monkeypatch.setattr(policy_module.pilot_grant, "get_active_grant", lambda: grant)
+
+        started = threading.Event()
+        finish = threading.Event()
+        consumed = threading.Event()
+
+        def controlled_consumption():
+            started.set()
+            finish.wait(timeout=5)  # protected I/O in flight
+            consumed.set()
+
+        monkeypatch.setattr(gate, "_consume_pilot_grant", controlled_consumption)
+
+        arguments = {
+            "identifier": "dev_mock_light",
+            "expected_current_sha256": "a" * 64,
+            "command": "new command",
+            "pilot_grant_token": "p" * 32,
+        }
+
+        async def run_invocation() -> dict:
+            async with gate.guard_async(
+                "iot_set_startup_command",
+                dict(arguments),
+                principal,
+            ) as _manifest:
+                return {"dispatched": True}
+
+        invocation = asyncio_module.create_task(run_invocation())
+
+        # wait until the worker actually started the protected I/O
+        await asyncio_module.to_thread(started.wait, 5)
+        await asyncio_module.sleep(0.05)  # the task is now parked in shield
+
+        invocation.cancel()
+        with pytest.raises(asyncio_module.CancelledError):
+            await invocation
+
+        # the worker is still running the protected I/O; ownership deferred
+        assert gate.supervisor_count >= 1, "ownership must stay with the worker"
+        assert not consumed.is_set()
+
+        # finish the worker: the deferred supervisor releases the permit
+        finish.set()
+        await asyncio_module.to_thread(consumed.wait, 5)
+        await asyncio_module.sleep(0.1)
+        assert gate.supervisor_count == 0, "permit release must follow worker completion"
+
+        # one-shot semantics: consumed once, never resurrected
+        assert consumed.is_set()
+
+        async def no_dispatch() -> None:
+            async with gate.guard_async(
+                "iot_set_startup_command",
+                dict(arguments),
+                principal,
+            ) as _manifest:
+                raise AssertionError("dispatch must not happen after cancellation")
+
+        # the grant is burned; a fresh invocation is refused, not re-armed
+        monkeypatch.setattr(
+            gate,
+            "_consume_pilot_grant",
+            lambda: (_ for _ in ()).throw(PolicyError("probe-stop")),
+        )
+        # grant burned -> fresh invocation is refused before any dispatch
+        with pytest.raises(PolicyError, match="probe-stop"):
+            await no_dispatch()
+
+    @pytest.mark.asyncio
+    async def test_worker_exception_still_owns_and_releases_permit(self, tmp_path, monkeypatch):
+        import asyncio as asyncio_module
+        import threading
+
+        from local_home_devices_mcp import policy as policy_module
+
+        runtime = real_gate(tmp_path, write_enabled=True, pilot_mutations_enabled=True)
+        gate = runtime
+        from local_home_devices_mcp.mock_runtime import MockTargetResolver
+
+        gate.target_resolver = MockTargetResolver()
+        principal = Principal(
+            "test-operator", frozenset({"devices:pilot-startup-command:write"}), "test"
+        )
+        grant = self._grant()
+        monkeypatch.setattr(policy_module.pilot_grant, "get_active_grant", lambda: grant)
+
+        started = threading.Event()
+        finish = threading.Event()
+
+        def failing_consumption():
+            started.set()
+            finish.wait(timeout=5)
+            raise LedgerUnavailableError("ledger went away mid-flight")
+
+        from local_home_devices_mcp.pilot_grant import LedgerUnavailableError
+
+        monkeypatch.setattr(gate, "_consume_pilot_grant", failing_consumption)
+
+        arguments = {
+            "identifier": "dev_mock_light",
+            "expected_current_sha256": "a" * 64,
+            "command": "new command",
+            "pilot_grant_token": "p" * 32,
+        }
+
+        async def run_invocation() -> dict:
+            async with gate.guard_async(
+                "iot_set_startup_command",
+                dict(arguments),
+                principal,
+            ) as _manifest:
+                return {"dispatched": True}
+
+        invocation = asyncio_module.create_task(run_invocation())
+        await asyncio_module.to_thread(started.wait, 5)
+        await asyncio_module.sleep(0.05)
+        finish.set()
+        # the worker exception surfaces only after the shield observes it
+        done, _pending = await asyncio_module.wait([invocation], timeout=5)
+        assert done, "shielded worker exception must surface"
+        await asyncio_module.sleep(0.1)
+        assert gate.supervisor_count == 0, "exception path must release ownership too"

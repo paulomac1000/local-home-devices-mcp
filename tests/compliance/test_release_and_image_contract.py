@@ -56,7 +56,7 @@ def test_container_installs_only_from_hash_locked_wheelhouse() -> None:
 
 def test_major_version_matches_breaking_contract() -> None:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert project["project"]["version"] == "2.0.0"
+    assert project["project"]["version"] == "2.1.0"
 
 
 def test_release_uses_quarantine_digest_and_non_executing_publisher() -> None:
@@ -74,7 +74,11 @@ def test_release_uses_quarantine_digest_and_non_executing_publisher() -> None:
     assert "QUARANTINE_INVALID: ghcr.io quarantine must use a distinct" in validate
     assert 'test "${QUARANTINE_REPOSITORY,,}" != "${PRODUCTION_REPOSITORY,,}"' in validate
     assert "docker load" in validate
-    assert "Smoke-test exact quarantined registry digest" in validate
+    # The quarantined image is smoke-tested under read-only authority in a
+    # dedicated job that cannot touch production credentials.
+    assert "Smoke-test the exact quarantined image (read-only authority)" in validate
+    assert "verify-quarantine" in validate
+    assert "needs: [validate, orchestrate, verify-quarantine]" in publisher
     # Promotion preserves the tested manifest digest through per-side
     # credentials (no same-host docker-login overwrite, no candidate bytes).
     # The quarantine ref embeds the quarantine username (a registered secret);
