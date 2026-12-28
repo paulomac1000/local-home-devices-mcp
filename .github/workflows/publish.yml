@@ -250,8 +250,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.MCP_WRITER_TOKEN }}
           WRITER_REPOSITORY: paulomac1000/local-home-devices-mcp-writer
-          WRITER_REVISION: 081910a6351471eb59b05906738298c22e703e3d
-          WRITER_REF: writer-v2
+          WRITER_REVISION: 797de5d9e1999ecae2417a9e75b5773528801297
+          WRITER_REF: writer-v3
           WRITER_WORKFLOW: quarantine-writer.yml
           REVISION: ${{ needs.validate.outputs.revision }}
           RUN_ID: ${{ needs.validate.outputs.ci_run_id }}
@@ -403,7 +403,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.MCP_WRITER_TOKEN }}
           WRITER_REPOSITORY: paulomac1000/local-home-devices-mcp-writer
-          WRITER_REVISION: 081910a6351471eb59b05906738298c22e703e3d
+          WRITER_REVISION: 797de5d9e1999ecae2417a9e75b5773528801297
           WRITER_WORKFLOW: quarantine-writer.yml
           REVISION: ${{ needs.validate.outputs.revision }}
           RUN_ID: ${{ needs.validate.outputs.ci_run_id }}
