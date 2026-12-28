@@ -830,10 +830,12 @@ class TestSimplifiedSingleRepoPublication:
         run = next(
             s["run"] for s in doc["jobs"]["quarantine"]["steps"] if s.get("id") == "quarantine"
         )
-        assert 'expected_manifest="$(skopeo inspect "oci-archive:${archive}"' in run
+        assert 'expected_manifest="$(skopeo inspect "$source_transport"' in run
         assert "CONTENT_DIGEST" in run
         assert "REF_CONFLICT" in run and "REF_UNOBSERVABLE" in run
         assert "docker load" not in run
+        assert "--preserve-digests" in run
+        assert "ARCHIVE_FORMAT_UNRECOGNIZED" in run
 
     def test_simplified_credential_rejects_non_ghcr_registry(self):
         import yaml as _yaml
