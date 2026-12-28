@@ -10,7 +10,7 @@ verification: Run the virtual-environment tests, real transport probes, exact-ar
 
 # Local Home Devices MCP
 
-Version 2.0.0 is a fail-closed compatibility migration. It removes the legacy SSE/REST execution surfaces and changes public response, target-selection, and retry semantics, so the change is intentionally a major version.
+Version 2.1.0 adds durable operation state, forensic detail capture and operator reconciliation on top of the 2.0.0 fail-closed compatibility migration. The 2.0.0 change removed the legacy SSE/REST execution surfaces and changed public response, target-selection, and retry semantics.
 
 The branch is an implementation candidate, not an approved ai-skills maturity claim. Candidate-local CI is diagnostic; final adoption requires immutable external verifier evidence and an independent review bound to the exact accepted SHA.
 

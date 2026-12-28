@@ -184,7 +184,7 @@ def test_mcp_client_never_dials_the_raw_docker_socket(
 ) -> None:
     """The MCP-side client only ever constructs connections to the sidecar socket."""
 
-    from tools.hikvision.sidecar_client import get_container_status
+    from tools.iot_hikvision import get_container_status
 
     server, socket_path, worker = _start_sidecar(tmp_path)
     dialed: list[str] = []
@@ -199,8 +199,8 @@ def test_mcp_client_never_dials_the_raw_docker_socket(
     try:
         with (
             patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_TOKEN": _TEST_TOKEN}),
-            patch("tools.hikvision.sidecar_transport.current_context", return_value=context),
-            patch("tools.hikvision.sidecar_transport.SIDECAR_SOCKET_PATH", str(socket_path)),
+            patch("tools.iot_hikvision.current_context", return_value=context),
+            patch("tools.iot_hikvision.SIDECAR_SOCKET_PATH", str(socket_path)),
         ):
             assert get_container_status()["running"] is True
     finally:
@@ -215,16 +215,15 @@ def test_mcp_client_never_dials_the_raw_docker_socket(
 def test_missing_token_denies_before_any_socket_io(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from tools.hikvision.sidecar_client import get_container_status
-    from tools.hikvision.sidecar_transport import SidecarUnavailable
+    from tools.iot_hikvision import SidecarUnavailable, get_container_status
 
     monkeypatch.delenv("HIKVISION_DOCKER_SIDECAR_TOKEN", raising=False)
     with (
         patch(
-            "tools.hikvision.sidecar_transport.current_context",
+            "tools.iot_hikvision.current_context",
             return_value=_mock_context(),
         ),
-        patch("tools.hikvision.sidecar_transport.UnixHTTPConnection") as connection,
+        patch("tools.iot_hikvision.UnixHTTPConnection") as connection,
         pytest.raises(SidecarUnavailable),
     ):
         get_container_status()

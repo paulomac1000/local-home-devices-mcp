@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import contextlib
 import json
 import logging
+import os
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
 from typing import Any, TypeVar
 
 from .artifacts import ArtifactError, ArtifactStore
 from .config import Settings, load_settings
+from .durable_operations import OperationLedger, OperationLedgerError
+from .effect_identity import canonical_effect_identity
+from .forensics import ForensicStore
 from .http_boundary import HttpBoundaryMiddleware, set_wire_response_limit
 from .legacy_compat import (
     LegacyRegistrationProxy,
@@ -19,7 +26,7 @@ from .legacy_compat import (
     LegacyToolFailure,
 )
 from .manifests import (
-    MANIFEST_SCHEMA_VERSION,
+    CATALOG_SCHEMA_VERSION,
     SERVER_HARD_MAX_RESPONSE_BYTES,
     ManifestError,
     is_runtime_active,
@@ -60,20 +67,25 @@ class PublicInvocationError(RuntimeError):
         *,
         retryable: bool = False,
         unknown_outcome: bool = False,
+        raw_detail_ref: str | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.retryable = retryable
         self.unknown_outcome = unknown_outcome
+        self.raw_detail_ref = raw_detail_ref
 
     def payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "code": self.code,
             "message": self.message,
             "retryable": self.retryable,
             "unknown_outcome": self.unknown_outcome,
         }
+        if self.raw_detail_ref is not None:
+            payload["raw_detail_ref"] = self.raw_detail_ref
+        return payload
 
     def __str__(self) -> str:
         return json.dumps(self.payload(), sort_keys=True, separators=(",", ":"))
@@ -83,7 +95,7 @@ def package_version() -> str:
     try:
         return version("local-home-devices-mcp")
     except PackageNotFoundError:
-        return "2.0.0"
+        return "2.1.0"
 
 
 def _build_auth(settings: Settings) -> Any | None:
@@ -247,6 +259,256 @@ def effective_response_limit(
     )
 
 
+def _operation_ledger() -> OperationLedger | None:
+    """Return the durable operation ledger when the operator configured one.
+
+    The path is operator configuration (``MCP_OPERATION_LEDGER_PATH``), never
+    model input. Without it the boundary keeps its previous behaviour; the
+    qualified deployment sets it so unresolved effects stay replay-blocking.
+    """
+    raw = os.environ.get("MCP_OPERATION_LEDGER_PATH", "").strip()
+    return OperationLedger(Path(raw)) if raw else None
+
+
+def _require_replay_protection(settings: Settings, operation_kind: str) -> None:
+    """A qualified write runtime must not mutate without a durable ledger."""
+    if operation_kind not in {"write", "destructive"} or settings.mock_mode:
+        return
+    if os.environ.get("MCP_OPERATION_LEDGER_PATH", "").strip():
+        return
+    raise PublicInvocationError(
+        "OPERATION_STATE_UNAVAILABLE",
+        "this write-enabled runtime has no durable operation ledger configured; "
+        "refusing to mutate without replay protection",
+        unknown_outcome=True,
+    )
+
+
+async def _settle_abandoned_admission(
+    worker: asyncio.Task[tuple[OperationLedger | None, str | None]],
+    context: InvocationContext | None,
+) -> None:
+    """Wait for the owned admission worker and release the intent it reserved.
+
+    The whole responsibility (waiting for the worker and settling) is one
+    completion task; leases are held until it finishes, and the intent is
+    resolved only when no dispatch could have happened.
+    """
+    try:
+        ledger, identity = await worker
+    except BaseException:
+        return
+    if ledger is None or identity is None:
+        return
+    if context is not None:
+        with context.dispatch_lock:
+            if context.mutation_dispatched or context.mutation_dispatch_tracked:
+                return
+    with contextlib.suppress(OperationLedgerError):
+        await asyncio.to_thread(ledger.resolve, identity, attempt=_required_attempt(context))
+
+
+def _effect_identity_for(
+    capability_name: str,
+    target_id: str,
+    arguments: Mapping[str, Any],
+) -> str:
+    return canonical_effect_identity(target_id, capability_name, arguments)
+
+
+def _guard_operation_state(
+    capability_name: str,
+    operation_kind: str,
+    arguments: Mapping[str, Any],
+    active_context: InvocationContext | None,
+    deadline: float | None = None,
+) -> tuple[OperationLedger | None, str | None]:
+    """Refuse a replay before any backend I/O and persist the intent.
+
+    A ledger that is configured but unusable fails closed: an unrecorded
+    mutation would let a later call replay an unresolved effect.
+    """
+    ledger = _operation_ledger()
+    if ledger is None or operation_kind not in {"write", "destructive"}:
+        return None, None
+    if active_context is None or active_context.target is None:
+        return None, None
+    identity = _effect_identity_for(capability_name, active_context.target.target_id, arguments)
+    try:
+        if ledger.blocks_replay(identity, deadline=deadline):
+            raise PublicInvocationError(
+                "UNRESOLVED_OUTCOME",
+                "an earlier operation on this effect is unresolved; "
+                "reconcile the device state before any retry",
+                unknown_outcome=True,
+            )
+        ledger.record_intent(
+            identity,
+            target_id=active_context.target.target_id,
+            operation=capability_name,
+            principal=active_context.principal.subject,
+            request_id=active_context.request_id,
+            attempt=active_context.request_id,
+            deadline=deadline,
+        )
+    except OperationLedgerError as exc:
+        raise PublicInvocationError(
+            "OPERATION_STATE_UNAVAILABLE",
+            "durable operation state is unavailable; refusing to mutate",
+        ) from exc
+    return ledger, identity
+
+
+def _required_attempt(context: InvocationContext | None) -> str:
+    """The attempt token is identity-bound: settling without it must refuse
+    (a suppressed refusal leaves the record blocking, never mis-settles)."""
+    if context is None or not context.request_id:
+        from local_home_devices_mcp.durable_operations import OperationLedgerError
+
+        raise OperationLedgerError("attempt is required for every operation transition")
+    return context.request_id
+
+
+def _resolve_operation_state(
+    ledger: OperationLedger | None, identity: str | None, *, attempt: str
+) -> None:
+    if ledger is None or identity is None:
+        return
+    try:
+        ledger.resolve(identity, attempt=attempt)
+    except OperationLedgerError as exc:  # pragma: no cover - defensive
+        raise PublicInvocationError(
+            "OPERATION_STATE_UNAVAILABLE",
+            "durable operation state could not be updated after success",
+        ) from exc
+
+
+def _mark_operation_unresolved(
+    ledger: OperationLedger | None, identity: str | None, *, attempt: str
+) -> None:
+    if ledger is None or identity is None:
+        return
+    with contextlib.suppress(OperationLedgerError):
+        ledger.mark_unresolved(identity, attempt=attempt)
+
+
+def _forensic_store() -> ForensicStore | None:
+    raw = os.environ.get("MCP_FORENSIC_ROOT", "").strip()
+    return ForensicStore(Path(raw)) if raw else None
+
+
+def _active_target_id(active_context: InvocationContext | None) -> str | None:
+    if active_context is None or active_context.target is None:
+        return None
+    return active_context.target.target_id
+
+
+def _capture_forensic_detail(
+    exc: BaseException,
+    active_context: InvocationContext | None,
+) -> str | None:
+    store = _forensic_store()
+    if store is None:
+        return None
+    return store.capture(
+        exc,
+        operation_id=getattr(active_context, "operation_id", "") or "-",
+        target_id=_active_target_id(active_context),
+    )
+
+
+VERIFIED_OUTCOMES = frozenset({"APPLIED_VERIFIED", "NO_CHANGE_VERIFIED", "REFUSED_NO_MUTATION"})
+UNRESOLVED_OUTCOMES = frozenset(
+    {
+        "MUTATION_OUTCOME_UNKNOWN",
+        "READBACK_MISMATCH",
+        "ACK_SCHEDULED",
+        "APPLIED_UNVERIFIED",
+        "DEADLINE_EXCEEDED",
+        "CANCELLED",
+    }
+)
+
+
+def _receipt_sources(result: Any) -> tuple[list[Mapping[str, Any]], Any]:
+    """Return every canonical receipt mapping plus the bare envelope, if any."""
+    if isinstance(result, Mapping):
+        sources: list[Mapping[str, Any]] = [result]
+        envelope = None
+    else:
+        structured = getattr(result, "structured_content", None)
+        sources = [structured] if isinstance(structured, Mapping) else []
+        envelope = result
+    for source in list(sources):
+        error = source.get("error")
+        if isinstance(error, Mapping):
+            sources.append(error)
+    return sources, envelope
+
+
+def _normalize_receipt(result: Any) -> tuple[set[str], bool, set[bool]]:
+    """Collect outcomes, unknown flags and every success flag from one receipt."""
+    sources, envelope = _receipt_sources(result)
+    outcomes: set[str] = set()
+    unknown = False
+    successes: set[bool] = set()
+    for source in sources:
+        outcome = source.get("outcome")
+        if isinstance(outcome, str):
+            outcomes.add(outcome)
+        if source.get("unknown_outcome") is True:
+            unknown = True
+        if isinstance(source.get("success"), bool):
+            successes.add(source["success"])
+    if envelope is not None:
+        attribute = getattr(envelope, "outcome", None)
+        if isinstance(attribute, str):
+            outcomes.add(attribute)
+        if getattr(envelope, "unknown_outcome", None) is True:
+            unknown = True
+    return outcomes, unknown, successes
+
+
+def _settlement_for_result(result: Any, *, mutation: bool = True) -> str:
+    """Map one callback result to a durable settlement decision, failing closed.
+
+    A normal return is not proof of a confirmed physical effect. Only one
+    unambiguous, non-contradictory verified outcome settles a mutation; nested
+    unknown flags, conflicting receipts and acceptance/unverified outcomes keep
+    replay blocking.
+    """
+    outcomes, unknown, successes = _normalize_receipt(result)
+    if unknown or len(outcomes) > 1 or len(successes) > 1:
+        return "unresolved"
+    success = next(iter(successes), None)
+    outcome = next(iter(outcomes), None)
+    if outcome in UNRESOLVED_OUTCOMES:
+        return "unresolved"
+    if outcome in VERIFIED_OUTCOMES:
+        if outcome in {"APPLIED_VERIFIED", "NO_CHANGE_VERIFIED"} and success is False:
+            return "unresolved"
+        return "resolved"
+    if not mutation:
+        return "resolved"
+    return "unresolved"
+
+
+def _settle_operation_state(
+    ledger: OperationLedger | None,
+    identity: str | None,
+    result: Any,
+    *,
+    mutation: bool = True,
+    attempt: str,
+) -> None:
+    if ledger is None or identity is None:
+        return
+    if _settlement_for_result(result, mutation=mutation) == "unresolved":
+        _mark_operation_unresolved(ledger, identity, attempt=attempt)
+        return
+    _resolve_operation_state(ledger, identity, attempt=attempt)
+
+
 async def _invoke_public_component[T](
     gate: OperationGate,
     settings: Settings,
@@ -263,16 +525,74 @@ async def _invoke_public_component[T](
     operation_kind = str(manifest["operation_kind"])
     execution_started = False
     active_context: InvocationContext | None = None
+    admitted: list[tuple[OperationLedger | None, str | None]] = []
+
+    _require_replay_protection(settings, operation_kind)
+
+    async def _admit() -> None:
+        # Runs inside the guard after target resolution and identity derivation
+        # but before the one-shot grant is consumed. Ledger I/O is blocking, so
+        # it runs in a worker; the worker is owned by the invocation so a
+        # cancellation cannot orphan its result.
+        context = current_context()
+        worker = asyncio.create_task(
+            asyncio.to_thread(
+                _guard_operation_state,
+                capability_name,
+                operation_kind,
+                arguments,
+                context,
+                None if context is None else context.deadline,
+            )
+        )
+        if context is not None:
+            context.ownership.completion = worker
+        try:
+            # Shield: cancelling the invocation must not cancel the ledger worker
+            # mid-write; ownership is kept and its result is settled on completion.
+            admitted.append(await asyncio.shield(worker))
+            if context is not None:
+                context.ownership.completion = None
+        except asyncio.CancelledError:
+            settle = asyncio.create_task(_settle_abandoned_admission(worker, context))
+            if context is not None:
+                context.ownership.completion = settle
+
+            def _clear(task: asyncio.Task[None], ctx: InvocationContext | None = context) -> None:
+                if ctx is not None and ctx.ownership.completion is task:
+                    ctx.ownership.completion = None
+
+            settle.add_done_callback(_clear)
+            raise
+
+    async def _release_admission() -> None:
+        if admitted and admitted[0][0] is not None and admitted[0][1] is not None:
+            ledger, identity = admitted[0]
+            assert ledger is not None and identity is not None
+            context = current_context()
+            await asyncio.to_thread(ledger.resolve, identity, attempt=_required_attempt(context))
+
     try:
         async with gate.guard_async(
             capability_name,
             arguments,
             principal,
             deadline=deadline,
+            admission=_admit,
+            release_admission=_release_admission,
         ):
             execution_started = True
             active_context = current_context()
+            ledger, identity = admitted[0] if admitted else (None, None)
             result = await callback()
+            await asyncio.to_thread(
+                _settle_operation_state,
+                ledger,
+                identity,
+                result,
+                mutation=operation_kind in {"write", "destructive"},
+                attempt=_required_attempt(active_context),
+            )
             if encoded_response_bytes(result) > maximum:
                 raise PublicInvocationError(
                     "RESPONSE_TOO_LARGE",
@@ -287,7 +607,31 @@ async def _invoke_public_component[T](
         unknown = (
             execution_started and operation_kind in {"write", "destructive"} and may_have_dispatched
         )
+        if (
+            not unknown
+            and execution_started
+            and operation_kind in {"write", "destructive"}
+            and active_context is not None
+            and active_context.mutation_dispatch_tracked
+            and not active_context.mutation_dispatched
+        ):
+            # Preflight ended without dispatch: the reserved intent can be released.
+            ledger_value = locals().get("ledger")
+            identity_value = locals().get("identity")
+            if ledger_value is not None and identity_value is not None:
+                with contextlib.suppress(OperationLedgerError):
+                    await asyncio.to_thread(
+                        ledger_value.resolve,
+                        identity_value,
+                        attempt=active_context.request_id,
+                    )
         if unknown:
+            await asyncio.to_thread(
+                _mark_operation_unresolved,
+                locals().get("ledger"),
+                locals().get("identity"),
+                attempt=_required_attempt(active_context),
+            )
             raise PublicInvocationError(
                 "UNKNOWN_OUTCOME",
                 "operation deadline exceeded after mutation execution started; "
@@ -328,7 +672,12 @@ async def _invoke_public_component[T](
             capability_name,
             type(exc).__name__,
         )
-        raise PublicInvocationError("INTERNAL", "internal component failure") from exc
+        detail_ref = _capture_forensic_detail(exc, active_context)
+        raise PublicInvocationError(
+            "INTERNAL",
+            "internal component failure",
+            raw_detail_ref=detail_ref,
+        ) from exc
 
 
 def _unwrap_legacy_failure(exc: BaseException) -> LegacyToolFailure | None:
@@ -660,7 +1009,7 @@ def capability_document(settings: Settings | None = None) -> str:
     catalog = build_public_catalog(raw)
     return json.dumps(
         {
-            "schema_version": MANIFEST_SCHEMA_VERSION,
+            "schema_version": CATALOG_SCHEMA_VERSION,
             "server_version": package_version(),
             "sdk_family": "fastmcp",
             "sdk_version": "3.4.6",

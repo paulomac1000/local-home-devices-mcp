@@ -24,13 +24,13 @@ def test_normalization_adds_canonical_contract():
         "iot_get_device_power",
         raw("iot_get_device_power"),
     )
-    assert manifest["schema_version"] == MANIFEST_SCHEMA_VERSION == 1
+    assert manifest["schema_version"] == MANIFEST_SCHEMA_VERSION == 2
     assert manifest["id"] == "iot_get_device_power"
     assert manifest["operation_kind"] == "read"
     assert manifest["risk"] == "low"
     assert manifest["active_state"] == "active"
     assert manifest["authorization_scopes"] == ["devices:read"]
-    assert manifest["concurrency"] == {"scope": "target", "limit": 1}
+    assert manifest["concurrency"] == {"scope": "target", "limit": 1, "queue_limit": 1}
     assert manifest["extensions"]["confidentiality"] == "public"
     assert manifest["extensions"]["target_binding"]["silent_fallback"] is False
     assert "side_effects" not in manifest
@@ -43,7 +43,7 @@ def test_read_positive_mutation_claims_are_forced_fail_closed():
         "iot_get_device_power",
         raw("iot_get_device_power"),
     )
-    assert manifest["idempotent"] is False
+    assert manifest["idempotent"] is True
     assert manifest["retryable"] is False
     assert manifest["reversible"] is False
     assert manifest["idempotency_key_required"] is False
@@ -159,3 +159,56 @@ def test_hikvision_restart_stays_inactive_when_sidecar_is_enabled(
     manifest = normalize_manifest("hikvision_restart_container", raw("hikvision_restart_container"))
 
     assert manifest["active_state"] == "inactive"
+
+
+def _valid_v2_manifest() -> dict:
+    from copy import deepcopy
+
+    from local_home_devices_mcp.manifests import normalize_manifest
+    from local_home_devices_mcp.mock_runtime import MOCK_MANIFESTS
+
+    return deepcopy(normalize_manifest("mock_get_state", MOCK_MANIFESTS["mock_get_state"]))
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("idempotency", {}),
+        ("reconciliation", None),
+        ("result_bounded", "yes"),
+        ("contract_revision", None),
+        ("publication", {"model": "unknown", "implies_verification": False}),
+        ("runtime_identity", {"supported": "no", "level": "none"}),
+    ],
+)
+def test_v2_blocks_are_validated_semantically(field: str, value: object) -> None:
+    from local_home_devices_mcp.manifests import ManifestError, validate_manifest
+
+    manifest = _valid_v2_manifest()
+    manifest[field] = value
+    with pytest.raises(ManifestError):
+        validate_manifest(manifest)
+
+
+def test_missing_idempotent_is_rejected_before_upgrade() -> None:
+    """A canonical read without idempotent is refused, not silently repaired."""
+    from local_home_devices_mcp.manifests import ManifestError, normalize_manifest
+
+    raw = _valid_v2_manifest()
+    raw.pop("idempotent")
+    raw["schema_version"] = 1
+    with pytest.raises(ManifestError, match="idempotent"):
+        normalize_manifest("mock_get_state", raw)
+
+
+def test_snapshot_creation_declares_artifact_publication_without_fake_reconciliation() -> None:
+    from local_home_devices_mcp.manifests import normalize_manifest
+    from local_home_devices_mcp.mock_runtime import MOCK_MANIFESTS
+
+    manifest = normalize_manifest("mock_capture_snapshot", MOCK_MANIFESTS["mock_capture_snapshot"])
+    assert manifest["publication"] == {"model": "artifact", "implies_verification": False}
+    assert manifest["reconciliation"] == {
+        "supported": False,
+        "required_after_ambiguous_dispatch": True,
+        "method": "none",
+    }

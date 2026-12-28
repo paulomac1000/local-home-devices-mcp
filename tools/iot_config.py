@@ -34,7 +34,8 @@ from tools.constants import (
     sanitize_response_data,
     start_tool_context,
 )
-from tools.http_session import DeviceConnectionError, _build_url, _DeviceHttpSession
+from tools.device_http_transport import DeviceConnectionError, _DeviceHttpSession
+from tools.http_session_urls import _build_url
 from tools.validators import (
     ValidationError,
     validate_ascii_command_payload,

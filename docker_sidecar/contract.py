@@ -7,6 +7,9 @@ from typing import Final, Literal, NewType
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from docker_sidecar.primitives import MonotonicDeadline
+from docker_sidecar.primitives import remaining_seconds as remaining_seconds
+
 TARGET_ID: Final = "hikvision-doorbell"
 ALLOWED_OPERATIONS: Final = frozenset({"status", "logs"})
 _SINCE_PATTERN: Final = r"^[1-9][0-9]{0,2}[smh]$"
@@ -17,7 +20,6 @@ MAX_UNIX_TIMESTAMP_SECONDS: Final = 253_402_300_799
 MAX_INVOCATION_DURATION_SECONDS: Final = 15.0
 RelativeSeconds = NewType("RelativeSeconds", int)
 UnixTimestampSeconds = NewType("UnixTimestampSeconds", int)
-MonotonicDeadline = NewType("MonotonicDeadline", float)
 
 
 class InvalidRequest(ValueError):
@@ -71,10 +73,3 @@ def parse_relative_duration(value: str) -> RelativeSeconds:
     if not 1 <= duration <= MAX_RELATIVE_LOG_SECONDS:
         raise InvalidRequest("log time window is outside the supported bound")
     return RelativeSeconds(duration)
-
-
-def remaining_seconds(deadline: MonotonicDeadline) -> float:
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError("Docker sidecar invocation deadline expired")
-    return remaining

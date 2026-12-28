@@ -288,10 +288,10 @@ def test_repo_claims_plan_format_and_catalog_scope() -> None:
     # artifact claims carry the exact wheel/image content binding and probe
     # commands, so verify_artifact can match content_digest/commands_digest
     artifacts = {claim["subject"]: claim for claim in claims if claim["kind"] == "artifact"}
-    wheel = artifacts.get("local_home_devices_mcp-2.0.0-py3-none-any.whl")
+    wheel = artifacts.get("local_home_devices_mcp-2.1.0-py3-none-any.whl")
     image = artifacts.get("local-home-devices-mcp exact container image archive")
     assert wheel is not None and image is not None
-    assert wheel["content_path"] == "evidence/dist/local_home_devices_mcp-2.0.0-py3-none-any.whl"
+    assert wheel["content_path"] == "evidence/dist/local_home_devices_mcp-2.1.0-py3-none-any.whl"
     assert image["content_path"] == "evidence/image.tar.gz"
     assert wheel["execution_id"] == "wheel" and image["execution_id"] == "container"
     assert wheel["commands"] == [

@@ -11,7 +11,7 @@ from local_home_devices_mcp.composition import (
 )
 from local_home_devices_mcp.config import load_settings
 from local_home_devices_mcp.manifests import (
-    MANIFEST_SCHEMA_VERSION,
+    CATALOG_SCHEMA_VERSION,
     is_runtime_active,
 )
 from local_home_devices_mcp.public_catalog import build_public_catalog
@@ -31,7 +31,7 @@ def _describe_capabilities() -> dict[str, Any]:
     active = [manifest for manifest in catalog.values() if is_runtime_active(manifest)]
     return {
         "server": "local-home-devices-mcp",
-        "schema_version": MANIFEST_SCHEMA_VERSION,
+        "schema_version": CATALOG_SCHEMA_VERSION,
         "server_version": package_version(),
         "sdk_family": "fastmcp",
         "sdk_version": "3.4.6",

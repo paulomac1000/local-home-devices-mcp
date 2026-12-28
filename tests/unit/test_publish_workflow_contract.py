@@ -726,3 +726,41 @@ class TestRegistryAbsenceClassification:
             if registry.exists()
             else True
         )
+
+
+class TestShaDispatchCannotReachProduction:
+    """F4: a SHA-dispatched run validates and drives the qualified quarantine
+    writer only. Production promotion, attestation and the GitHub Release
+    require a v* release tag; the production job is gated on release_tag."""
+
+    def test_publish_job_is_gated_on_release_tag(self):
+        import yaml as _yaml
+
+        doc = _yaml.safe_load(WORKFLOW.read_text())
+        publish = doc["jobs"]["publish"]
+        assert publish.get("if") == "needs.validate.outputs.release_tag != ''", (
+            "publish job must be skipped when no release tag is present "
+            "(SHA dispatch must not promote, attest or release)"
+        )
+
+    def test_promote_and_attest_live_only_in_the_gated_job(self):
+        import yaml as _yaml
+
+        doc = _yaml.safe_load(WORKFLOW.read_text())
+        for job_name, job in doc["jobs"].items():
+            text = str(job.get("steps", []))
+            if "Promote exact tested digest" in text or "attest@" in text:
+                assert job_name == "publish", (
+                    f"production promotion/attestation found in job {job_name}"
+                )
+
+    def test_readonly_verification_job_is_not_release_gated(self):
+        """The quarantine read-only verification job still runs for a SHA
+        dispatch (pre-publication R6 rehearsal needs it)."""
+        import yaml as _yaml
+
+        doc = _yaml.safe_load(WORKFLOW.read_text())
+        verify = doc["jobs"]["verify-quarantine"]
+        assert "release_tag" not in str(verify.get("if", "")), (
+            "read-only verification must stay available for SHA dispatches"
+        )

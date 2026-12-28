@@ -20,7 +20,7 @@ from local_home_devices_mcp.policy import OperationGate, PolicyError, Principal
 def test_mock_catalog_is_canonical_and_has_no_legacy_top_level_fields():
     catalog = normalize_catalog(MOCK_MANIFESTS)
     for capability_id, manifest in catalog.items():
-        assert manifest["schema_version"] == MANIFEST_SCHEMA_VERSION == 1
+        assert manifest["schema_version"] == MANIFEST_SCHEMA_VERSION == 2
         assert manifest["id"] == capability_id
         assert manifest["active_state"] == "active"
         assert "side_effects" not in manifest
@@ -139,5 +139,5 @@ def test_non_target_capability_uses_capability_concurrency() -> None:
     manifest = normalize_manifest(
         "describe_iot_capabilities", TOOL_MANIFESTS["describe_iot_capabilities"]
     )
-    assert manifest["concurrency"] == {"scope": "capability", "limit": 1}
+    assert manifest["concurrency"] == {"scope": "capability", "limit": 1, "queue_limit": 1}
     assert manifest["extensions"]["target_binding"]["selector"] == "none"

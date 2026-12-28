@@ -15,7 +15,7 @@ concurrency:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  AI_SKILLS_REVISION: b54fc6b27ea80b36a70d5de73445970e17f55789
+  AI_SKILLS_REVISION: a94d46f13f5ce4b91c1ec43d61211f0045073a70
 
 jobs:
   quality:
@@ -260,10 +260,9 @@ jobs:
             -e MCP_HTTP_DEVELOPMENT_MODE=1 \
             local-home-devices-mcp:${GITHUB_SHA}
           trap 'docker logs local-home-devices-mcp-test; docker rm -f local-home-devices-mcp-test' EXIT
-          for attempt in $(seq 1 50); do
-            curl --fail --silent http://127.0.0.1:9102/health && break
-            sleep 0.2
-          done
+          curl --fail --silent --show-error --max-time 20 \
+            --retry 50 --retry-delay 0 --retry-connrefused --retry-all-errors \
+            http://127.0.0.1:9102/health
           python scripts/mcp_transport_probe.py http http://127.0.0.1:9102/mcp --token "${READ_TOKEN}"
       - name: Export already tested image
         run: |
@@ -362,7 +361,7 @@ jobs:
       - name: Assemble evidence workspace
         run: |
           mkdir -p evidence/dist evidence/executions
-          cp wheel-artifact/dist/local_home_devices_mcp-2.0.0-py3-none-any.whl evidence/dist/
+          cp wheel-artifact/dist/local_home_devices_mcp-2.1.0-py3-none-any.whl evidence/dist/
           cp image-artifact/image.tar.gz evidence/image.tar.gz
           cp test-evidence/evidence/executions/test.json evidence/executions/test.json
           cp wheel-artifact/evidence/executions/wheel.json evidence/executions/wheel.json
@@ -377,7 +376,7 @@ jobs:
           python scripts/privacy_gate.py \
             --paths pytest-results.xml \
             --roots evidence \
-            --allow-binary evidence/image.tar.gz evidence/dist/local_home_devices_mcp-2.0.0-py3-none-any.whl
+            --allow-binary evidence/image.tar.gz evidence/dist/local_home_devices_mcp-2.1.0-py3-none-any.whl
       - name: Write canonical evidence reports
         env:
           GITHUB_TOKEN: ${{ github.token }}

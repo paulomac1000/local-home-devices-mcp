@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 
 def test_sidecar_activation_is_configuration_only_and_never_probes_socket() -> None:
-    from tools.hikvision.docker_client import _docker_available
+    from tools.hikvision.sidecar_client import _docker_available
 
     with (
         patch.dict("os.environ", {"HIKVISION_DOCKER_SIDECAR_ENABLED": "0"}),

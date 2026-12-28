@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.1.0] - 2026-12-20
+
+### Added
+- **Durable operation state**: mutations record an intent in a durable ledger (`MCP_OPERATION_LEDGER_PATH`) keyed by canonical effect identity; unresolved effects stay replay-blocking across grant rotation, restart and cleanup until an operator with `operator:reconcile` authority reconciles them. Admission runs before the one-shot grant is consumed.
+- **Forensic detail store**: bounded, confined failure records (`MCP_FORENSIC_ROOT`) readable only with `operator:diagnostics` authority; cleanup only touches forensic-owned files.
+- **Canonical effect identity**: explicit per-capability effect projection with schema defaults; selector aliases of the same bound target share identity; `pilot_grant_token`, request ids, timeouts and preconditions never split identity.
+
+### Changed
+- A write-enabled non-mock runtime without `MCP_OPERATION_LEDGER_PATH` refuses to mutate (`OPERATION_STATE_UNAVAILABLE`).
+- `docker-compose.yml` persists the ledger and forensic root on the data volume.
+- Capability manifests (schema 2) validate nested blocks semantically and declare artifact publication/reconciliation for snapshot creation.
+
 ## [Unreleased]
 
 ### Fixed (release-tooling reconciliation)
