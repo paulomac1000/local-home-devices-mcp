@@ -124,9 +124,12 @@ def test_present_returns_manifest_digest(tmp_path: Path) -> None:
     assert rc == 0 and out == "sha256:" + "a" * 64
 
 
+@pytest.mark.real_system
 @pytest.mark.skipif(
-    shutil.which("skopeo") is None or shutil.which("docker") is None,
-    reason="skopeo and docker are required for the transfer discriminator",
+    os.getenv("RUN_REAL_SYSTEM_TESTS") != "1"
+    or shutil.which("skopeo") is None
+    or shutil.which("docker") is None,
+    reason="opt-in RUN_REAL_SYSTEM_TESTS=1 with docker and skopeo is required",
 )
 def test_identity_preserving_transfer_on_disposable_registry(tmp_path: Path) -> None:
     """Build a tiny OCI archive, verify its manifest digest, transfer it with

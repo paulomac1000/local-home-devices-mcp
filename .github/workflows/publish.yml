@@ -295,9 +295,13 @@ jobs:
           # Detect the actual archive format before choosing the skopeo transport:
           # CI exports docker save | gzip, but containerd-backed Docker can emit
           # an OCI layout; never guess and never relabel the tested bytes.
-          if tar -tzf "$archive" | grep -q '^blobs/sha256/'; then
+          # Capture the complete listing once: grep -q inside a pipeline can
+          # close the pipe early (SIGPIPE on tar) and pipefail would misread a
+          # valid archive as unrecognized.
+          archive_listing="$(tar -tzf "$archive")"
+          if printf '%s\n' "$archive_listing" | grep -q '^blobs/sha256/'; then
             source_transport="oci-archive:${archive}"
-          elif tar -tzf "$archive" | grep -q '^manifest.json$'; then
+          elif printf '%s\n' "$archive_listing" | grep -q '^manifest\.json$'; then
             source_transport="docker-archive:${archive}"
           else
             echo "ARCHIVE_FORMAT_UNRECOGNIZED: $archive is neither an OCI layout nor a Docker archive" >&2
@@ -317,24 +321,42 @@ jobs:
           repo_name="${quarantine_ref%:*}"
           tag_name="${quarantine_ref##*:}"
           remote_digest() {
-            local out err combined
+            local out err line combined
             err="$(mktemp)"
             if out="$(skopeo inspect "docker://$1" --format '{{.Digest}}' 2>"$err")"; then
               rm -f "$err"; printf '%s' "$out"; return 0
             fi
             combined="$(cat "$err")"
-            if printf '%s' "$combined" | grep -Fq "reading manifest ${tag_name} in ${repo_name}:" \
-               && printf '%s' "$combined" | grep -qiE ': (manifest unknown|not found|no such manifest|name unknown)($|")' ; then
-              rm -f "$err"; return 1
-            fi
-            if printf '%s' "$combined" | grep -Fq "Error retrieving manifest for image \"docker://${1}\": " \
-               && printf '%s' "$combined" | grep -qiE 'manifest unknown|not found|no such manifest|name unknown'; then
-              rm -f "$err"; return 1
-            fi
-            if printf '%s' "$combined" | grep -Fq "ERROR: ${1}: " \
-               && printf '%s' "$combined" | grep -qiE 'not found|manifest unknown|no such manifest|name unknown'; then
-              rm -f "$err"; return 1
-            fi
+            # Per-line, end-anchored absence matching: the SAME line must name
+            # this exact reference AND end with the absence token. Credential-
+            # helper, auth, transport, unrelated-reference, contradictory and
+            # multi-line combinations stay UNOBSERVABLE.
+            while IFS= read -r line; do
+              case "$line" in
+                *"reading manifest ${tag_name} in ${repo_name}: manifest unknown"* \
+                  | *"reading manifest ${tag_name} in ${repo_name}: not found"* \
+                  | *"reading manifest ${tag_name} in ${repo_name}: no such manifest"* \
+                  | *"reading manifest ${tag_name} in ${repo_name}: name unknown"* \
+                  | *"Error retrieving manifest for image \"docker://${1}\": manifest unknown"* \
+                  | *"Error retrieving manifest for image \"docker://${1}\": not found"* \
+                  | *"Error retrieving manifest for image \"docker://${1}\": no such manifest"* \
+                  | *"ERROR: ${1}: not found"* \
+                  | *"ERROR: ${1}: manifest unknown"* \
+                  | *"ERROR: ${1}: no such manifest"* \
+                  | *"ERROR: ${1}: name unknown"*)
+                  # The matched form must terminate the line (optionally with a
+                  # closing quote or period) so trailing extra diagnostics
+                  # cannot piggyback on an unrelated absence token.
+                  case "$line" in
+                    *"manifest unknown"|*"manifest unknown\""|*"manifest unknown."|\
+                    *"not found"|*"not found\""|*"not found."|\
+                    *"no such manifest"|*"no such manifest\""|*"no such manifest."|\
+                    *"name unknown"|*"name unknown\""|*"name unknown.")
+                      rm -f "$err"; return 1 ;;
+                  esac
+                  ;;
+              esac
+            done <<< "$combined"
             cat "$err" >&2; rm -f "$err"; return 2
           }
           if current="$(remote_digest "$quarantine_ref")"; then
