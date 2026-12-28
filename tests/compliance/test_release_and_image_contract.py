@@ -78,7 +78,7 @@ def test_release_uses_quarantine_digest_and_non_executing_publisher() -> None:
     # dedicated job that cannot touch production credentials.
     assert "Smoke-test the exact quarantined image (read-only authority)" in validate
     assert "verify-quarantine" in validate
-    assert "needs: [validate, orchestrate, verify-quarantine]" in publisher
+    assert "needs: [validate, quarantine, verify-quarantine]" in publisher
     # Promotion preserves the tested manifest digest through per-side
     # credentials (no same-host docker-login overwrite, no candidate bytes).
     # The quarantine ref embeds the quarantine username (a registered secret);
