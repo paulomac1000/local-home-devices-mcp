@@ -136,7 +136,11 @@ def test_identity_preserving_transfer_on_disposable_registry(tmp_path: Path) -> 
 
     build = tmp_path / "img"
     build.mkdir()
-    (build / "Dockerfile").write_text('FROM scratch\nLABEL behavior.test="1"\n', encoding="utf-8")
+    (build / "hello.txt").write_text("hello\n", encoding="utf-8")
+    (build / "Dockerfile").write_text(
+        'FROM scratch\nCOPY hello.txt /hello.txt\nLABEL behavior.test="1"\n',
+        encoding="utf-8",
+    )
     subprocess.run(
         ["docker", "build", "-q", "-t", "behavior-fixture:local", str(build)],
         capture_output=True,
