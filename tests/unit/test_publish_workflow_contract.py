@@ -764,3 +764,81 @@ class TestShaDispatchCannotReachProduction:
         assert "release_tag" not in str(verify.get("if", "")), (
             "read-only verification must stay available for SHA dispatches"
         )
+
+
+class TestSimplifiedSingleRepoPublication:
+    """Operator-accepted retirement of the separate writer repository:
+    single-repository quarantine stage using the short-lived job GITHUB_TOKEN,
+    with no broad PAT, no cross-repo dispatch and SR-04 release-tag gating."""
+
+    def test_no_cross_repo_writer_dispatch_or_broad_pat(self):
+        import yaml as _yaml
+
+        doc = _yaml.safe_load(WORKFLOW.read_text())
+        text = WORKFLOW.read_text()
+        assert "orchestrate" not in doc["jobs"]
+        assert "MCP_WRITER_TOKEN" not in text
+        assert "CANDIDATE_READ_TOKEN" not in text
+        assert "MCP_QUARANTINE_TOKEN" not in text
+        assert "actions/workflows/" not in text
+        assert "dispatches" not in text
+
+    def test_quarantine_uses_short_lived_github_token_with_packages_write(self):
+        import yaml as _yaml
+
+        doc = _yaml.safe_load(WORKFLOW.read_text())
+        q = doc["jobs"]["quarantine"]
+        assert q["permissions"]["packages"] == "write"
+        assert q["permissions"]["contents"] == "read"
+        steps = str(q["steps"])
+        assert "secrets.GITHUB_TOKEN" in steps
+        assert "skopeo copy" in steps and "oci-archive:" in steps
+        assert "docker load" not in steps
+        assert "REF_UNOBSERVABLE" in steps and "REF_CONFLICT" in steps
+
+    def test_sha_dispatch_cannot_reach_production(self):
+        import yaml as _yaml
+
+        doc = _yaml.safe_load(WORKFLOW.read_text())
+        assert doc["jobs"]["publish"]["if"] == "needs.validate.outputs.release_tag != ''"
+        assert doc["jobs"]["verify-quarantine"]["permissions"] == {}
+
+    def test_publish_job_never_executes_candidate_code(self):
+        import yaml as _yaml
+
+        doc = _yaml.safe_load(WORKFLOW.read_text())
+        pub = str(doc["jobs"]["publish"]["steps"])
+        assert "actions/checkout" not in pub
+        assert "docker load" not in pub
+        assert "docker run" not in pub
+        assert "skopeo copy" in pub
+
+    def test_quarantine_downloads_from_validated_ci_run(self):
+        import yaml as _yaml
+
+        doc = _yaml.safe_load(WORKFLOW.read_text())
+        q = doc["jobs"]["quarantine"]
+        dl = next(s for s in q["steps"] if "download-artifact" in str(s.get("uses")))
+        assert dl["with"]["run-id"] == "${{ needs.validate.outputs.ci_run_id }}"
+        assert dl["with"]["github-token"] == "${{ github.token }}"
+        assert q["permissions"]["actions"] == "read"
+
+    def test_archive_checksum_and_manifest_digest_are_distinct(self):
+        import yaml as _yaml
+
+        doc = _yaml.safe_load(WORKFLOW.read_text())
+        run = next(
+            s["run"] for s in doc["jobs"]["quarantine"]["steps"] if s.get("id") == "quarantine"
+        )
+        assert 'expected_manifest="$(skopeo inspect "oci-archive:${archive}"' in run
+        assert "CONTENT_DIGEST" in run
+        assert "REF_CONFLICT" in run and "REF_UNOBSERVABLE" in run
+        assert "docker load" not in run
+
+    def test_simplified_credential_rejects_non_ghcr_registry(self):
+        import yaml as _yaml
+
+        doc = _yaml.safe_load(WORKFLOW.read_text())
+        text = str(doc["jobs"]["quarantine"]["steps"])
+        assert "QUARANTINE_REGISTRY_UNSUPPORTED" in text
+        assert "'registry': 'ghcr.io'" in text
