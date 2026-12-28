@@ -143,14 +143,17 @@ def test_identity_preserving_transfer_on_disposable_registry(tmp_path: Path) -> 
         text=True,
         check=True,
     )
-    archive = tmp_path / "image.tar.gz"
-    with open(archive, "wb") as handle:
-        save = subprocess.run(
-            ["docker", "save", "behavior-fixture:local"], capture_output=True, check=True
-        )
-        import gzip
+    raw = tmp_path / "image.tar"
+    save = subprocess.run(
+        ["docker", "save", "-o", str(raw), "behavior-fixture:local"],
+        capture_output=True,
+        text=True,
+    )
+    assert save.returncode == 0, save.stderr[-500:]
+    import gzip
 
-        handle.write(gzip.compress(save.stdout, mtime=0))
+    archive = tmp_path / "image.tar.gz"
+    archive.write_bytes(gzip.compress(raw.read_bytes(), mtime=0))
     # Convert the Docker-save archive into a real OCI layout for the transport.
     oci_dir = tmp_path / "oci"
     subprocess.run(
