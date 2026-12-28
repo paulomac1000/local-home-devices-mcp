@@ -498,6 +498,12 @@ jobs:
 
   publish:
     needs: [validate, orchestrate, verify-quarantine]
+    # Production promotion, attestation and the GitHub Release happen ONLY for
+    # a release that carries a v* release tag. A SHA dispatch validates and
+    # drives the qualified quarantine writer for pre-publication R6 rehearsal:
+    # the read-only verification job still runs, but this production job is
+    # skipped — no production effect before the release gates.
+    if: needs.validate.outputs.release_tag != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: release
