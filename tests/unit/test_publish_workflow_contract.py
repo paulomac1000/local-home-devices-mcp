@@ -837,6 +837,50 @@ class TestSimplifiedSingleRepoPublication:
         assert "--preserve-digests" in run
         assert "ARCHIVE_FORMAT_UNRECOGNIZED" in run
 
+    def test_quarantine_reconciles_complete_observation_before_absence(self):
+        import yaml as _yaml
+
+        doc = _yaml.safe_load(WORKFLOW.read_text())
+        run = next(
+            s["run"] for s in doc["jobs"]["quarantine"]["steps"] if s.get("id") == "quarantine"
+        )
+        assert "is_absence_line()" in run
+        assert "confirmed=0" in run and "break" in run
+        assert "Reconcile the COMPLETE observation before authorizing absence" in run
+
+    def test_quarantine_qualifies_single_image_identity_before_registry_io(self):
+        import yaml as _yaml
+
+        doc = _yaml.safe_load(WORKFLOW.read_text())
+        run = next(
+            s["run"] for s in doc["jobs"]["quarantine"]["steps"] if s.get("id") == "quarantine"
+        )
+        assert "ARCHIVE_IDENTITY_AMBIGUOUS" in run
+        assert "index.json carries" in run and "manifest.json entries" in run
+        assert run.index("ARCHIVE_IDENTITY_AMBIGUOUS") < run.index("skopeo copy")
+
+    def test_quarantine_reads_registry_config_and_manifest_identity(self):
+        import yaml as _yaml
+
+        doc = _yaml.safe_load(WORKFLOW.read_text())
+        run = next(
+            s["run"] for s in doc["jobs"]["quarantine"]["steps"] if s.get("id") == "quarantine"
+        )
+        assert 'config_fingerprint "docker://${quarantine_ref}"' in run
+        assert "registry_config=$current_config" in run
+        assert "registry_config=$pushed_config" in run
+        assert 'test "$pushed_config" = "$expected_config"' in run
+
+    def test_quarantine_is_idempotent_only_on_matching_manifest_and_config(self):
+        import yaml as _yaml
+
+        doc = _yaml.safe_load(WORKFLOW.read_text())
+        run = next(
+            s["run"] for s in doc["jobs"]["quarantine"]["steps"] if s.get("id") == "quarantine"
+        )
+        assert "idempotent:" in run
+        assert run.index('current_config="$(config_fingerprint') < run.index('echo "idempotent:')
+
     def test_simplified_credential_rejects_non_ghcr_registry(self):
         import yaml as _yaml
 

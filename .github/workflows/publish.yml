@@ -289,8 +289,8 @@ jobs:
           quarantine_ref="${QUARANTINE_REGISTRY}/${QUARANTINE_REPOSITORY}:sha-${REVISION}"
           # Four DISTINCT identities are kept separate:
           #   CONTENT_DIGEST     = sha256 of the compressed archive bytes
-          #   expected_manifest  = OCI manifest digest of the verified archive
-          #   expected_config    = OCI config digest of the verified archive
+          #   expected_manifest  = manifest digest of the verified archive
+          #   expected_config    = fingerprint of the normalized config JSON
           #   registry_digest    = manifest digest observed in the registry
           # Detect the actual archive format before choosing the skopeo transport:
           # CI exports docker save | gzip, but containerd-backed Docker can emit
@@ -298,6 +298,9 @@ jobs:
           # Capture the complete listing once: grep -q inside a pipeline can
           # close the pipe early (SIGPIPE on tar) and pipefail would misread a
           # valid archive as unrecognized.
+          config_fingerprint() {
+            skopeo inspect "$1" --config | sha256sum | awk '{print "sha256:" $1}'
+          }
           archive_listing="$(tar -tzf "$archive")"
           if printf '%s\n' "$archive_listing" | grep -q '^blobs/sha256/'; then
             source_transport="oci-archive:${archive}"
@@ -308,64 +311,125 @@ jobs:
             exit 1
           fi
           expected_manifest="$(skopeo inspect "$source_transport" --format '{{.Digest}}')"
-          expected_config="$(skopeo inspect "$source_transport" --config | sha256sum | awk '{print "sha256:" $1}')"
+          expected_config="$(config_fingerprint "$source_transport")"
           [[ "$expected_manifest" =~ ^sha256:[0-9a-f]{64}$ ]]
           [[ "$expected_config" =~ ^sha256:[0-9a-f]{64}$ ]]
+          # The tested CI artifact is a single-image archive. Refuse nested
+          # indexes / multi-manifest archives BEFORE any registry I/O: --all
+          # would publish a top-level list whose digest differs from the
+          # single-manifest digest, so the qualified identity would be
+          # ambiguous. The archive's top-level descriptor must match the
+          # manifest digest selected above.
+          if [ "$source_transport" = "oci-archive:${archive}" ]; then
+            index_digest="$(python3 - "$archive" <<'PYV'
+          import json, sys, tarfile
+          with tarfile.open(sys.argv[1], "r:gz") as tf:
+              index = json.load(tf.extractfile("index.json"))
+          entries = index.get("manifests") or []
+          if len(entries) != 1:
+              raise SystemExit(f"index.json carries {len(entries)} manifests, expected 1")
+          entry = entries[0]
+          allowed = (
+              "application/vnd.oci.image.manifest.v1+json",
+              "application/vnd.docker.distribution.manifest.v2+json",
+          )
+          if entry.get("mediaType") not in allowed:
+              raise SystemExit(f"index entry mediaType {entry.get('mediaType')!r} is not a single image manifest")
+          print(entry.get("digest", ""))
+          PYV
+          )" || {
+            echo "ARCHIVE_IDENTITY_AMBIGUOUS: $archive is not a single-image OCI archive" >&2
+            exit 1
+          }
+            test "$index_digest" = "$expected_manifest" || {
+              echo "ARCHIVE_IDENTITY_AMBIGUOUS: index digest $index_digest != manifest $expected_manifest" >&2
+              exit 1
+            }
+          else
+            if ! python3 - "$archive" <<'PYV'
+          import json, sys, tarfile
+          with tarfile.open(sys.argv[1], "r:gz") as tf:
+              entries = json.load(tf.extractfile("manifest.json"))
+          if not isinstance(entries, list) or len(entries) != 1:
+              raise SystemExit(f"manifest.json entries: {len(entries) if isinstance(entries, list) else 'non-list'}")
+          if not entries[0].get("Config") or not entries[0].get("Layers"):
+              raise SystemExit("manifest.json entry is incomplete")
+          PYV
+            then
+              echo "ARCHIVE_IDENTITY_AMBIGUOUS: $archive is not a single-image Docker archive" >&2
+              exit 1
+            fi
+          fi
           # Strict reference-bound three-state classifier (SR-01 invariant):
-          # confirmed absence requires an authoritative skopeo diagnostic that
-          # names THIS exact repository and tag with an explicit boundary:
+          # confirmed absence requires the COMPLETE skopeo diagnostic to consist
+          # exclusively of authoritative absence lines naming THIS exact
+          # repository and tag with an explicit end-anchored boundary:
           #   reading manifest <tag> in <repo>: manifest unknown|not found|...
           #   ERROR: <ref>: not found|manifest unknown|no such manifest|name unknown
           # Auth, transport, credential-helper, unrelated-reference, contradictory
           # and ambiguous diagnostics remain UNOBSERVABLE and never authorize copy.
-          repo_name="${quarantine_ref%:*}"
-          tag_name="${quarantine_ref##*:}"
+          is_absence_line() {
+            local line="$1" ref="$2" rep="$3" tag="$4" tail
+            case "$line" in
+              *"reading manifest ${tag} in ${rep}: "*)
+                tail="${line#*"reading manifest ${tag} in ${rep}: "}" ;;
+              *"Error retrieving manifest for image \"docker://${ref}\": "*)
+                tail="${line#*"Error retrieving manifest for image \"docker://${ref}\": "}" ;;
+              *"ERROR: ${ref}: "*)
+                tail="${line#*"ERROR: ${ref}: "}" ;;
+              *) return 1 ;;
+            esac
+            tail="${tail%\"}"
+            tail="${tail%.}"
+            case "$tail" in
+              "manifest unknown"|"manifest unknown: manifest unknown"|\
+              "not found"|"not found: not found"|\
+              "no such manifest"|"no such manifest: no such manifest"|\
+              "name unknown"|"name unknown: name unknown") return 0 ;;
+            esac
+            return 1
+          }
           remote_digest() {
-            local out err line combined
+            local out err line combined confirmed=0 nonempty=0 ref="$1" rep tag
+            rep="${ref%:*}"
+            tag="${ref##*:}"
             err="$(mktemp)"
             if out="$(skopeo inspect "docker://$1" --format '{{.Digest}}' 2>"$err")"; then
               rm -f "$err"; printf '%s' "$out"; return 0
             fi
             combined="$(cat "$err")"
-            # Per-line, end-anchored absence matching: the SAME line must name
-            # this exact reference AND end with the absence token. Credential-
-            # helper, auth, transport, unrelated-reference, contradictory and
-            # multi-line combinations stay UNOBSERVABLE.
-            while IFS= read -r line; do
-              case "$line" in
-                *"reading manifest ${tag_name} in ${repo_name}: manifest unknown"* \
-                  | *"reading manifest ${tag_name} in ${repo_name}: not found"* \
-                  | *"reading manifest ${tag_name} in ${repo_name}: no such manifest"* \
-                  | *"reading manifest ${tag_name} in ${repo_name}: name unknown"* \
-                  | *"Error retrieving manifest for image \"docker://${1}\": manifest unknown"* \
-                  | *"Error retrieving manifest for image \"docker://${1}\": not found"* \
-                  | *"Error retrieving manifest for image \"docker://${1}\": no such manifest"* \
-                  | *"ERROR: ${1}: not found"* \
-                  | *"ERROR: ${1}: manifest unknown"* \
-                  | *"ERROR: ${1}: no such manifest"* \
-                  | *"ERROR: ${1}: name unknown"*)
-                  # The matched form must terminate the line (optionally with a
-                  # closing quote or period) so trailing extra diagnostics
-                  # cannot piggyback on an unrelated absence token.
-                  case "$line" in
-                    *"manifest unknown"|*"manifest unknown\""|*"manifest unknown."|\
-                    *"not found"|*"not found\""|*"not found."|\
-                    *"no such manifest"|*"no such manifest\""|*"no such manifest."|\
-                    *"name unknown"|*"name unknown\""|*"name unknown.")
-                      rm -f "$err"; return 1 ;;
-                  esac
-                  ;;
-              esac
+            # Reconcile the COMPLETE observation before authorizing absence: every
+            # non-empty stderr line must be an anchored absence line for this exact
+            # reference (at least one). Any additional, conflicting or unrelated
+            # line keeps the reference state UNOBSERVABLE.
+            while IFS= read -r line || [ -n "$line" ]; do
+              [ -z "$line" ] && continue
+              nonempty=1
+              if is_absence_line "$line" "$ref" "$rep" "$tag"; then
+                confirmed=1
+              else
+                confirmed=0
+                break
+              fi
             done <<< "$combined"
+            if [ "$nonempty" -eq 1 ] && [ "$confirmed" -eq 1 ]; then
+              rm -f "$err"; return 1
+            fi
             cat "$err" >&2; rm -f "$err"; return 2
           }
           if current="$(remote_digest "$quarantine_ref")"; then
             if [ "$current" != "$expected_manifest" ]; then
-              echo "REF_CONFLICT: $quarantine_ref is $current, expected $expected_manifest" >&2
+              echo "REF_CONFLICT: manifest of $quarantine_ref is $current, expected $expected_manifest" >&2
+              exit 1
+            fi
+            current_config="$(config_fingerprint "docker://${quarantine_ref}")"
+            if [ "$current_config" != "$expected_config" ]; then
+              echo "REF_CONFLICT: config of $quarantine_ref is $current_config, expected $expected_config" >&2
               exit 1
             fi
             echo "idempotent: $quarantine_ref already carries the exact tested image identity"
             echo "registry_digest=$current" >> "$GITHUB_OUTPUT"
+            echo "registry_config=$current_config" >> "$GITHUB_OUTPUT"
           else
             rc=$?
             if [ "$rc" -ne 1 ]; then
@@ -377,10 +441,16 @@ jobs:
             skopeo copy --all --preserve-digests "$source_transport" "docker://${quarantine_ref}"
             pushed="$(remote_digest "$quarantine_ref")"
             test "$pushed" = "$expected_manifest" || {
-              echo "REF_CONFLICT: pushed $quarantine_ref is $pushed, expected $expected_manifest" >&2
+              echo "REF_CONFLICT: pushed manifest of $quarantine_ref is $pushed, expected $expected_manifest" >&2
+              exit 1
+            }
+            pushed_config="$(config_fingerprint "docker://${quarantine_ref}")"
+            test "$pushed_config" = "$expected_config" || {
+              echo "REF_CONFLICT: pushed config of $quarantine_ref is $pushed_config, expected $expected_config" >&2
               exit 1
             }
             echo "registry_digest=$pushed" >> "$GITHUB_OUTPUT"
+            echo "registry_config=$pushed_config" >> "$GITHUB_OUTPUT"
           fi
           echo "operation_id=quarantine-${GITHUB_RUN_ID}-${REVISION:0:12}" >> "$GITHUB_OUTPUT"
 
