@@ -596,39 +596,58 @@ jobs:
           # naming the full reference. Wrapped transport, credential-helper
           # and endpoint failures classify as UNOBSERVABLE and abort the
           # promotion instead of being misread as absence.
+          is_absence_line() {
+            local line="$1" ref_name="$2"
+            case "$line" in
+              "ERROR: ${ref_name}: not found" \
+                | "ERROR: ${ref_name}: manifest unknown" \
+                | "ERROR: ${ref_name}: no such manifest" \
+                | "ERROR: ${ref_name}: name unknown" \
+                | "ERROR: "*": ${ref_name}: not found" \
+                | "ERROR: "*": ${ref_name}: manifest unknown" \
+                | "ERROR: "*": ${ref_name}: no such manifest" \
+                | "ERROR: "*": ${ref_name}: name unknown")
+                return 0
+                ;;
+            esac
+            return 1
+          }
           remote_digest() {
-            local out err
+            local out err line ref_name confirmed=0 nonempty=0
             err="$(mktemp)"
             if out="$(docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}' 2>"$err")"; then
               rm -f "$err"
               printf '%s' "$out"
               return 0
             fi
-            local ref_name="${1%%@*}"
-            # Absence requires a response that names the inspected reference.
-            # A bare structured token (e.g. NAME_UNKNOWN from a
+            ref_name="${1%%@*}"
+            # Absence requires a response that names the inspected reference:
+            # a bare structured token (e.g. NAME_UNKNOWN from a
             # credential-restricted client) does not prove absence — a repo
             # can exist while the client lacks access — so it is
-            # UNOBSERVABLE, never a create trigger.
-            # Matching is literal with an explicit ": " boundary after the
-            # full reference: a regex would treat "." in the registry host as
-            # a wildcard, and an unanchored substring would let a longer tag
-            # (repo:sha-XXXX containing repo:sha-XX) classify as this ref.
-            while IFS= read -r inspect_line; do
-              case "$inspect_line" in
-                "ERROR: ${ref_name}: not found" \
-                  | "ERROR: ${ref_name}: manifest unknown" \
-                  | "ERROR: ${ref_name}: no such manifest" \
-                  | "ERROR: ${ref_name}: name unknown" \
-                  | "ERROR: "*": ${ref_name}: not found" \
-                  | "ERROR: "*": ${ref_name}: manifest unknown" \
-                  | "ERROR: "*": ${ref_name}: no such manifest" \
-                  | "ERROR: "*": ${ref_name}: name unknown")
-                  rm -f "$err"
-                  return 1
-                  ;;
-              esac
+            # UNOBSERVABLE, never a create trigger. Matching is literal with
+            # an explicit boundary: a regex would treat "." in the registry
+            # host as a wildcard, and an unanchored substring would let a
+            # longer tag classify as this ref.
+            # Reconcile the COMPLETE diagnostic before confirming absence: at
+            # least one line must be an exact absence line for this reference
+            # and NO other non-empty line may accompany it. Contradictory or
+            # unrelated lines keep the state UNOBSERVABLE and never authorize
+            # a registry write.
+            while IFS= read -r line || [ -n "$line" ]; do
+              [ -z "$line" ] && continue
+              nonempty=1
+              if is_absence_line "$line" "$ref_name"; then
+                confirmed=1
+              else
+                confirmed=0
+                break
+              fi
             done < "$err"
+            if [ "$nonempty" -eq 1 ] && [ "$confirmed" -eq 1 ]; then
+              rm -f "$err"
+              return 1
+            fi
             cat "$err" >&2
             rm -f "$err"
             return 2
