@@ -373,7 +373,7 @@ def _run_production_steps(
     candidate = runner_temp / "candidate"
     candidate.mkdir(parents=True, exist_ok=True)
     shutil.copy2(archive, candidate / "image.tar.gz")
-    (candidate / "image-metadata.txt").write_text(f"revision={REVISION}\n", encoding="utf-8")
+    (candidate / "image-metadata.txt").write_text(f"revision={revision}\n", encoding="utf-8")
     gh_output = tmp_path / "github_output.txt"
     gh_output.write_text("", encoding="utf-8")
 
