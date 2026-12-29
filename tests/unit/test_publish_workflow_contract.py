@@ -322,6 +322,48 @@ class TestRegistryObservationStates:
         assert result.returncode == 0, result.stderr
         assert "idempotent" in result.stdout
 
+    def test_multiline_contradictory_absence_never_writes(self, tmp_path):
+        ref = f"ghcr.io/owner/repo:sha-{REVISION}"
+        text = f"ERROR: {ref}: not found\nERROR: {ref}: unauthorized: authentication required"
+        result = _run_step(
+            tmp_path,
+            PROMOTE,
+            _promote_env(SHIM_INSPECT_ERROR_TEXT=text),
+        )
+        assert result.returncode == 1
+        assert "REF_UNOBSERVABLE" in result.stderr
+        registry = tmp_path / "state" / "registry"
+        assert not registry.exists() or not [
+            p for p in registry.iterdir() if not p.name.startswith(".")
+        ], "forbidden outcomes must not initiate any registry mutation"
+        assert not (registry / ".created_by_us").exists()
+
+    def test_multiline_extra_warning_never_writes(self, tmp_path):
+        ref = f"ghcr.io/owner/repo:sha-{REVISION}"
+        text = f"ERROR: {ref}: not found\nlevel=warning: transient credential lookup"
+        result = _run_step(tmp_path, PROMOTE, _promote_env(SHIM_INSPECT_ERROR_TEXT=text))
+        assert result.returncode == 1
+        assert "REF_UNOBSERVABLE" in result.stderr
+        registry = tmp_path / "state" / "registry"
+        assert not registry.exists() or not [
+            p for p in registry.iterdir() if not p.name.startswith(".")
+        ], "forbidden outcomes must not initiate any registry mutation"
+        assert not (registry / ".created_by_us").exists()
+
+    def test_qualified_manifest_unknown_absence_still_creates(self, tmp_path):
+        ref = f"ghcr.io/owner/repo:sha-{REVISION}"
+        result = _run_step(
+            tmp_path,
+            PROMOTE,
+            _promote_env(
+                SHIM_INSPECT_ERROR_TEXT=f"ERROR: {ref}: manifest unknown",
+                SHIM_ERROR_ONCE="1",
+            ),
+        )
+        assert result.returncode == 0, result.stderr
+        registry = tmp_path / "state" / "registry"
+        assert registry.joinpath("ghcr.io_owner_repo_sha-" + REVISION).is_file()
+
     def test_confirmed_conflict_still_fails(self, tmp_path):
         _seed_ref(tmp_path, f"ghcr.io/owner/repo:sha-{REVISION}", OTHER_DIGEST)
         result = _run_step(tmp_path, PROMOTE, _promote_env())
