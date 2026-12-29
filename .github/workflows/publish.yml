@@ -382,7 +382,10 @@ jobs:
             tail="${tail%\"}"
             tail="${tail%.}"
             case "$tail" in
-              "manifest unknown"|"not found"|"no such manifest"|"name unknown") return 0 ;;
+              "manifest unknown"|"manifest unknown: manifest unknown"|\
+              "not found"|"not found: not found"|\
+              "no such manifest"|"no such manifest: no such manifest"|\
+              "name unknown"|"name unknown: name unknown") return 0 ;;
             esac
             return 1
           }

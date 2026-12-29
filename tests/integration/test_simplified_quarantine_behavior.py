@@ -136,12 +136,19 @@ ABSENCE_STDERR = [
     f'Error retrieving manifest for image "docker://{REF}": manifest unknown',
     f"ERROR: {REF}: not found",
     f"ERROR: {REF}: no such manifest",
+    f'time="..." level=fatal msg="Error parsing image name \\"docker://{REF}\\": '
+    f'reading manifest {TAG} in {REPO}: manifest unknown: manifest unknown"',
+    f'Error retrieving manifest for image "docker://{REF}": manifest unknown: manifest unknown',
+    f"ERROR: {REF}: not found: not found",
 ]
 ABSENCE_IDS = [
     "skopeo-manifest-unknown",
     "skopeo-retrieving-manifest",
     "docker-not-found",
     "no-such-manifest",
+    "skopeo-duplicated-manifest-unknown",
+    "retrieving-duplicated-manifest-unknown",
+    "docker-duplicated-not-found",
 ]
 
 
